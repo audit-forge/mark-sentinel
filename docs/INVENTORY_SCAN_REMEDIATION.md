@@ -78,6 +78,14 @@ reviews approved commit/push without a blocking finding. Both reviews were stati
 and are not guarantees that all vulnerabilities or heuristic misclassifications
 are absent. Known model defaults and approval-policy questions remain visible.
 
-Native compiled-artifact execution and hosted CodeQL analysis must be recorded
-from CI for the pushed revision. No new signed release or production deployment
-is authorized by this commit/push-only follow-up.
+Hosted CI for commit `01940d7` passed 1,897 tests and compiled both Linux binaries.
+Both compiled runtime verification modes passed outside the checkout. Hosted
+CodeQL analysis removed the six targeted findings on that revision, with zero
+new findings relative to main; 58 baseline findings remained. The fixes were
+merged in PR #41 as `cdbe87f` after passing required checks.
+
+After the customer demo the operator separately authorized signed release
+1.0.85 and a health-gated production rollout. This release changes version
+metadata only relative to the reviewed implementation. Production success must
+be recorded separately after signature verification, rollback-protected rollout,
+and live tenant/agent checks; publishing source alone is not deployment evidence.
