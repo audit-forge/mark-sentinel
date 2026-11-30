@@ -12,6 +12,23 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.parametrize("package,minimum", [
+    ("boto3", "1.34.0"),
+    ("msgpack", "1.2.3"),
+    ("setuptools", "84.1.0"),
+])
+def test_root_security_dependencies_are_pinned_above_audited_floor(package, minimum):
+    requirements = [
+        Requirement(line) for line in (REPO / "requirements.txt").read_text().splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    requirement = next(item for item in requirements if item.name.lower() == package.lower())
+    pins = list(requirement.specifier)
+    assert len(pins) == 1 and pins[0].operator == "=="
+    assert "*" not in pins[0].version
+    assert Version(pins[0].version) >= Version(minimum)
+
+
+@pytest.mark.parametrize("package,minimum", [
     ("fastapi", "0.162.0"),
     ("starlette", "1.10.0"),
     ("PyJWT", "2.15.1"),

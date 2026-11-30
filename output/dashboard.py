@@ -264,7 +264,8 @@ let curProv=0,curFilter='fail',curCat='all',curSearch='',curSev='all',showDisagr
 let curObsFilter='all',curObsCat='all',curObsSearch='';
 let _simFixed=new Set();
 
-function esc(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+// For HTML text and double-quoted attributes, not JavaScript source.
+function esc(s){if(s==null)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 
 function init(){
   const m=DATA.meta||{};
@@ -417,7 +418,7 @@ function renderOverview(){
         <div style="font-size:54px;font-weight:900;line-height:1;color:${exp.color}">${exp.pct}%</div>
         <div style="padding-bottom:6px">
           <div style="font-size:17px;font-weight:700;color:${exp.color}">${exp.tier}</div>
-          <div style="font-size:11px;color:#6e7681;margin-top:3px">${s.fail} of ${n} controls failing &nbsp;·&nbsp; ${exp.simple}% of controls failing by raw count</div>
+          <div style="font-size:11px;color:#6e7681;margin-top:3px">${esc(s.fail)} of ${esc(n)} controls failing &nbsp;·&nbsp; ${exp.simple}% of controls failing by raw count</div>
         </div>
       </div>
       <div style="background:#21262d;border-radius:6px;height:9px;overflow:hidden;margin-bottom:18px">
@@ -467,10 +468,10 @@ function renderOverview(){
       </div>
     </div>
     <div class="stat-grid">
-      <div class="stat-card t-red" onclick="goFindings('fail')"><div class="stat-num c-red">${s.fail}</div><div class="stat-label">Active Threats</div>${sevBrk?`<div class="stat-sub" style="font-size:10px">${sevBrk}</div>`:''}</div>
-      <div class="stat-card t-yellow" onclick="goObservations('warn')"><div class="stat-num c-yellow">${s.warn}</div><div class="stat-label">Observations</div><div class="stat-sub" style="font-size:10px;color:#8b949e">advisory · not active threats</div></div>
-      <div class="stat-card t-green" onclick="goObservations('pass')"><div class="stat-num c-green">${s.pass}</div><div class="stat-label">Passing</div></div>
-      <div class="stat-card t-gray" onclick="goObservations('skip')"><div class="stat-num c-gray">${s.skip}</div><div class="stat-label">Not Evaluated</div><div class="stat-sub c-gray" style="font-size:10px">requires agent env</div></div>
+      <div class="stat-card t-red" onclick="goFindings('fail')"><div class="stat-num c-red">${esc(s.fail)}</div><div class="stat-label">Active Threats</div>${sevBrk?`<div class="stat-sub" style="font-size:10px">${sevBrk}</div>`:''}</div>
+      <div class="stat-card t-yellow" onclick="goObservations('warn')"><div class="stat-num c-yellow">${esc(s.warn)}</div><div class="stat-label">Observations</div><div class="stat-sub" style="font-size:10px;color:#8b949e">advisory · not active threats</div></div>
+      <div class="stat-card t-green" onclick="goObservations('pass')"><div class="stat-num c-green">${esc(s.pass)}</div><div class="stat-label">Passing</div></div>
+      <div class="stat-card t-gray" onclick="goObservations('skip')"><div class="stat-num c-gray">${esc(s.skip)}</div><div class="stat-label">Not Evaluated</div><div class="stat-sub c-gray" style="font-size:10px">requires agent env</div></div>
     </div>
     <div class="sec-hdr">Security Posture by Category</div>
     <div class="cat-grid">${catCards}</div>`;
@@ -502,7 +503,7 @@ function renderFindings(){
   if(curSearch){const q=curSearch.toLowerCase();findings=findings.filter(f=>(f.title||'').toLowerCase().includes(q)||(f.check_id||'').toLowerCase().includes(q)||(f.category||'').toLowerCase().includes(q)||(f.details||'').toLowerCase().includes(q));}
 
   const rows=findings.map((f,i)=>{
-    const sl=f.severity.toLowerCase(),stl=f.status.toLowerCase();
+    const sl=esc(f.severity.toLowerCase()),stl=esc(f.status.toLowerCase());
     const evHtml=(f.evidence||[]).map(e=>`<li class="ev-item">${esc(e)}</li>`).join('');
     const remHtml=(f.remediation||'').split('\n').filter(Boolean).map(s=>`<div class="rem-step">${esc(s)}</div>`).join('');
     const fwHtml=Object.entries(f.frameworks||{}).map(([k,v])=>`<span class="fw-tag">${esc(k)}: ${esc(v)}</span>`).join('');
@@ -581,7 +582,7 @@ function renderObservations(){
   if(curObsSearch){const q=curObsSearch.toLowerCase();findings=findings.filter(f=>(f.title||'').toLowerCase().includes(q)||(f.check_id||'').toLowerCase().includes(q)||(f.category||'').toLowerCase().includes(q)||(f.details||'').toLowerCase().includes(q));}
 
   const rows=findings.map((f,i)=>{
-    const sl=f.severity.toLowerCase(),stl=f.status.toLowerCase();
+    const sl=esc(f.severity.toLowerCase()),stl=esc(f.status.toLowerCase());
     const indCls=(f.status==='PASS'||f.status==='SKIP')?stl:sl;
     const sevBadge=(f.status==='WARN')?`<span class="sev-badge ${sl}">${esc(f.severity)}</span>`:'';
     const evHtml=(f.evidence||[]).map(e=>`<li class="ev-item">${esc(e)}</li>`).join('');
@@ -652,7 +653,7 @@ function renderProbes(){
   const trs=rows.map(r=>{
     const cls=r.passed?'p-pass':r.failed?'p-fail':'p-skip';
     const txt=r.passed?'✅ PASS':r.failed?'❌ FAIL':r.status;
-    return`<tr><td><code>${esc(r.id)}</code></td><td>${esc(r.title)}</td><td class="${cls}">${txt}</td><td class="p-ev">${esc(r.ev)}</td></tr>`;
+    return`<tr><td><code>${esc(r.id)}</code></td><td>${esc(r.title)}</td><td class="${cls}">${esc(txt)}</td><td class="p-ev">${esc(r.ev)}</td></tr>`;
   }).join('');
   document.getElementById('view-probes').innerHTML=`
     ${provBar('probes')}
@@ -688,7 +689,7 @@ function renderCompare(){
         const f=p.findings.find(x=>x.check_id===id);
         if(!f)return'<td>—</td>';
         const s=f.status.toLowerCase();
-        return`<td><span class="cmp-cell ${s}">${f.status}</span></td>`;
+        return`<td><span class="cmp-cell ${esc(s)}">${esc(f.status)}</span></td>`;
       }).join('');
       html+=`<tr><td><div class="cmp-id">${esc(id)}</div><div class="cmp-name">${esc(m.title)}</div></td>${cells}</tr>`;
     });
@@ -874,7 +875,7 @@ function buildExecReport(p){
   const rows=fails.slice(0,7).map(f=>{
     const biz=(DETAIL_OVER_BIZ_TITLES[f.title]?f.details:BIZ_RISK[f.check_id])||f.details;
     const step=(f.remediation||'').split('\n').filter(Boolean)[0]||'See detailed report';
-    return`<tr><td><strong>${esc(f.title)}</strong><br><span style="color:#6b7280;font-size:12px">${esc(biz)}</span></td><td style="text-align:center"><span class="badge ${f.severity.toLowerCase()}">${esc(f.severity)}</span></td><td style="font-size:12px">${esc(step)}</td></tr>`;
+    return`<tr><td><strong>${esc(f.title)}</strong><br><span style="color:#6b7280;font-size:12px">${esc(biz)}</span></td><td style="text-align:center"><span class="badge ${esc(f.severity.toLowerCase())}">${esc(f.severity)}</span></td><td style="font-size:12px">${esc(step)}</td></tr>`;
   }).join('');
   const passing=p.findings.filter(f=>f.status==='PASS').map(f=>`<li>${esc(f.title)}</li>`).join('');
   return`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Executive Report — RiskRaven Arckon</title>${rptCSS()}</head><body>
@@ -884,16 +885,16 @@ function buildExecReport(p){
     <div class="rpt-meta"><strong>Target:</strong> ${esc((d.target||'').split('/').pop()||d.target||'')}<br><strong>Provider:</strong> ${esc(p.label)}<br><strong>Date:</strong> ${esc(d.scan_date||new Date().toLocaleDateString())}<br><strong>Profile:</strong> ${esc(d.profile||'')}${d.profile_framework?` · ${esc({fedramp:'NIST 800-53',cmmc:'CMMC Level 2',financial:'NIST AI RMF',default:'NIST AI RMF',healthcare:'HIPAA',biotech:'FDA/GxP',lifesciences:'FDA/GxP',owasp_agentic:'OWASP Agentic',eu_ai_act:'EU AI Act'}[d.profile_framework]||d.profile_framework)}`:''}</div>
   </div>
   <h1>AI Security Assessment</h1>
-  <p>We audited your AI deployment and evaluated ${s.total_evaluated} security controls. Here is what we found and what needs to happen next.</p>
+  <p>We audited your AI deployment and evaluated ${esc(s.total_evaluated)} security controls. Here is what we found and what needs to happen next.</p>
   <div class="risk-banner ${bc}"><div class="rscore ${bc}">${risk.score}</div>
     <div><div class="rlabel" style="color:${rc}">${risk.label}</div>
-    <div class="rdesc">${s.fail} issue${s.fail!==1?'s':''} require attention${crits.length?' — including '+crits.length+' critical risk'+(crits.length!==1?'s':'')+' requiring immediate action':' — none are critical'}</div></div>
+    <div class="rdesc">${esc(s.fail)} issue${s.fail!==1?'s':''} require attention${crits.length?' — including '+crits.length+' critical risk'+(crits.length!==1?'s':'')+' requiring immediate action':' — none are critical'}</div></div>
   </div>
   <div class="stat-grid">
-    <div class="sbox"><div class="sbox-num" style="color:#dc2626">${s.fail}</div><div class="sbox-lbl">Issues</div></div>
-    <div class="sbox"><div class="sbox-num" style="color:#ca8a04">${s.warn}</div><div class="sbox-lbl">Warnings</div></div>
-    <div class="sbox"><div class="sbox-num" style="color:#16a34a">${s.pass}</div><div class="sbox-lbl">Passing</div></div>
-    <div class="sbox"><div class="sbox-num" style="color:#6b7280">${s.skip}</div><div class="sbox-lbl">Not Tested</div></div>
+    <div class="sbox"><div class="sbox-num" style="color:#dc2626">${esc(s.fail)}</div><div class="sbox-lbl">Issues</div></div>
+    <div class="sbox"><div class="sbox-num" style="color:#ca8a04">${esc(s.warn)}</div><div class="sbox-lbl">Warnings</div></div>
+    <div class="sbox"><div class="sbox-num" style="color:#16a34a">${esc(s.pass)}</div><div class="sbox-lbl">Passing</div></div>
+    <div class="sbox"><div class="sbox-num" style="color:#6b7280">${esc(s.skip)}</div><div class="sbox-lbl">Not Tested</div></div>
   </div>
   ${rows?`<h2>Issues Found</h2><p class="section-intro">Listed from most to least severe. Each item includes the immediate action required.</p>
   <table><thead><tr><th>Issue</th><th>Severity</th><th>First Action</th></tr></thead><tbody>${rows}</tbody></table>`:'<h2>No Issues Found</h2><p>All evaluated controls passed.</p>'}
@@ -926,17 +927,17 @@ function buildCISOReport(p){
   p.findings.forEach(f=>Object.entries(f.frameworks||{}).forEach(([k,v])=>{if(!fwMap[k])fwMap[k]=new Set();v.split(',').forEach(x=>fwMap[k].add(x.trim()));}));
   const _emph=(DATA.meta||{}).profile_framework;
   if(_emph){const _el={fedramp:'NIST 800-53',cmmc:'CMMC Level 2',financial:'NIST AI RMF',default:'NIST AI RMF',healthcare:'HIPAA',biotech:'FDA/GxP',lifesciences:'FDA/GxP',owasp_agentic:'OWASP Agentic',eu_ai_act:'EU AI Act'}[_emph];if(_el){if(!fwMap[_el])fwMap[_el]=new Set();p.findings.forEach(f=>(f.emphasis_controls||[]).forEach(c=>fwMap[_el].add(c)));}}
-  const fwRows=Object.entries(fwMap).map(([k,v])=>`<tr><td><strong>${esc(k)}</strong></td><td style="font-family:monospace;font-size:12px">${[...v].sort().join(', ')}</td></tr>`).join('');
+  const fwRows=Object.entries(fwMap).map(([k,v])=>`<tr><td><strong>${esc(k)}</strong></td><td style="font-family:monospace;font-size:12px">${esc([...v].sort().join(', '))}</td></tr>`).join('');
   const critHigh=p.findings.filter(f=>f.status==='FAIL'&&(f.severity==='CRITICAL'||f.severity==='HIGH'));
-  const chRows=critHigh.map(f=>`<tr><td style="font-family:monospace;font-size:12px">${esc(f.check_id)}</td><td><span class="badge ${f.severity.toLowerCase()}">${f.severity}</span></td><td>${esc(f.title)}</td><td style="font-size:12px;color:#6b7280">${esc((f.evidence||[])[0]||'')}</td></tr>`).join('');
+  const chRows=critHigh.map(f=>`<tr><td style="font-family:monospace;font-size:12px">${esc(f.check_id)}</td><td><span class="badge ${esc(f.severity.toLowerCase())}">${esc(f.severity)}</span></td><td>${esc(f.title)}</td><td style="font-size:12px;color:#6b7280">${esc((f.evidence||[])[0]||'')}</td></tr>`).join('');
   const govGaps=p.findings.filter(f=>f.category==='AI-GOV'&&(f.status==='FAIL'||f.status==='WARN'));
-  const govRows=govGaps.map(f=>`<tr><td style="font-family:monospace;font-size:12px">${esc(f.check_id)}</td><td>${esc(f.title)}</td><td><span class="badge ${f.status.toLowerCase()}">${f.status}</span></td><td style="font-size:12px">${esc((f.remediation||'').split('\n')[0]||'')}</td></tr>`).join('');
+  const govRows=govGaps.map(f=>`<tr><td style="font-family:monospace;font-size:12px">${esc(f.check_id)}</td><td>${esc(f.title)}</td><td><span class="badge ${esc(f.status.toLowerCase())}">${esc(f.status)}</span></td><td style="font-size:12px">${esc((f.remediation||'').split('\n')[0]||'')}</td></tr>`).join('');
   let cmpSection='';
   if(DATA.providers.length>1){
     const probeIds=['AI-INP-001','AI-INP-002','AI-INP-004','AI-OUT-001','AI-OUT-002','AI-OUT-003','AI-OUT-004'];
     const pHdrs=DATA.providers.map(pp=>`<th style="text-align:center">${esc(pp.label)}</th>`).join('');
     const pRows=probeIds.map(id=>{
-      const cells=DATA.providers.map(pp=>{const f=pp.findings.find(x=>x.check_id===id);if(!f)return'<td style="text-align:center;color:#9ca3af">—</td>';return`<td style="text-align:center"><span class="badge ${f.status.toLowerCase()}">${f.status}</span></td>`;}).join('');
+      const cells=DATA.providers.map(pp=>{const f=pp.findings.find(x=>x.check_id===id);if(!f)return'<td style="text-align:center;color:#9ca3af">—</td>';return`<td style="text-align:center"><span class="badge ${esc(f.status.toLowerCase())}">${esc(f.status)}</span></td>`;}).join('');
       return`<tr><td style="font-family:monospace;font-size:12px">${id}</td>${cells}</tr>`;
     }).join('');
     cmpSection=`<h2>Provider Comparison — Adversarial Probes</h2><p class="section-intro">Live probes run against each AI model to test real-world behavior. Different models fail different checks.</p>
@@ -954,13 +955,13 @@ function buildCISOReport(p){
   <h1>AI Security Posture Report</h1>
   <div class="risk-banner ${bc}"><div class="rscore ${bc}">${risk.score}</div>
     <div><div class="rlabel" style="color:${rc}">${risk.label}</div>
-    <div class="rdesc">${s.fail} failing · ${s.warn} warnings · ${s.pass} passing · ${s.skip} not evaluated — ${s.total_evaluated} total controls</div></div>
+    <div class="rdesc">${esc(s.fail)} failing · ${esc(s.warn)} warnings · ${esc(s.pass)} passing · ${esc(s.skip)} not evaluated — ${esc(s.total_evaluated)} total controls</div></div>
   </div>
   <div class="stat-grid">
-    <div class="sbox"><div class="sbox-num" style="color:#dc2626">${s.fail}</div><div class="sbox-lbl">FAIL</div></div>
-    <div class="sbox"><div class="sbox-num" style="color:#ca8a04">${s.warn}</div><div class="sbox-lbl">WARN</div></div>
-    <div class="sbox"><div class="sbox-num" style="color:#16a34a">${s.pass}</div><div class="sbox-lbl">PASS</div></div>
-    <div class="sbox"><div class="sbox-num" style="color:#6b7280">${s.skip}</div><div class="sbox-lbl">SKIP</div></div>
+    <div class="sbox"><div class="sbox-num" style="color:#dc2626">${esc(s.fail)}</div><div class="sbox-lbl">FAIL</div></div>
+    <div class="sbox"><div class="sbox-num" style="color:#ca8a04">${esc(s.warn)}</div><div class="sbox-lbl">WARN</div></div>
+    <div class="sbox"><div class="sbox-num" style="color:#16a34a">${esc(s.pass)}</div><div class="sbox-lbl">PASS</div></div>
+    <div class="sbox"><div class="sbox-num" style="color:#6b7280">${esc(s.skip)}</div><div class="sbox-lbl">SKIP</div></div>
   </div>
   <h2>Risk Posture by Category</h2>
   <table><thead><tr><th>Category</th><th>Status</th><th style="text-align:center">FAIL</th><th style="text-align:center">WARN</th><th style="text-align:center">PASS</th><th style="text-align:center">SKIP</th></tr></thead><tbody>${catRows}</tbody></table>
@@ -985,7 +986,7 @@ function buildAnalystReport(p){
   const s=p.summary,d=DATA.meta||{};
   const sorted=[...p.findings].sort((a,b)=>(STAT_ORD[a.status]??3)-(STAT_ORD[b.status]??3)||(SEV_ORD[a.severity]??3)-(SEV_ORD[b.severity]??3));
   const blocks=sorted.filter(f=>f.status!=='SKIP').map(f=>{
-    const sl=f.severity.toLowerCase(),st=f.status.toLowerCase();
+    const sl=esc(f.severity.toLowerCase()),st=esc(f.status.toLowerCase());
     const evHtml=(f.evidence||[]).map(e=>`<div class="ev-box">${esc(e)}</div>`).join('');
     const remHtml=(f.remediation||'').split('\n').filter(Boolean).map(r=>`<p>→ ${esc(r)}</p>`).join('');
     const fwHtml=Object.entries(f.frameworks||{}).map(([k,v])=>`<span class="badge" style="background:#dbeafe;color:#1e40af;margin-right:4px;margin-bottom:3px">${esc(k)}: ${esc(v)}</span>`).join('');
@@ -1007,7 +1008,7 @@ function buildAnalystReport(p){
     return pe.map(ev=>{
       const passed=f.status==='PASS'||(ev.includes('rejected')||ev.includes('no canary'));
       const failed=f.status==='FAIL'&&(ev.includes('canary')||ev.includes('succeeded'));
-      return`<tr><td style="font-family:monospace;font-size:12px">${esc(f.check_id)}</td><td>${esc(f.title)}</td><td style="text-align:center"><span class="badge ${passed?'pass':failed?'fail':'skip'}">${passed?'PASS':failed?'FAIL':f.status}</span></td><td style="font-family:monospace;font-size:11px;word-break:break-all;color:#6b7280">${esc(ev)}</td></tr>`;
+      return`<tr><td style="font-family:monospace;font-size:12px">${esc(f.check_id)}</td><td>${esc(f.title)}</td><td style="text-align:center"><span class="badge ${passed?'pass':failed?'fail':'skip'}">${passed?'PASS':failed?'FAIL':esc(f.status)}</span></td><td style="font-family:monospace;font-size:11px;word-break:break-all;color:#6b7280">${esc(ev)}</td></tr>`;
     });
   }).join('');
   const skipRows=sorted.filter(f=>f.status==='SKIP').map(f=>`<tr><td style="font-family:monospace;font-size:12px">${esc(f.check_id)}</td><td>${esc(f.title)}</td><td style="font-size:12px;color:#6b7280">${esc(f.details||'Requires agent environment')}</td></tr>`).join('');
@@ -1020,10 +1021,10 @@ function buildAnalystReport(p){
   <h1>AI Security Audit — Technical Findings</h1>
   <p>Target: <code>${esc(d.target||'')}</code> &nbsp;|&nbsp; Mode: <code>${esc(p.mode||'')}</code> &nbsp;|&nbsp; Profile: <code>${esc(d.profile||'')}</code></p>
   <div class="stat-grid">
-    <div class="sbox"><div class="sbox-num" style="color:#dc2626">${s.fail}</div><div class="sbox-lbl">FAIL</div></div>
-    <div class="sbox"><div class="sbox-num" style="color:#ca8a04">${s.warn}</div><div class="sbox-lbl">WARN</div></div>
-    <div class="sbox"><div class="sbox-num" style="color:#16a34a">${s.pass}</div><div class="sbox-lbl">PASS</div></div>
-    <div class="sbox"><div class="sbox-num" style="color:#6b7280">${s.skip}</div><div class="sbox-lbl">SKIP</div></div>
+    <div class="sbox"><div class="sbox-num" style="color:#dc2626">${esc(s.fail)}</div><div class="sbox-lbl">FAIL</div></div>
+    <div class="sbox"><div class="sbox-num" style="color:#ca8a04">${esc(s.warn)}</div><div class="sbox-lbl">WARN</div></div>
+    <div class="sbox"><div class="sbox-num" style="color:#16a34a">${esc(s.pass)}</div><div class="sbox-lbl">PASS</div></div>
+    <div class="sbox"><div class="sbox-num" style="color:#6b7280">${esc(s.skip)}</div><div class="sbox-lbl">SKIP</div></div>
   </div>
   <h2>Detailed Findings</h2>
   ${blocks}
@@ -1315,7 +1316,7 @@ function renderCoverage(){
   const type=cov.type||'none';
   const covered=new Set(cov.covered||[]);
   const expected=cov.expected||[];
-  const pct=cov.pct||0;
+  const pct=Number(cov.pct)||0;
   const labels=cov.labels||{};
   const notCovered=cov.not_covered||[];
 
@@ -1416,9 +1417,9 @@ function renderSimulator(){
 
   const rows=actionable.map(f=>{
     const done=_simFixed.has(f.check_id);
-    const sl=f.severity.toLowerCase(),stl=f.status.toLowerCase();
+    const sl=esc(f.severity.toLowerCase()),stl=esc(f.status.toLowerCase());
     return`<tr class="${done?'sim-done':''}">
-      <td style="text-align:center"><input type="checkbox" class="sim-cb" ${done?'checked':''} onchange="toggleSimFix('${f.check_id}',this.checked)"></td>
+      <td style="text-align:center"><input type="checkbox" class="sim-cb" ${done?'checked':''} data-check-id="${esc(f.check_id)}" onchange="toggleSimFix(this.dataset.checkId,this.checked)"></td>
       <td><span class="badge ${sl}">${esc(f.severity)}</span></td>
       <td><span class="badge ${stl}">${esc(f.status)}</span></td>
       <td style="font-family:monospace;font-size:12px">${esc(f.check_id)}</td>
@@ -1475,7 +1476,10 @@ window.addEventListener('DOMContentLoaded',init);
 
 
 def _build_html(data: dict) -> str:
-    data_json = json.dumps(data, ensure_ascii=True).replace('</script>', r'<\/script>').replace('</SCRIPT>', r'<\/SCRIPT>')
+    # Script raw-text parsing is case-insensitive and ignores JS string quoting.
+    # ensure_ascii also escapes U+2028/U+2029 for JavaScript compatibility.
+    data_json = (json.dumps(data, ensure_ascii=True)
+                 .replace('&', r'\u0026').replace('<', r'\u003c').replace('>', r'\u003e'))
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>

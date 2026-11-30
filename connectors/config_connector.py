@@ -2,8 +2,11 @@
 RiskRaven Arckon — Config Connector
 Scans a directory for AI deployment files and returns a structured ScanContext.
 """
+import ast
+import io
 import os
 import json
+import tokenize
 from pathlib import Path
 from dataclasses import dataclass, field
 
@@ -184,6 +187,112 @@ class ScanContext:
     uses_rag: bool | None = None   # None = unknown, True = yes, False = no
 
 
+def _python_evidence_source(source: str, *, omit_argparse_help: bool = False) -> str:
+    """Blank comments, docstrings, and optionally known argparse help literals.
+
+    Unparseable source is left intact so syntax errors cannot hide evidence.
+    """
+    try:
+        tree = ast.parse(source)
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+        # tokenize's reader splits only on LF, not form feeds or Unicode separators.
+        lines = source.split('\n')
+        if any('\r' in line.rstrip('\r') for line in lines):
+            return source
+        offsets = [0]
+        for line in lines:
+            offsets.append(offsets[-1] + len(line.encode('utf-8')) + 1)
+        spans = []
+        for token in tokens:
+            if token.type == tokenize.COMMENT:
+                row, col = token.start
+                end_row, end_col = token.end
+                spans.append((offsets[row - 1] + len(lines[row - 1][:col].encode('utf-8')),
+                              offsets[end_row - 1] + len(lines[end_row - 1][:end_col].encode('utf-8'))))
+        ignored_literals = []
+        if omit_argparse_help:
+            nodes = list(ast.walk(tree))
+            # Only recognize imported constructors and single, unshadowed bindings.
+            bindings = {}
+            for node in nodes:
+                names = []
+                if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                    names = [node.id]
+                elif isinstance(node, ast.arg):
+                    names = [node.arg]
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    names = [node.name]
+                elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                    names = [alias.asname or alias.name.split('.')[0] for alias in node.names]
+                elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+                    names = [node.name]
+                elif isinstance(node, ast.MatchMapping) and node.rest:
+                    names = [node.rest]
+                for name in names:
+                    bindings[name] = bindings.get(name, 0) + 1
+            constructors = set()
+            for node in nodes:
+                if isinstance(node, ast.Import):
+                    constructors.update(
+                        (alias.asname or alias.name) + '.ArgumentParser'
+                        for alias in node.names if alias.name == 'argparse'
+                        and bindings.get(alias.asname or alias.name) == 1
+                    )
+                elif isinstance(node, ast.ImportFrom) and node.module == 'argparse' and not node.level:
+                    constructors.update(
+                        alias.asname or alias.name for alias in node.names
+                        if alias.name == 'ArgumentParser' and bindings.get(alias.asname or alias.name) == 1
+                    )
+            rebound_attributes = {
+                ast.unparse(node) for node in nodes
+                if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del))
+            }
+            constructors.difference_update(rebound_attributes)
+            if any(isinstance(node, ast.ImportFrom) and any(alias.name == '*' for alias in node.names)
+                   for node in nodes):
+                constructors.clear()
+            parsers = {}
+            for node in nodes:
+                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                    if ast.unparse(node.value.func) in constructors:
+                        for target in node.targets:
+                            if (isinstance(target, ast.Name) and bindings.get(target.id) == 1
+                                    and target.id + '.add_argument' not in rebound_attributes):
+                                parsers[target.id] = node.lineno
+            for node in nodes:
+                if not isinstance(node, ast.Call):
+                    continue
+                constructor = ast.unparse(node.func) in constructors
+                argument = (isinstance(node.func, ast.Attribute) and node.func.attr == 'add_argument'
+                            and isinstance(node.func.value, ast.Name)
+                            and node.func.value.id in parsers and node.lineno >= parsers[node.func.value.id])
+                if constructor or argument:
+                    ignored_literals.extend(
+                        kw.value for kw in node.keywords
+                        if kw.arg in (('description', 'epilog') if constructor else ('help',))
+                        and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str)
+                    )
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.body and isinstance(node.body[0], ast.Expr):
+                    value = node.body[0].value
+                    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                        ignored_literals.append(value)
+        for value in ignored_literals:
+            spans.append((offsets[value.lineno - 1] + value.col_offset,
+                          offsets[value.end_lineno - 1] + value.end_col_offset))
+        data = bytearray(source.encode('utf-8'))
+        for start, end in spans:
+            if not 0 <= start <= end <= len(data):
+                return source
+            for i in range(start, end):
+                if data[i] not in (10, 13):
+                    data[i] = 32
+        return data.decode('utf-8')
+    except Exception:
+        return source
+
+
 def scan_directory(target_dir: str, mode: str = "config", max_files: int | None = None) -> ScanContext:
     ctx = ScanContext(target_dir=str(Path(target_dir).resolve()), mode=mode)
     root = Path(target_dir).resolve()
@@ -293,7 +402,7 @@ def scan_directory(target_dir: str, mode: str = "config", max_files: int | None 
 def _categorize(ctx: ScanContext, rel_path: str, filename: str, name_lower: str, content: str):
     path_lower = rel_path.lower()
 
-    if filename == '.gitignore':
+    if rel_path == '.gitignore':
         ctx.has_gitignore = True
         ctx.gitignore_content = content
 

@@ -17,10 +17,42 @@ class Document(HTMLParser):
     def __init__(self, source):
         super().__init__()
         self.tags = []
+        self.scripts = []
+        self._script_parts = None
         self.feed(source)
+        self.close()
 
     def handle_starttag(self, tag, attrs):
         self.tags.append((tag, dict(attrs)))
+        if tag == 'script':
+            self._script_parts = []
+
+    def handle_data(self, data):
+        if self._script_parts is not None:
+            self._script_parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == 'script' and self._script_parts is not None:
+            self.scripts.append(''.join(self._script_parts))
+            self._script_parts = None
+
+
+@pytest.mark.parametrize('opening, closing', [
+    ('<script>', '</script>'),
+    ('<SCRIPT TYPE="text/javascript">', '</SCRIPT>'),
+    ('<ScRiPt\n data-test="x" >', '</sCrIpT \t>'),
+])
+def test_document_extracts_script_bodies_with_normalized_tags(opening, closing):
+    body = '\nconst value = "<div>&amp;&#39;</div>";\n'
+    doc = Document('<p>outside</p>' + opening + body + closing + '<p>after</p>')
+    assert doc.scripts == [body]
+    assert any(tag == 'script' for tag, _ in doc.tags)
+
+
+def test_document_extracts_multiple_and_empty_scripts_in_order():
+    doc = Document('<script src="external.js"></script><p>not script</p>'
+                   '<SCRIPT>first();</SCRIPT><script data-x="y">second();</script>')
+    assert doc.scripts == ['', 'first();', 'second();']
 
 
 def run_js(source):
@@ -57,7 +89,7 @@ def test_initial_and_refreshed_device_rows_keep_data_out_of_code(dashboard, payl
     assert not any(tag in ('img', 'svg') for tag, _ in doc.tags)
     rows = [attrs for tag, attrs in doc.tags if attrs.get('class') == 'dev-row']
     assert rows[0]['data-device-id'] == payload
-    scripts = '\n'.join(re.findall(r'<script>(.*?)</script>', page, re.S))
+    scripts = '\n'.join(doc.scripts)
     assert payload not in scripts
     refreshed = run_js(
         js_function(scripts, 'esc')
@@ -125,7 +157,7 @@ def test_report_profile_tier_pdf_and_clear_links_preserve_scope(scope):
     body = next(attrs for tag, attrs in doc.tags if tag == 'body')
     links = [attrs['href'] for tag, attrs in doc.tags if tag == 'a' and attrs.get('href', '').startswith('/api/fleet/report?')]
     assert len(links) == 2
-    script = next(s for s in re.findall(r'<script>(.*?)</script>', page, re.S) if 'function reportUrl' in s)
+    script = next(s for s in doc.scripts if 'function reportUrl' in s)
     result = run_js(
         'const location={origin:"https://dashboard.invalid"};\n'
         + 'const document={body:{dataset:{reportUrl:' + json.dumps(body['data-report-url']) + '}},'
@@ -184,7 +216,7 @@ def test_discovery_cards_escape_all_stored_text(dashboard, payload):
 @pytest.mark.parametrize('payload', PAYLOADS)
 def test_device_detail_and_alert_feeds_escape_stored_data(dashboard, payload):
     page = dashboard([])
-    script = max(re.findall(r'<script>(.*?)</script>', page, re.S), key=len)
+    script = max(Document(page).scripts, key=len)
     # Execute the actual rendered functions with a small DOM/fetch stub.
     source = (
         js_function(script, 'esc')
@@ -217,7 +249,7 @@ def test_device_detail_and_alert_feeds_escape_stored_data(dashboard, payload):
 
 
 def test_discovery_urls_only_allow_http_protocols(dashboard):
-    script = max(re.findall(r'<script>(.*?)</script>', dashboard([]), re.S), key=len)
+    script = max(Document(dashboard([])).scripts, key=len)
     function = js_function(script, 'safeHttpUrl')
     result = run_js(function + '\nconsole.log(JSON.stringify('
                     + '["javascript:alert(1)","data:text/html,bad","https://example.test/a?b=1&c=2"]'
@@ -227,7 +259,7 @@ def test_discovery_urls_only_allow_http_protocols(dashboard):
 
 @pytest.mark.parametrize('payload', PAYLOADS)
 def test_risk_register_and_issue_modal_keep_check_ids_out_of_code(dashboard, payload):
-    script = max(re.findall(r'<script>(.*?)</script>', dashboard([]), re.S), key=len)
+    script = max(Document(dashboard([])).scripts, key=len)
     result = run_js(
         'const payload=' + json.dumps(payload) + ';\n'
         + 'let _rrSev="all"; let _rrData=[{check_id:payload,title:payload,severity:"HIGH",'

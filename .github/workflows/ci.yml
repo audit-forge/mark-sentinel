@@ -68,6 +68,11 @@ jobs:
             .
           echo "=== Built binaries ==="
           ls -lh dist/
+      - name: Verify compiled inventory and session runtimes outside checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          timeout 30s env -u PYTHONPATH -u PYTHONHOME "$GITHUB_WORKSPACE/dist/agent" --verify-endpoint-inventory-runtime
+          timeout 30s env -u PYTHONPATH -u PYTHONHOME "$GITHUB_WORKSPACE/dist/agent" --verify-ai-session-runtime
       - name: Build image
         uses: docker/build-push-action@v5
         with:

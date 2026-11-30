@@ -67,6 +67,36 @@ def test_linux_agent_build_includes_access_monitor_runtime():
     command = text.split('# Compile agent binary', 1)[1]
     assert '--include-package=monitors' in command
     assert '--include-package=psutil' in command
+    assert 'shadow_ai_inventory.py' in before_agent
+    assert '--include-module=shadow_ai_inventory' in command
+
+
+def test_linux_inventory_source_is_available_in_compiler_stage(tmp_path):
+    text = (ROOT / 'scripts' / 'Dockerfile.build').read_text()
+    before_agent = text.split('# Compile agent binary', 1)[0]
+    for line in before_agent.splitlines():
+        if not line.startswith('COPY '):
+            continue
+        for source in line.split()[1:-1]:
+            if source.endswith('.py'):
+                shutil.copy2(ROOT / source, tmp_path)
+    # Only the staged compiler inputs, never the checkout, are importable.
+    command = [sys.executable, '-I', '-B', '-c', '''
+import sys
+sys.path.insert(0, sys.argv[1])
+import agent
+sys.argv = ['agent', '--verify-endpoint-inventory-runtime']
+agent.main()
+''', str(tmp_path)]
+    subprocess.run(
+        command, cwd=tmp_path, check=True, capture_output=True, timeout=30,
+    )
+    (tmp_path / 'shadow_ai_inventory.py').unlink()
+    result = subprocess.run(
+        command, cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 1
+    assert 'shadow_ai_inventory' in result.stderr
 
 
 @pytest.mark.parametrize('platform', ['linux', 'macos', 'windows'])
@@ -80,6 +110,8 @@ def test_native_build_includes_secure_runtime(tmp_path, monkeypatch, platform, e
     package_release._build_nuitka_binary(tmp_path, f'{entry}.py', entry, platform)
 
     command, = commands
+    if entry == 'agent':
+        assert '--include-module=shadow_ai_inventory' in command
     for flag in (
         '--follow-imports', '--include-module=outbound_http', '--include-module=crypto',
         '--include-package=connectors', '--include-package=monitors', '--include-package=psutil',
@@ -126,6 +158,11 @@ def test_release_workflow_checks_signed_and_extracted_runtime(platform):
     assert f"manifest['platform'] == '{platform}'" in commands
     assert '--help' in commands  # Neither current entry point implements --version.
     assert 'scripts/smoke_test_agent_session_runtime.py' in commands
+    smoke_steps = [step for step in steps if 'scripts/smoke_test_agent_session_runtime.py'
+                   in step.get('run', '')]
+    assert len(smoke_steps) == 1
+    assert 'steps.package.outputs.artifact' in str(smoke_steps[0])
+    assert not smoke_steps[0].get('continue-on-error', False)
     if platform == 'linux':
         assert './audit --help && ./agent --help' in commands
     else:

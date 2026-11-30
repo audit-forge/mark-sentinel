@@ -98,6 +98,8 @@ def _build_nuitka_binary(
         f'--output-dir={dist_dir}',
         str(source),
     ]
+    if script == 'agent.py':
+        cmd.append('--include-module=shadow_ai_inventory')
 
     # Onefile builds do not inherit macOS's certificate store. Ship certifi's
     # CA bundle so the compiled agent can verify Cloudflare HTTPS certificates.
