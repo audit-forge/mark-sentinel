@@ -113,14 +113,8 @@ docker run -d \
 # Connect to arckon-net so nginx can reach sentinel-admin for auth_request
 docker network connect arckon-net "$CONTAINER_NAME"
 
-# Regenerate the gateway proxy-token map so nginx can route to this customer.
-bash "$SCRIPT_DIR/regenerate_proxy_token_map.sh"
-
-# Remove any stale per-customer vhost from the old dedicated-port architecture.
-rm -f "${NGINX_CONF_DIR}/${CUSTOMER_ID}.conf"
-
-docker exec sentinel-nginx nginx -t
-docker exec sentinel-nginx nginx -s reload
+# Install/validate the shared gateway before retiring a stale dedicated vhost.
+bash "$SCRIPT_DIR/activate_customer_gateway.sh" "$CUSTOMER_ID"
 
 # Enable the Google Workspace Drive forwarder timer for every customer.
 # The service has ConditionPathExists=/etc/arckon-drive-forwarder/%i.env,

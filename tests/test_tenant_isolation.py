@@ -129,6 +129,8 @@ def test_provisioner_uses_shared_gateway_not_dedicated_vhost():
     source = PROVISION.read_text()
     assert "cat >" not in source or "nginx" not in source.split("cat >")[1].split("\n")[0], \
         "provision_customer.sh still generates an nginx vhost"
+    assert "activate_customer_gateway.sh" in source
+    source = (PROVISION.parent / "activate_customer_gateway.sh").read_text()
     assert "regenerate_proxy_token_map" in source, \
         "provision_customer.sh must regenerate the gateway proxy-token map"
     assert "rm -f" in source and ".conf" in source, \

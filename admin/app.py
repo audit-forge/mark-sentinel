@@ -516,6 +516,55 @@ async def agent_lookup(request: Request):
     })
 
 
+@app.get("/auth/ingest-lookup")
+async def ingest_lookup(request: Request):
+    """Route ingest credentials only; the destination still validates the bearer.
+
+    Fingerprints are mount-local routing metadata, never replacement credentials.
+    Only registry-backed, active and unsuspended customers are candidates.
+    """
+    import hashlib
+    import stat
+    from pathlib import Path
+    from fastapi.responses import Response
+    agent = await agent_lookup(request)
+    if agent.status_code == 200:
+        return agent
+    authorization = request.headers.get("Authorization", "")
+    if not authorization.startswith("Bearer ") or not authorization[7:].strip():
+        return Response(status_code=401)
+    fingerprint = hashlib.sha256(authorization[7:].strip().encode()).hexdigest()
+    root = Path(os.environ.get("CUSTOMER_DATA_ROOT", "/data"))
+    with get_conn() as conn:
+        customers = conn.execute(
+            "SELECT id FROM customers WHERE active=1 AND COALESCE(service_suspended,0)=0"
+        ).fetchall()
+    matches = []
+    for customer in customers:
+        cid = customer["id"]
+        if not _CUSTOMER_ID_PATTERN.fullmatch(cid):
+            continue
+        try:
+            fd = os.open(root / cid / "cloud_ingest_token.sha256",
+                         os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    continue
+                # A fingerprint is 64 ASCII hex bytes, optionally with one LF.
+                # Bound reads and reject malformed tenants without affecting others.
+                raw = stream.read(66)
+        except OSError:
+            continue
+        if not re.fullmatch(rb"[0-9a-fA-F]{64}\n?", raw):
+            continue
+        stored = raw[:64].decode("ascii").lower()
+        if secrets.compare_digest(stored, fingerprint):
+            matches.append(cid)
+    if len(matches) != 1:
+        return Response(status_code=401)
+    return Response(status_code=200, headers={"X-Sentinel-Customer-ID": matches[0]})
+
+
 # ── Dashboard ─────────────────────────────────────────────────────────────────
 
 @app.get("/dashboard", response_class=HTMLResponse)
@@ -815,7 +864,7 @@ async def add_customer(
         require_super_admin(request)
     except HTTPException:
         return RedirectResponse("/login")
-    cid = customer_id.lower().strip().replace(" ", "-")
+    cid = customer_id.strip().replace(" ", "-")
     if not _is_valid_customer_id(cid):
         return RedirectResponse("/customers?error=invalid_id", status_code=303)
     if tier not in ("standard", "plus"):
@@ -1897,7 +1946,7 @@ async def reseller_impersonate(request: Request):
         user = get_current_user(request)
     except HTTPException:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
-    if user["role"] != "customer_admin" or not user.get("customer_id"):
+    if user["role"] != "customer_admin" or not user.get("customer_id") or user.get("impersonated_by"):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
         body = await request.json()
@@ -1908,7 +1957,7 @@ async def reseller_impersonate(request: Request):
         return JSONResponse({"error": "customer_id is required"}, status_code=400)
     client_ip = request.client.host if request.client else ""
     with get_conn() as conn:
-        me = conn.execute("SELECT is_reseller, port FROM customers WHERE id=?", (user["customer_id"],)).fetchone()
+        me = conn.execute("SELECT is_reseller, port FROM customers WHERE id=? AND active=1", (user["customer_id"],)).fetchone()
         if not me or not me["is_reseller"]:
             return JSONResponse({"error": "this account is not flagged as a reseller MSP"}, status_code=403)
         target = conn.execute(
@@ -1919,6 +1968,15 @@ async def reseller_impersonate(request: Request):
             return JSONResponse({"error": "customer not found or not resold by this account"}, status_code=404)
         actor_row = conn.execute("SELECT email FROM users WHERE id=?", (user["sub"],)).fetchone()
         actor_email = actor_row["email"] if actor_row else (user.get("email") or "")
+        now = int(time.time())
+        # Expired sessions cannot authorize requests; retain their audit history.
+        conn.execute("DELETE FROM support_sessions WHERE expires_at<=?", (now,))
+        session_id = secrets.token_urlsafe(32)
+        conn.execute(
+            "INSERT INTO support_sessions (jti, actor_id, origin_customer_id, target_customer_id, expires_at) "
+            "VALUES (?,?,?,?,?)",
+            (session_id, user["sub"], user["customer_id"], target_id, now + 1800),
+        )
         conn.execute(
             "INSERT INTO audit_log (occurred_at, actor_name, actor_role, customer_id, action, target, details, ip_address) "
             "VALUES (?,?,?,?,?,?,?,?)",
@@ -1927,7 +1985,7 @@ async def reseller_impersonate(request: Request):
         )
     impersonation_token = create_token(
         user_id=f"impersonate:{user['sub']}:{target_id}", role="customer_admin", customer_id=target_id,
-        email=actor_email, impersonated_by=actor_email, expire_minutes=30,
+        email=actor_email, impersonated_by=actor_email, expire_minutes=30, jti=session_id,
     )
     return JSONResponse({
         "ok": True,
@@ -1940,7 +1998,7 @@ async def reseller_impersonate(request: Request):
 
 @app.post("/api/reseller/impersonate/end")
 async def reseller_impersonate_end(request: Request):
-    """Log the end of a support session. Called with the impersonation
+    """Revoke and audit the authenticated support session. Called with its
     token still active, before server.py swaps the browser's cookie back."""
     try:
         user = get_current_user(request)
@@ -1950,6 +2008,14 @@ async def reseller_impersonate_end(request: Request):
     if impersonated_by:
         client_ip = request.client.host if request.client else ""
         with get_conn() as conn:
+            revoked = conn.execute(
+                "UPDATE support_sessions SET revoked_at=? WHERE jti=? AND actor_id=? "
+                "AND target_customer_id=? AND revoked_at IS NULL AND expires_at>?",
+                (int(time.time()), user["jti"], user["support_actor_id"],
+                 user["customer_id"], int(time.time())),
+            )
+            if revoked.rowcount != 1:
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
             target = conn.execute("SELECT name FROM customers WHERE id=?", (user.get("customer_id"),)).fetchone()
             conn.execute(
                 "INSERT INTO audit_log (occurred_at, actor_name, actor_role, customer_id, action, target, details, ip_address) "

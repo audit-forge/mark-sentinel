@@ -1687,7 +1687,7 @@ def build(root: pathlib.Path, page: str | None = None) -> bytes:
 
         "<h3>Add an OpenAI spend key</h3>"
         "<ol>"
-        "<li>Sign in at <a href=\"https://platform.o_ai.com/\" target=\"_blank\">platform.o_ai.com</a>.</li>"
+        "<li>Sign in at <a href=\"https://platform.openai.com/\" target=\"_blank\">platform.openai.com</a>.</li>"
         "<li>Go to <b>Organization Settings → Admin keys</b>.</li>"
         "<li>Create a <b>Read only</b> admin key (starts with <code>sk-admin-...</code>).</li>"
         "<li>In Arckon AI Spend, click <b>Add / Rotate Key</b>.</li>"
@@ -1697,7 +1697,7 @@ def build(root: pathlib.Path, page: str | None = None) -> bytes:
 
         "<h3>Add an Anthropic spend key</h3>"
         "<ol>"
-        "<li>Sign in at <a href=\"https://console.a_nt.com/\" target=\"_blank\">console.a_nt.com</a>.</li>"
+        "<li>Sign in at <a href=\"https://console.anthropic.com/\" target=\"_blank\">console.anthropic.com</a>.</li>"
         "<li>Open <b>Settings → Organization</b>.</li>"
         "<li>Create an <b>Admin API key</b> with Usage and Cost access (starts with <code>sk-ant-admin01-...</code>).</li>"
         "<li>In Arckon, add the key under <b>Anthropic</b> and fetch.</li>"

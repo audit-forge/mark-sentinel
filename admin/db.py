@@ -97,6 +97,14 @@ def init_db():
                 details TEXT,
                 ip_address TEXT
             );
+            CREATE TABLE IF NOT EXISTS support_sessions (
+                jti TEXT PRIMARY KEY,
+                actor_id TEXT NOT NULL,
+                origin_customer_id TEXT NOT NULL,
+                target_customer_id TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                revoked_at INTEGER
+            );
             CREATE TABLE IF NOT EXISTS marketplace_fulfillment_sessions (
                 id TEXT PRIMARY KEY,
                 provider TEXT NOT NULL,
@@ -167,6 +175,44 @@ def revalidate_user(user_id) -> dict:
         "customer_id": row["customer_id"],
         "client_org_id": row["client_org_id"] if "client_org_id" in columns else None,
     }
+
+
+def revalidate_support_session(claims) -> dict:
+    """Synthetic support subjects confer only the originating reseller's access."""
+    subject = str(claims.get("sub", ""))
+    parts = subject.split(":")
+    if len(parts) != 3 or parts[0] != "impersonate" or not parts[1] or not parts[2]:
+        raise StaleSessionError("invalid support subject")
+    actor = revalidate_user(parts[1])
+    target_id = parts[2]
+    if (actor["role"] != "customer_admin" or not actor["customer_id"]
+            or claims.get("customer_id") != target_id
+            or claims.get("role") != "customer_admin" or not claims.get("impersonated_by")):
+        raise StaleSessionError("invalid support authorization")
+    jti = claims.get("jti")
+    if not isinstance(jti, str) or not jti:
+        raise StaleSessionError("support session carries no id")
+    with get_conn() as conn:
+        session = conn.execute(
+            "SELECT * FROM support_sessions WHERE jti=? AND revoked_at IS NULL AND expires_at>?",
+            (jti, int(time.time())),
+        ).fetchone()
+        if (not session or session["actor_id"] != actor["sub"]
+                or session["origin_customer_id"] != actor["customer_id"]
+                or session["target_customer_id"] != target_id):
+            raise StaleSessionError("support session unknown, expired or revoked")
+        parent = conn.execute("SELECT active, is_reseller FROM customers WHERE id=?",
+                              (actor["customer_id"],)).fetchone()
+        target = conn.execute("SELECT active, parent_customer_id, port FROM customers WHERE id=?",
+                              (target_id,)).fetchone()
+    # Service suspension blocks machines, not legitimate dashboard support.
+    if (not parent or not parent["active"] or not parent["is_reseller"]
+            or not target or not target["active"] or not target["port"]
+            or target["parent_customer_id"] != actor["customer_id"]):
+        raise StaleSessionError("support relationship revoked")
+    return {"sub": subject, "email": actor["email"], "role": "customer_admin",
+            "customer_id": target_id, "client_org_id": None,
+            "impersonated_by": actor["email"], "support_actor_id": actor["sub"]}
 
 
 @contextmanager

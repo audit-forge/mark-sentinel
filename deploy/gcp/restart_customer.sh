@@ -126,9 +126,6 @@ if [ "$READY" != true ]; then
   exit 1
 fi
 
-# Regenerate the gateway proxy-token map (in case the token changed).
-bash "$SCRIPT_DIR/regenerate_proxy_token_map.sh"
-
-docker exec sentinel-nginx nginx -t
-docker exec sentinel-nginx nginx -s reload
+# Regenerate the gateway proxy-token map and retire stale dedicated vhosts.
+bash "$SCRIPT_DIR/activate_customer_gateway.sh" "$CUSTOMER_ID"
 echo "Done: ${CONTAINER_NAME} restarted and nginx reloaded."

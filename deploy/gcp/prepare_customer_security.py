@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import re
 import secrets
 import stat
 import sys
+import tempfile
 
 
 CUSTOMER_UID = 999
@@ -100,6 +102,21 @@ def prepare(customer_id: str, data_root: Path, secret_root: Path, *, provision: 
     fd = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'w') as stream:
         stream.write(payload)
+
+    # Upgrade existing dedicated ingest credentials without exposing the secret
+    # to the admin UID or requiring the customer to retrieve/rotate its token.
+    ingest = data / 'cloud_ingest_token.txt'
+    if ingest.exists() or ingest.is_symlink():
+        token = private_file(ingest, CUSTOMER_UID, 0o600).decode('utf-8').strip()
+        with tempfile.NamedTemporaryFile(mode='w', dir=data, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(hashlib.sha256(token.encode()).hexdigest() + '\n')
+            os.fchown(stream.fileno(), CUSTOMER_UID, CUSTOMER_UID)
+            os.fchmod(stream.fileno(), 0o644)
+        try:
+            temporary.replace(data / 'cloud_ingest_token.sha256')
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def main() -> int:

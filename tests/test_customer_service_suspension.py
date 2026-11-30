@@ -1,5 +1,6 @@
 from pathlib import Path
 import importlib.util
+import ast
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -18,8 +19,14 @@ def test_customer_schema_migrates_service_suspension_columns(tmp_path):
 
 
 def test_agent_lookup_denies_suspended_customer_tokens():
-    assert "COALESCE(service_suspended,0)=0" in APP_SOURCE
-    assert APP_SOURCE.count("COALESCE(service_suspended,0)=0") == 2
+    functions = {node.name: node for node in ast.parse(APP_SOURCE).body
+                 if isinstance(node, ast.AsyncFunctionDef)}
+    for name in ("agent_lookup", "ingest_lookup"):
+        queries = [node.value for node in ast.walk(functions[name])
+                   if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                   and "SELECT id FROM customers WHERE" in node.value]
+        assert queries, name
+        assert all("COALESCE(service_suspended,0)=0" in query for query in queries), name
 
 
 def test_suspend_and_resume_are_super_admin_actions_with_audit_log():
