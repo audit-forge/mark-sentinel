@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.0.83 - 2026-11-30
+
+### Security
+- Escape agent-controlled dashboard content and scope fleet finding totals to authorized devices.
+- Preserve client organization and unassigned-device scope throughout report navigation and exports.
+- Revalidate reseller support authorization and revoke durable support sessions when access ends.
+- Route dedicated machine-ingest credentials independently of browser sessions, isolate malformed tenant metadata, and strip spoofed proxy identity headers.
+- Activate shared gateway updates with explicit approval, legacy-vhost ownership checks, serialized map updates, and transactional rollback.
+- Preserve the existing production gateway content-security and framing headers in the tracked template.
+
+### Verification
+- Full local regression suite passed: 1,595 tests before release metadata and security-header preservation.
+- Independent DeepSeek and Claude reviews completed; see `docs/SECURITY_HARDENING_VERIFICATION.md` for scope and deployment requirements.
+
 ## 1.0.82 - 2026-11-19
 
 ### Added

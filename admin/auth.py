@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from passlib.context import CryptContext
 from fastapi import Request, HTTPException
 
-from db import StaleSessionError, revalidate_user
+from db import StaleSessionError, revalidate_user, revalidate_support_session
 
 def _load_secret_key() -> str:
     key = os.environ.get("SECRET_KEY", "")
@@ -41,7 +41,7 @@ def verify_password(plain: str, hashed: str) -> bool:
 
 def create_token(user_id: str, role: str, customer_id: str | None, email: str = "",
                   client_org_id: str | None = None, impersonated_by: str | None = None,
-                  expire_minutes: int | None = None) -> str:
+                  expire_minutes: int | None = None, jti: str | None = None) -> str:
     payload = {
         "sub": user_id,
         "role": role,
@@ -54,6 +54,8 @@ def create_token(user_id: str, role: str, customer_id: str | None, email: str = 
     }
     if impersonated_by:
         payload["impersonated_by"] = impersonated_by
+    if jti:
+        payload["jti"] = jti
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
@@ -63,11 +65,14 @@ def get_current_user(request: Request) -> dict:
     if not token:
         raise HTTPException(status_code=401)
     try:
-        claims = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        claims = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM], options={"require": ["exp", "sub"]})
     except jwt.PyJWTError:
         raise HTTPException(status_code=401)
     try:
-        current = revalidate_user(claims.get("sub"))
+        if str(claims.get("sub", "")).startswith("impersonate:") or claims.get("impersonated_by"):
+            current = revalidate_support_session(claims)
+        else:
+            current = revalidate_user(claims.get("sub"))
     except StaleSessionError:
         raise HTTPException(status_code=401)
     return {**claims, **current}

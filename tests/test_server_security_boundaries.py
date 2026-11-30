@@ -249,18 +249,22 @@ def test_admin_post_relays_forward_validated_browser_provenance(dashboard, admin
     assert response.status == 200
     assert json.loads(response.body)['ok'] is True
     assert response.headers['Set-Cookie'].startswith('token=')
-    # Exercise the end relay with a registry-backed JWT, independently of
-    # the admin service's synthetic impersonation-subject validation.
-    headers['Cookie'] = 'token=' + token + '; sentinel_return_token=' + token + '; sentinel_return_url=/reseller'
+    support_token = response.headers['Set-Cookie'].split(';', 1)[0].removeprefix('token=')
+    assert client.get('/auth/verify', headers={'Cookie': 'token=' + support_token}).status_code == 200
+    headers['Cookie'] = 'token=' + support_token + '; sentinel_return_token=' + token + '; sentinel_return_url=/reseller'
     response = dashboard.request('POST', '/api/reseller/impersonate/end', {}, headers, role=None)
     assert response.status == 200
     assert json.loads(response.body) == {'ok': True, 'redirect_url': '/reseller'}
+    assert relayed[-1][1]['Cookie'] == 'token=' + support_token
+    assert client.get('/auth/verify', headers={'Cookie': 'token=' + support_token}).status_code == 401
+    assert client.get('/auth/verify', headers={'Cookie': 'token=' + token}).status_code == 200
     assert [path for path, _, _ in relayed] == ['/api/users/add', '/api/reseller/impersonate', '/api/reseller/impersonate/end']
     for _, forwarded, status in relayed:
         assert forwarded[provenance] == headers[provenance]
         assert status == 200
     with app.get_conn() as conn:
         assert conn.execute("SELECT COUNT(*) FROM audit_log WHERE action='impersonate_start'").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM audit_log WHERE action='impersonate_end'").fetchone()[0] == 1
     before = len(relayed)
     headers['Origin'] = 'https://evil.test'
     assert dashboard.request('POST', '/api/users/add', {}, headers, role=None).status == 403

@@ -426,18 +426,52 @@ def _cloud_ingest_token() -> str:
     path = ROOT / 'data' / 'cloud_ingest_token.txt'
     try:
         if path.is_file():
-            return path.read_text(encoding='utf-8').strip()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        token = secrets.token_urlsafe(32)
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            f.write(token + '\n')
-        return token
-    except FileExistsError:
-        return path.read_text(encoding='utf-8').strip()
+            token = path.read_text(encoding='utf-8').strip()
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            token = secrets.token_urlsafe(32)
+            try:
+                fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                token = path.read_text(encoding='utf-8').strip()
+            else:
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    f.write(token + '\n')
     except OSError:
         log.error('cloud ingest token unavailable', exc_info=True)
         return ''
+
+    # Routing metadata is best-effort and must not invalidate the secret.
+    import hashlib
+    import stat
+    import tempfile
+    fingerprint = path.with_suffix('.sha256')
+    digest = hashlib.sha256(token.encode()).hexdigest().encode('ascii')
+    try:
+        fd = os.open(fingerprint, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as f:
+            if stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                stored = f.read(66)
+                if stored in (digest, digest + b'\n'):
+                    return token
+    except OSError:
+        pass
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='wb', dir=path.parent, delete=False) as f:
+            temporary = Path(f.name)
+            f.write(digest + b'\n')
+        temporary.chmod(0o644)
+        temporary.replace(fingerprint)
+    except OSError:
+        log.warning('cloud ingest fingerprint publication unavailable')
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                log.warning('cloud ingest fingerprint temporary cleanup unavailable')
+    return token
 
 
 def _check_agent_token(submitted: str) -> bool:
@@ -896,9 +930,10 @@ function switchTier(t){{location.href='/api/fleet/mcp/report?tier='+t;}}
     return ''.join(parts)
 
 
-def _build_fleet_report_html(devices: list, tier: str, profile: str = '', profiles: list | None = None, status_filter: str = '', sev_filter: str = '', demo: bool = False) -> str:
+def _build_fleet_report_html(devices: list, tier: str, profile: str = '', profiles: list | None = None, status_filter: str = '', sev_filter: str = '', demo: bool = False, client_org: str | None = None) -> str:
     from datetime import datetime, timezone
     import html as _html
+    from urllib.parse import urlencode
 
     def esc(s):
         return _html.escape(str(s or ''))
@@ -936,7 +971,18 @@ def _build_fleet_report_html(devices: list, tier: str, profile: str = '', profil
         f'<input type="checkbox" class="rpt-cb" value="{v}"{" checked" if v in active_profiles else ""}> {lbl}</label>'
         for v, lbl in _rpt_profiles
     )
-    _pdf_profile_param = ('&profile=' + ','.join(active_profiles)) if active_profiles else ''
+    report_params = {'tier': tier, 'fmt': 'html'}
+    if active_profiles:
+        report_params['profile'] = ','.join(active_profiles)
+    if client_org is not None:
+        report_params['client_org'] = '__unassigned__' if client_org == '' else client_org
+    clear_url = '/api/fleet/report?' + urlencode(report_params)
+    if status_filter:
+        report_params['status'] = status_filter
+    if sev_filter:
+        report_params['sev'] = sev_filter
+    report_url = '/api/fleet/report?' + urlencode(report_params)
+    pdf_url = '/api/fleet/report?' + urlencode({**report_params, 'fmt': 'pdf'})
     _pdf_fname_suffix  = ('_' + '_'.join(active_profiles)) if active_profiles else ''
     _profile_label     = ', '.join(p.upper() for p in active_profiles) if active_profiles else ''
 
@@ -985,22 +1031,23 @@ tr:hover td{{background:#161b22}}
 </style>
 <script>
 {_THEME_TOGGLE_JS}
-var _sf='{status_filter}';
-function applyProfiles(){{
+function reportUrl(t){{
+  var url=new URL(document.body.dataset.reportUrl, location.origin);
   var checked=[...document.querySelectorAll('.rpt-cb:checked')].map(function(c){{return c.value;}});
-  var p=checked.length?'&profile='+checked.join(','):'';
-  var sf=_sf?'&status='+_sf:'';
-  location.href='/api/fleet/report?tier={tier}&fmt=html'+p+sf;
+  if(checked.length) url.searchParams.set('profile',checked.join(','));
+  else url.searchParams.delete('profile');
+  if(t) url.searchParams.set('tier',t);
+  return url.pathname+url.search;
+}}
+function applyProfiles(){{
+  location.href=reportUrl();
 }}
 function switchTier(t){{
-  var checked=[...document.querySelectorAll('.rpt-cb:checked')].map(function(c){{return c.value;}});
-  var p=checked.length?'&profile='+checked.join(','):'';
-  var sf=_sf?'&status='+_sf:'';
-  location.href='/api/fleet/report?tier='+t+'&fmt=html'+p+sf;
+  location.href=reportUrl(t);
 }}
 </script>
 {_THEME_EARLY_SCRIPT}
-</head><body>
+</head><body data-report-url="{esc(report_url)}">
 <div class="toolbar">
   <span style="font-size:13px;font-weight:600;color:#c9d1d9;margin-right:6px">Arckon</span>
   <button onclick="switchTier('executive')" style="{btn_style}{';color:#58a6ff;border-color:#1f6feb' if tier=='executive' else ''}">Executive</button>
@@ -1009,9 +1056,9 @@ function switchTier(t){{
   <span style="font-size:11px;color:#8b949e;white-space:nowrap;margin-left:6px">Profiles:</span>
   {_toolbar_cbs}
   <button onclick="applyProfiles()" style="{btn_style};color:#58a6ff;border-color:#1f6feb">Apply</button>
-  <a href="/api/fleet/report?tier={tier}&fmt=pdf{_pdf_profile_param}{'&status=' + status_filter if status_filter else ''}" download="sentinel_fleet_{tier}{_pdf_fname_suffix}.pdf" style="{btn_style};color:#3fb950;border-color:#238636">&#8659; Download PDF</a>
+  <a href="{esc(pdf_url)}" download="sentinel_fleet_{esc(tier)}{esc(_pdf_fname_suffix)}.pdf" style="{btn_style};color:#3fb950;border-color:#238636">&#8659; Download PDF</a>
   <button onclick="window.print()" style="{btn_style}">&#128438; Print</button>
-  {'<a href="/api/fleet/report?tier=' + tier + '&fmt=html' + _pdf_profile_param + '" style="' + btn_style + ';color:#f85149;border-color:#30363d">&#10005; Clear filter</a>' if status_filter else ''}
+  {'<a href="' + esc(clear_url) + '" style="' + btn_style + ';color:#f85149;border-color:#30363d">&#10005; Clear filter</a>' if status_filter or sev_filter else ''}
   {_THEME_BTN}
 </div>
 {'<div style="background:#1c2128;border:1px solid #30363d;border-radius:6px;padding:10px 18px;margin-bottom:20px;display:flex;align-items:center;justify-content:space-between"><span style="font-size:13px;font-weight:600;color:' + ('#f85149' if status_filter=='fail' else '#d29922' if status_filter=='warn' else '#58a6ff') + '">Showing: ' + esc(_status_label) + ' only — across all devices</span></div>' if status_filter else ''}
@@ -2386,20 +2433,36 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _api_reseller_impersonate_end(self):
-        """POST /api/reseller/impersonate/end — log the end of the support
+        """POST /api/reseller/impersonate/end — revoke the support
         session (while the impersonation token is still active), then
         restore the reseller's own token from the stashed cookie."""
         return_token = _get_cookie(self.headers, 'sentinel_return_token')
         return_url = _get_cookie(self.headers, 'sentinel_return_url')
+        support_token = _get_cookie(self.headers, 'token')
+        import re
+        # Validate header-safe compact JWT syntax before constructing a relay
+        # Cookie. Signature and session authorization remain the admin's job.
+        if (len(support_token) > 4096
+                or any(c in self.headers.get('Cookie', '') for c in '\r\n')
+                or not re.fullmatch(r'[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+', support_token)):
+            self._json({'error': 'unauthorized'}, 401)
+            return
         import urllib.request, urllib.error
         try:
             url = self._admin_panel_url() + '/api/reseller/impersonate/end'
-            req = urllib.request.Request(url, data=b'{}', method='POST',
-                                         headers=self._admin_relay_headers())
+            headers = self._admin_relay_headers()
+            # Revoke the authenticated session, never a body-supplied ID or the
+            # stashed return session. Do not relay other browser cookie secrets.
+            headers['Cookie'] = 'token=' + support_token
+            req = urllib.request.Request(url, data=b'{}', method='POST', headers=headers)
             with urllib.request.urlopen(req, timeout=5):
                 pass
+        except urllib.error.HTTPError as exc:
+            self._json({'error': 'support session revocation failed'}, exc.code)
+            return
         except Exception:
-            pass  # best-effort audit log; don't block the return on it
+            self._json({'error': 'support session revocation unavailable'}, 502)
+            return
 
         body = json.dumps({'ok': bool(return_token), 'redirect_url': return_url}).encode()
         self.send_response(200)
@@ -3835,7 +3898,7 @@ load();
                     self._send(500, b'PDF generation failed', 'text/plain')
                     return
 
-            html = _build_fleet_report_html(devices, tier, profile=profile, profiles=profiles, status_filter=status_filter, sev_filter=sev_filter, demo=_is_demo())
+            html = _build_fleet_report_html(devices, tier, profile=profile, profiles=profiles, status_filter=status_filter, sev_filter=sev_filter, demo=_is_demo(), client_org=org_scope)
             data = html.encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
@@ -7473,6 +7536,7 @@ def _build_endpoint_ai_rows(entries: list[dict], ts_now: int,
 
 
 def _build_shadow_section(shadow: list[dict], ts_now: int) -> str:
+    from html import escape
     _SOURCE_META = {
         'network':   ('&#127760;', '#a371f7', 'Network',   'AI service running on an unmanaged device'),
         'cloud_api': ('&#9729;',   '#58a6ff', 'Cloud API', 'Cloud AI API key found on a managed device'),
@@ -7498,7 +7562,7 @@ def _build_shadow_section(shadow: list[dict], ts_now: int) -> str:
         extra = len(models) - 5
         tags = ' '.join(
             f'<span style="background:#0d1117;border:1px solid #30363d;border-radius:3px;'
-            f'padding:1px 8px;font-size:11px;font-family:monospace;color:#c9d1d9">{m}</span>'
+            f'padding:1px 8px;font-size:11px;font-family:monospace;color:#c9d1d9">{escape(str(m))}</span>'
             for m in shown
         )
         if extra > 0:
@@ -7518,11 +7582,11 @@ def _build_shadow_section(shadow: list[dict], ts_now: int) -> str:
             src   = d.get('source', 'network')
             icon, color, src_label, _ = _SOURCE_META.get(src, _SOURCE_META['network'])
             sid   = d.get('id', 0)
-            host  = d.get('host', '')
-            port  = d.get('port', 0)
-            svc   = d.get('service', 'Unknown AI service')
-            detail = d.get('detail', '')
-            reporter = d.get('reporter_hostname', 'unknown')
+            host  = escape(str(d.get('host', '')))
+            port  = escape(str(d.get('port', 0)))
+            svc   = escape(str(d.get('service', 'Unknown AI service')))
+            detail = escape(str(d.get('detail', '')))
+            reporter = escape(str(d.get('reporter_hostname', 'unknown')))
             models = d.get('models') or []
             age   = _age(d.get('last_seen'))
             if src == 'network':
@@ -7540,9 +7604,8 @@ def _build_shadow_section(shadow: list[dict], ts_now: int) -> str:
             model_html = _model_tags(models) if models else (
                 '<span style="font-size:11px;color:#484f58">No model details available</span>'
             )
-            svc_js = svc.replace("'", "\\'")
             approve_btn = (
-                f'<button class="scan-btn" onclick="shadowApproveGlobally(\'{svc_js}\',this)" '
+                f'<button class="scan-btn" data-service="{svc}" onclick="shadowApproveGlobally(this.dataset.service,this)" '
                 f'style="font-size:11px;color:#a371f7;border-color:#6e40c9;margin-bottom:4px;display:block;width:100%">'
                 f'&#9733; Approve globally</button>'
             ) if src == 'saas_ai' else ''
@@ -7583,9 +7646,9 @@ def _build_shadow_section(shadow: list[dict], ts_now: int) -> str:
             row_parts: list[str] = []
             for d in items:
                 sid    = d.get('id', 0)
-                port   = d.get('port', 0)
-                svc    = d.get('service', 'Unknown AI service')
-                detail = d.get('detail', '')
+                port   = escape(str(d.get('port') or ''))
+                svc    = escape(str(d.get('service', 'Unknown AI service')))
+                detail = escape(str(d.get('detail', '')))
                 models = d.get('models') or []
                 age    = _age(d.get('last_seen'))
                 model_html = _model_tags(models) if models else (
@@ -7617,7 +7680,7 @@ def _build_shadow_section(shadow: list[dict], ts_now: int) -> str:
                 f'<div style="display:flex;align-items:center;gap:8px;padding:12px 14px 10px;'
                 f'background:#0f1f14;border-bottom:1px solid #1a3020;margin-bottom:10px">'
                 f'<span style="font-size:18px">&#128051;</span>'
-                f'<span style="font-weight:700;color:#e6edf3;font-size:14px">{reporter}</span>'
+                f'<span style="font-weight:700;color:#e6edf3;font-size:14px">{escape(str(reporter))}</span>'
                 f'<span style="font-size:10px;font-weight:700;padding:1px 7px;border-radius:3px;'
                 f'background:#1a3020;color:#3fb950;border:1px solid #3fb950;text-transform:uppercase">'
                 f'Docker Host</span>'
@@ -7651,6 +7714,7 @@ def _build_shadow_section(shadow: list[dict], ts_now: int) -> str:
 
 
 def _build_mcp_section(servers: list[dict], ts_now: int) -> str:
+    from html import escape
     _AUTH_META = {
         'none':     ('#f85149', 'No Auth',  'This MCP server accepts connections with no authentication — high risk'),
         'unknown':  ('#e3b341', 'Auth?',    'Authentication status could not be determined'),
@@ -7672,7 +7736,7 @@ def _build_mcp_section(servers: list[dict], ts_now: int) -> str:
         extra = len(tools) - 6
         tags = ' '.join(
             f'<span style="background:#0d1117;border:1px solid #30363d;border-radius:3px;'
-            f'padding:1px 8px;font-size:11px;font-family:monospace;color:#c9d1d9">{t}</span>'
+            f'padding:1px 8px;font-size:11px;font-family:monospace;color:#c9d1d9">{escape(str(t))}</span>'
             for t in shown
         )
         if extra > 0:
@@ -7704,12 +7768,12 @@ def _build_mcp_section(servers: list[dict], ts_now: int) -> str:
                 location_html = ('<span style="font-weight:700;color:#e6edf3;font-size:14px">'
                                  'MCP Server Process</span>')
                 sub_html = (f'<span style="font-size:11px;color:#6e7681;font-family:monospace">'
-                            f'{process_info[:80]}</span>') if process_info else ''
+                            f'{escape(str(process_info[:80]))}</span>') if process_info else ''
             else:
                 display = server_name or 'MCP Server'
                 location_html = (f'<span style="font-weight:700;color:#e6edf3;font-size:14px">'
-                                 f'{host}:{port}</span>')
-                sub_html = (f'<span style="font-size:12px;color:#58a6ff">{display}</span>')
+                                 f'{escape(str(host))}:{escape(str(port))}</span>')
+                sub_html = (f'<span style="font-size:12px;color:#58a6ff">{escape(str(display))}</span>')
 
             tool_html = _tool_tags(tools) if tools else (
                 '<span style="font-size:11px;color:#484f58">No tools enumerated</span>'
@@ -7740,7 +7804,7 @@ def _build_mcp_section(servers: list[dict], ts_now: int) -> str:
                 f'</div>'
                 f'<div style="text-align:right;flex-shrink:0">'
                 f'<div style="font-size:11px;color:#484f58;margin-bottom:3px">Found {age}</div>'
-                f'<div style="font-size:11px;color:#6e7681;margin-bottom:8px">via {reporter}</div>'
+                f'<div style="font-size:11px;color:#6e7681;margin-bottom:8px">via {escape(str(reporter))}</div>'
                 f'<button class="scan-btn" onclick="dismissMcp({sid})" '
                 f'style="font-size:11px;color:#6e7681;border-color:#30363d">Dismiss</button>'
                 f'</div></div></div>'
@@ -7872,6 +7936,9 @@ def _build_fleet_html(devices: list[dict], shadow: list[dict] | None = None,
     ai_inventory_summary = ai_inventory_summary or {}
     ts_now = int(time.time())
     import html as _html
+    from urllib.parse import quote
+    current_user_email = _html.escape(current_user_email)
+    current_user_impersonated_by = _html.escape(current_user_impersonated_by)
     governance_audit_html = ''
     if current_user_role in ('admin', 'customer_admin', 'super_admin') and ai_governance_audit:
         audit_rows = ''.join(
@@ -7962,27 +8029,30 @@ def _build_fleet_html(devices: list[dict], shadow: list[dict] | None = None,
         did  = d.get('device_id', '')
         hostname = d.get('hostname', 'unknown')
         profile  = d.get('profile', '') or ('kubernetes' if hostname.startswith('k8s:') else '')
+        did_url = quote(did, safe='')
+        did = _html.escape(did, quote=True)
+        hostname = _html.escape(hostname, quote=True)
         rows += f"""
-        <tr class="dev-row" onclick="selectDevice('{did}')">
+        <tr class="dev-row" data-device-id="{did}" onclick="selectDevice(this.dataset.deviceId)">
           <td class="dev-host">{hostname}</td>
-          <td>{d.get('platform','')}</td>
+          <td>{_html.escape(d.get('platform',''))}</td>
           <td class="c-red">{fail if not no_data else '—'}</td>
           <td class="c-yellow">{warn if not no_data else '—'}</td>
           <td class="c-green">{pas if not no_data else '—'}</td>
-          <td>{profile}</td>
+          <td>{_html.escape(profile)}</td>
           <td>{age}</td>
           <td><span class="risk-dot {rc}" title="{'No scan data yet' if no_data else ''}"></span></td>
           <td onclick="event.stopPropagation()" style="white-space:nowrap">
-            <button class="scan-btn" id="sb-{did}" onclick="openScanModal('{did}',this)">Scan ▾</button>
-            <button class="scan-btn" id="ub-{did}" onclick="updateDevice('{did}')"
+            <button class="scan-btn" id="sb-{did}" onclick="openScanModal(this.closest('tr').dataset.deviceId,this)">Scan ▾</button>
+            <button class="scan-btn" id="ub-{did}" onclick="updateDevice(this.closest('tr').dataset.deviceId)"
                     style="margin-left:4px;color:#CA8A04;border-color:#D1D5DB">Update</button>
-            <a href="/fleet/device/{did}/dashboard" target="_blank"
+            <a href="/fleet/device/{did_url}/dashboard" target="_blank"
                style="margin-left:8px;background:#fff;border:1px solid #D1D5DB;color:#6B7280;
                       border-radius:6px;padding:3px 10px;font-size:12px;text-decoration:none;
                       display:inline-block;white-space:nowrap;font-weight:500"
                onmouseover="this.style.borderColor='#4F46E5';this.style.color='#4F46E5'"
                onmouseout="this.style.borderColor='#D1D5DB';this.style.color='#6B7280'">Full Report</a>
-            <button class="scan-btn" onclick="removeDevice('{did}','{d.get('hostname','')}')"
+            <button class="scan-btn" data-hostname="{hostname}" onclick="removeDevice(this.closest('tr').dataset.deviceId,this.dataset.hostname)"
                     style="margin-left:4px;color:#f85149;border-color:#30363d;font-size:11px">Remove</button>
           </td>
         </tr>"""
@@ -7994,10 +8064,12 @@ def _build_fleet_html(devices: list[dict], shadow: list[dict] | None = None,
     total_warn = sum((d.get('warn_count') or 0) for d in devices)
     total_pass = sum((d.get('pass_count') or 0) for d in devices)
 
-    # Severity-based counts for stat cards (one query, all devices)
+    # Only reports belonging to the already-authorized visible devices contribute.
     _dash_ch = _dash_med = _dash_li = 0
     try:
-        for _rpt in (store or _get_store()).get_all_latest_reports():
+        for _device in devices:
+            _rpt = (_device['_report'] if '_report' in _device else
+                    (store or _get_store()).get_latest_report(_device['device_id']))
             _rjson = _rpt if isinstance(_rpt, dict) else {}
             for _f in _rjson.get('findings', _rjson.get('results', [])):
                 if _f.get('status') == 'SKIP':
@@ -9800,7 +9872,7 @@ function _deviceRow(d) {{
     : hostname.startsWith('k8s:')
     ? '<span style="font-size:10px;background:#D1FAE5;color:#065F46;border-radius:3px;padding:1px 5px;margin-left:6px;font-weight:600;vertical-align:middle">K8S</span>'
     : '';
-  return `<tr class="dev-row" onclick="selectDevice('${{esc(did)}}')" >
+  return `<tr class="dev-row" data-device-id="${{esc(did)}}" onclick="selectDevice(this.dataset.deviceId)" >
     <td class="dev-host">${{esc(displayName)}}${{typeBadge}}</td>
     <td>${{esc(d.platform||'')}}</td>
     <td class="c-red">${{noData ? '—' : fail}}</td>
@@ -9810,15 +9882,15 @@ function _deviceRow(d) {{
     <td>${{age}}</td>
     <td><span class="risk-dot ${{rc}}" title="${{noData ? 'No scan data yet' : ''}}"></span></td>
     <td onclick="event.stopPropagation()" style="white-space:nowrap">
-      <button class="scan-btn" id="sb-${{esc(did)}}" onclick="openScanModal('${{esc(did)}}',this)">Scan ▾</button>
-      <button class="scan-btn" id="ub-${{esc(did)}}" onclick="updateDevice('${{esc(did)}}')"
+      <button class="scan-btn" id="sb-${{esc(did)}}" onclick="openScanModal(this.closest('tr').dataset.deviceId,this)">Scan ▾</button>
+      <button class="scan-btn" id="ub-${{esc(did)}}" onclick="updateDevice(this.closest('tr').dataset.deviceId)"
               style="margin-left:4px;color:#CA8A04;border-color:#E5E7EB">Update</button>
-      <a href="/fleet/device/${{esc(did)}}/dashboard" target="_blank"
+      <a href="/fleet/device/${{esc(encodeURIComponent(did))}}/dashboard" target="_blank"
          style="margin-left:8px;background:#ffffff;border:1px solid #E5E7EB;color:#6B7280;
                 border-radius:4px;padding:3px 10px;font-size:12px;text-decoration:none;display:inline-block"
          onmouseover="this.style.borderColor='#4F46E5';this.style.color='#374151'"
          onmouseout="this.style.borderColor='#E5E7EB';this.style.color='#6B7280'">Full Report</a>
-      <button class="scan-btn" onclick="removeDevice('${{esc(did)}}','${{esc(d.hostname||'')}}')"
+      <button class="scan-btn" data-hostname="${{esc(d.hostname||'')}}" onclick="removeDevice(this.closest('tr').dataset.deviceId,this.dataset.hostname)"
               style="margin-left:4px;color:#DC2626;border-color:#E5E7EB;font-size:11px">Remove</button>
     </td>
   </tr>`;
@@ -9922,6 +9994,13 @@ function goToPage(p) {{
 function esc(s) {{
   if (!s) return '';
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}}
+
+function safeHttpUrl(value) {{
+  try {{
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : '#';
+  }} catch (_) {{ return '#'; }}
 }}
 
 async function removeDevice(did, hostname) {{
@@ -10036,12 +10115,12 @@ async function runDiscovery() {{
             </tr></thead>
             <tbody>`;
         for (const s of hostSvcs) {{
-          const httpStatus = s.status ? ` <span style="color:#9CA3AF;font-size:10px">(HTTP ${{s.status}})</span>` : '';
+          const httpStatus = s.status ? ` <span style="color:#9CA3AF;font-size:10px">(HTTP ${{esc(s.status)}})</span>` : '';
           html += `<tr style="border-top:1px solid #F3F4F6">
             <td style="padding:7px 12px;font-weight:600;color:#111827;white-space:nowrap">${{esc(s.service)}}</td>
-            <td style="padding:7px 8px;color:#6B7280;font-family:monospace;font-size:12px">${{s.port}}</td>
+            <td style="padding:7px 8px;color:#6B7280;font-family:monospace;font-size:12px">${{esc(s.port)}}</td>
             <td style="padding:7px 8px">${{modelBadges(s.models, s.service)}}</td>
-            <td style="padding:7px 8px;font-size:11px"><a href="${{esc(s.url)}}" target="_blank" style="color:#4F46E5;text-decoration:none;font-family:monospace">${{esc(s.url)}}</a>${{httpStatus}}</td>
+            <td style="padding:7px 8px;font-size:11px"><a href="${{esc(safeHttpUrl(s.url))}}" target="_blank" style="color:#4F46E5;text-decoration:none;font-family:monospace">${{esc(s.url)}}</a>${{httpStatus}}</td>
           </tr>`;
         }}
         html += '</tbody></table></div>';
@@ -10515,7 +10594,7 @@ async function refreshShadow() {{
         : '';
       const locationHtml = `<span style="font-weight:700;color:#111827;font-size:14px">${{esc(d.service)}}</span>${{endpointNote}}`;
       const subHtml = d.source === 'network'
-        ? `<div style="font-size:12px;color:${{src.color}};margin-bottom:8px">${{cnt > 1 ? cnt+' network endpoints' : esc(d.host)+(d.port?':'+d.port:'')}}</div>`
+        ? `<div style="font-size:12px;color:${{src.color}};margin-bottom:8px">${{cnt > 1 ? cnt+' network endpoints' : esc(d.host)+(d.port?':'+esc(d.port):'')}}</div>`
         : d.detail ? `<div style="font-size:12px;color:#6B7280;margin-bottom:8px">${{esc(d.detail)}}</div>` : '';
       const allModels = [...new Set(grp.flatMap(x => x.models||[]))];
       const modelSection = allModels.length
@@ -10535,9 +10614,9 @@ async function refreshShadow() {{
           </div>
           <div style="text-align:right;flex-shrink:0;min-width:130px">
             <div style="font-size:11px;color:#9CA3AF;margin-bottom:8px">Detected ${{age}}</div>
-            ${{d.source === 'saas_ai' ? `<button class="scan-btn" onclick="shadowApproveGlobally('${{esc(d.service)}}',this)" style="font-size:11px;color:#a371f7;border-color:#6e40c9;margin-bottom:4px;display:block;width:100%">&#9733; Approve globally</button>` : ''}}
+            ${{d.source === 'saas_ai' ? `<button class="scan-btn" data-service="${{esc(d.service)}}" onclick="shadowApproveGlobally(this.dataset.service,this)" style="font-size:11px;color:#a371f7;border-color:#6e40c9;margin-bottom:4px;display:block;width:100%">&#9733; Approve globally</button>` : ''}}
             <button class="scan-btn" onclick="navTo('inventory')" style="font-size:11px;color:#4F46E5;border-color:#4F46E5;margin-bottom:4px;display:block;width:100%">&#128196; View in Inventory</button>
-            <button class="scan-btn" onclick="dismissShadowGroup('${{allIds}}')" style="font-size:11px;color:#6e7681;border-color:#30363d;display:block;width:100%">Dismiss (temp)</button>
+            <button class="scan-btn" data-ids="${{esc(allIds)}}" onclick="dismissShadowGroup(this.dataset.ids)" style="font-size:11px;color:#6e7681;border-color:#30363d;display:block;width:100%">Dismiss (temp)</button>
           </div>
         </div>
       </div>`;
@@ -10554,7 +10633,7 @@ async function refreshShadow() {{
       const latestTs = Math.max(...items.map(i => i.last_seen || 0));
       const cntLabel = `${{items.length}} container${{items.length !== 1 ? 's' : ''}}`;
       const rowsHtml = items.map(d => {{
-        const portHtml   = d.port   ? `<span style="font-size:11px;color:#9CA3AF;font-family:monospace">:${{d.port}}</span>` : '';
+        const portHtml   = d.port   ? `<span style="font-size:11px;color:#9CA3AF;font-family:monospace">:${{esc(d.port)}}</span>` : '';
         const detailHtml = d.detail ? `<span style="font-size:11px;color:#6B7280;font-family:monospace">${{esc(d.detail)}}</span>` : '';
         const modelSection = (d.models||[]).length
           ? `<div style="display:flex;flex-wrap:wrap;gap:4px;align-items:center">${{_modelTags(d.models)}}</div>`
@@ -10643,7 +10722,7 @@ async function refreshMcp() {{
       const isProcess = s.source === 'process';
       const locationHtml = isProcess
         ? `<span style="font-weight:700;color:#111827;font-size:14px">MCP Server Process</span>`
-        : `<span style="font-weight:700;color:#111827;font-size:14px">${{esc(s.host)}}:${{s.port}}</span>`;
+        : `<span style="font-weight:700;color:#111827;font-size:14px">${{esc(s.host)}}:${{esc(s.port)}}</span>`;
       const subHtml = isProcess
         ? (s.process_info ? `<div style="font-size:11px;color:#6B7280;font-family:monospace;margin-bottom:6px">${{esc(s.process_info.substring(0,80))}}</div>` : '')
         : `<div style="font-size:12px;color:#4F46E5;margin-bottom:6px">${{esc(s.server_name || 'MCP Server')}}</div>`;
@@ -10691,18 +10770,18 @@ async function selectDevice(id) {{
                 padding:0 16px 0 0;background:#ffffff;border-radius:8px 8px 0 0;
                 border-bottom:1px solid #E5E7EB">
       <div style="display:flex;align-items:center;gap:0">
-        <button id="tab-btn-dash" onclick="showDashTab('${{id}}')"
+        <button id="tab-btn-dash" data-device-id="${{esc(id)}}" onclick="showDashTab(this.dataset.deviceId)"
           style="background:none;border:none;border-bottom:2px solid #58a6ff;color:#111827;
                  font-size:13px;font-weight:600;padding:10px 16px 8px;cursor:pointer">Dashboard</button>
-        <button id="tab-btn-trend" onclick="showTrendTab('${{id}}')"
+        <button id="tab-btn-trend" data-device-id="${{esc(id)}}" onclick="showTrendTab(this.dataset.deviceId)"
           style="background:none;border:none;border-bottom:2px solid transparent;color:#6B7280;
                  font-size:13px;font-weight:400;padding:10px 16px 8px;cursor:pointer">Trend</button>
       </div>
       <div style="display:flex;gap:8px;align-items:center">
         <span id="dash-title" style="font-size:12px;color:#6B7280"></span>
-        <a id="dash-ext" href="/fleet/device/${{id}}/dashboard" target="_blank"
+        <a id="dash-ext" href="/fleet/device/${{esc(encodeURIComponent(id))}}/dashboard" target="_blank"
            style="font-size:11px;color:#4F46E5;text-decoration:none">open in new tab ↗</a>
-        <a href="/fleet/device/${{id}}/report.pdf"
+        <a href="/fleet/device/${{esc(encodeURIComponent(id))}}/report.pdf"
            style="font-size:11px;color:#16A34A;text-decoration:none">&#8659; Download PDF</a>
         <button onclick="closeDevice()"
                 style="background:none;border:1px solid #E5E7EB;color:#6B7280;
@@ -10710,7 +10789,7 @@ async function selectDevice(id) {{
       </div>
     </div>
     <div id="device-dash-pane">
-      <iframe src="/fleet/device/${{id}}/dashboard"
+      <iframe src="/fleet/device/${{esc(encodeURIComponent(id))}}/dashboard"
               style="width:100%;height:calc(100vh - 280px);min-height:580px;
                      border:none;display:block;border-radius:0 0 8px 8px">
       </iframe>
@@ -10719,7 +10798,7 @@ async function selectDevice(id) {{
       <div id="trend-chart" style="color:#6B7280;font-size:13px">Loading trend data…</div>
     </div>`;
   try {{
-    const r = await fetch('/api/devices/' + id);
+    const r = await fetch('/api/devices/' + encodeURIComponent(id));
     if (r.ok) {{
       const d = await r.json();
       const el = document.getElementById('dash-title');
@@ -10753,7 +10832,7 @@ async function showTrendTab(id) {{
   if (!chart) return;
   chart.textContent = 'Loading…';
   try {{
-    const r = await fetch('/fleet/device/' + id + '/timeseries.json');
+    const r = await fetch('/fleet/device/' + encodeURIComponent(id) + '/timeseries.json');
     const data = await r.json();
     chart.innerHTML = renderTrendChart(data.points || []);
   }} catch (e) {{
@@ -11875,7 +11954,7 @@ function rrToggleForm(checkId, action) {{
   const rowId = 'rr-form-' + checkId.replace(/[^a-z0-9]/gi,'_');
   const existing = document.getElementById(rowId);
   if (existing) {{ existing.remove(); return; }}
-  const dataRow = document.querySelector(`tr[data-cid="${{checkId}}"]`);
+  const dataRow = [...document.querySelectorAll('tr[data-cid]')].find(row => row.dataset.cid === checkId);
   if (!dataRow) return;
   const e = _rrData.find(x => x.check_id === checkId) || {{}};
   const formRow = document.createElement('tr');
@@ -11899,8 +11978,8 @@ function rrToggleForm(checkId, action) {{
       <div><label style="font-size:11px;color:#6B7280;display:block;margin-bottom:3px">Expires <span style="color:#9CA3AF">(optional)</span></label>
        <input class="rr-input" id="rr-exp-${{checkId.replace(/[^a-z0-9]/gi,'_')}}" type="date" style="width:140px" value="${{e.override_expires ? new Date(e.override_expires*1000).toISOString().slice(0,10) : ''}}"></div>
       <div style="display:flex;gap:6px;padding-bottom:1px">
-        <button class="rr-save-btn" onclick="rrSaveOverride('${{checkId}}','${{action}}')">Save</button>
-        ${{e.override_action ? `<button class="rr-clear-btn" onclick="rrClearOverride('${{checkId}}')">Clear</button>` : ''}}
+        <button class="rr-save-btn" data-cid="${{esc(checkId)}}" data-action="${{esc(action)}}" onclick="rrSaveOverride(this.dataset.cid,this.dataset.action)">Save</button>
+        ${{e.override_action ? `<button class="rr-clear-btn" data-cid="${{esc(checkId)}}" onclick="rrClearOverride(this.dataset.cid)">Clear</button>` : ''}}
         <button class="rr-clear-btn" onclick="document.getElementById('${{rowId}}').remove()">Cancel</button>
       </div>
     </div>
@@ -11975,7 +12054,7 @@ function renderRiskRegister() {{
                    : e.override_action === 'false_positive' ? 'rr-row-fp' : '';
     const cid = e.check_id;
     const fpLabel = e.override_action === 'false_positive' ? 'Unmark FP' : 'False Positive';
-    const fpAction = e.override_action === 'false_positive' ? `rrClearOverride('${{esc(cid)}}')` : `rrToggleForm('${{esc(cid)}}','false_positive')`;
+    const fpAction = e.override_action === 'false_positive' ? "rrClearOverride(this.dataset.cid)" : "rrToggleForm(this.dataset.cid,'false_positive')";
     return `<tr class="${{rowClass}}" data-cid="${{esc(cid)}}">
       <td><span class="badge ${{SEV_CLS[e.severity]||'low'}}">${{esc(e.severity)}}</span></td>
       <td style="font-family:monospace;font-size:12px;color:#6B7280">${{esc(cid)}}</td>
@@ -11985,9 +12064,9 @@ function renderRiskRegister() {{
       <td style="color:#6B7280">${{e.days_open}}d</td>
       <td style="white-space:nowrap">${{overrideBadge}}</td>
       <td style="white-space:nowrap">
-        <button class="rr-act-btn" onclick="rrToggleForm('${{esc(cid)}}','accepted')" title="Accept this risk">Accept</button>
-        <button class="rr-act-btn" onclick="rrToggleForm('${{esc(cid)}}','assigned')" title="Assign to someone">Assign</button>
-        <button class="rr-act-btn" onclick="${{fpAction}}" title="Mark as false positive" style="color:#6B7280">${{fpLabel}}</button>
+        <button class="rr-act-btn" data-cid="${{esc(cid)}}" onclick="rrToggleForm(this.dataset.cid,'accepted')" title="Accept this risk">Accept</button>
+        <button class="rr-act-btn" data-cid="${{esc(cid)}}" onclick="rrToggleForm(this.dataset.cid,'assigned')" title="Assign to someone">Assign</button>
+        <button class="rr-act-btn" data-cid="${{esc(cid)}}" onclick="${{fpAction}}" title="Mark as false positive" style="color:#6B7280">${{fpLabel}}</button>
       </td>
     </tr>`;
   }}).join('');
@@ -12811,20 +12890,20 @@ async function loadActiveIssues() {{
       const isAlertEvent = Boolean(iss.alert_event_id);
       const ts = new Date(iss.last_seen * 1000);
       const timeStr = 'Last seen ' + ts.toLocaleDateString() + ' ' + ts.toLocaleTimeString([], {{hour:'2-digit',minute:'2-digit'}});
-      const cid = iss.check_id.replace(/'/g, '');
+      const cid = esc(iss.check_id);
       const idx = issues.indexOf(iss);
       const actions = isAlertEvent
         ? `<button onclick="event.stopPropagation();reviewActiveAlert(${{iss.alert_event_id}})" style="font-size:11px;padding:3px 10px;border-radius:4px;border:1px solid #16A34A;background:#F0FDF4;cursor:pointer;color:#16A34A;font-weight:600">Mark reviewed</button>`
-        : `<button onclick="event.stopPropagation();issueAction('${{cid}}','resolved')" style="font-size:11px;padding:3px 10px;border-radius:4px;border:1px solid #16A34A;background:#F0FDF4;cursor:pointer;color:#16A34A;font-weight:600">Resolved</button>
-           <button onclick="event.stopPropagation();issueAction('${{cid}}','false_positive')" style="font-size:11px;padding:3px 10px;border-radius:4px;border:1px solid #D1D5DB;background:#F9FAFB;cursor:pointer;color:#374151">False Positive</button>
-           <button onclick="event.stopPropagation();issueAction('${{cid}}','accepted')" style="font-size:11px;padding:3px 10px;border-radius:4px;border:1px solid #D1D5DB;background:#F9FAFB;cursor:pointer;color:#374151">Accept Risk</button>`;
+        : `<button data-cid="${{cid}}" onclick="event.stopPropagation();issueAction(this.dataset.cid,'resolved')" style="font-size:11px;padding:3px 10px;border-radius:4px;border:1px solid #16A34A;background:#F0FDF4;cursor:pointer;color:#16A34A;font-weight:600">Resolved</button>
+           <button data-cid="${{cid}}" onclick="event.stopPropagation();issueAction(this.dataset.cid,'false_positive')" style="font-size:11px;padding:3px 10px;border-radius:4px;border:1px solid #D1D5DB;background:#F9FAFB;cursor:pointer;color:#374151">False Positive</button>
+           <button data-cid="${{cid}}" onclick="event.stopPropagation();issueAction(this.dataset.cid,'accepted')" style="font-size:11px;padding:3px 10px;border-radius:4px;border:1px solid #D1D5DB;background:#F9FAFB;cursor:pointer;color:#374151">Accept Risk</button>`;
       return `<div onclick="openActiveIssueDetail(${{idx}})" style="cursor:pointer;background:#fff;border:1px solid ${{sevBg}};border-left:3px solid ${{sevColor}};border-radius:6px;padding:10px 14px;display:flex;gap:10px;align-items:flex-start;transition:border-color .15s" onmouseover="this.style.borderColor='#D1D5DB'" onmouseout="this.style.borderColor='${{sevBg}}'">
         <div style="min-width:64px;text-align:center;flex-shrink:0">
-          <div style="font-size:10px;font-weight:700;color:${{sevColor}};background:${{sevBg}};border-radius:4px;padding:2px 6px;white-space:nowrap">${{sev}}</div>
+          <div style="font-size:10px;font-weight:700;color:${{sevColor}};background:${{sevBg}};border-radius:4px;padding:2px 6px;white-space:nowrap">${{esc(sev)}}</div>
           <div style="font-size:10px;color:#6B7280;margin-top:3px">Active</div>
         </div>
         <div style="flex:1;min-width:0">
-          <div style="font-size:13px;color:#111827"><strong>${{iss.check_id}}</strong> on <strong>${{iss.hostname}}</strong> — ${{iss.title}}</div>
+          <div style="font-size:13px;color:#111827"><strong>${{esc(iss.check_id)}}</strong> on <strong>${{esc(iss.hostname)}}</strong> — ${{esc(iss.title)}}</div>
           <div style="font-size:11px;color:#9CA3AF;margin-top:4px">${{timeStr}}</div>
           <div style="margin-top:8px;display:flex;gap:6px">
             ${{actions}}
@@ -12903,7 +12982,7 @@ function openActiveIssueDetail(idx) {{
   modal.innerHTML = `
     <div style="display:flex;align-items:flex-start;gap:12px;margin-bottom:16px;flex-shrink:0">
       <div style="min-width:72px;text-align:center">
-        <div style="font-size:11px;font-weight:700;color:${{sevColor}};background:${{sevBg}};border-radius:4px;padding:3px 8px;white-space:nowrap">${{sev}}</div>
+        <div style="font-size:11px;font-weight:700;color:${{sevColor}};background:${{sevBg}};border-radius:4px;padding:3px 8px;white-space:nowrap">${{esc(sev)}}</div>
         <div style="font-size:10px;color:#6B7280;margin-top:4px">${{isAlertEvent ? 'Unreviewed alert' : 'Active Issue'}}</div>
       </div>
       <div style="flex:1;min-width:0">
@@ -12918,9 +12997,9 @@ function openActiveIssueDetail(idx) {{
       ${{remediationRow}}
     </div>
     <div style="display:flex;gap:8px;justify-content:flex-end;flex-shrink:0">
-      ${{isAlertEvent ? `<button onclick="event.stopPropagation();document.getElementById('alert-detail-overlay').remove();reviewActiveAlert(${{iss.alert_event_id}})" style="font-size:12px;padding:5px 14px;border:1px solid #16A34A;background:#F0FDF4;color:#16A34A;border-radius:4px;cursor:pointer;font-weight:600">Mark reviewed</button>` : `<button onclick="event.stopPropagation();document.getElementById('alert-detail-overlay').remove();issueAction('${{cid.replace(/'/g,'')}}','resolved')" style="font-size:12px;padding:5px 14px;border:1px solid #16A34A;background:#F0FDF4;color:#16A34A;border-radius:4px;cursor:pointer;font-weight:600">Resolved</button>
-      <button onclick="event.stopPropagation();document.getElementById('alert-detail-overlay').remove();issueAction('${{cid.replace(/'/g,'')}}','false_positive')" style="font-size:12px;padding:5px 14px;border:1px solid #D1D5DB;background:#F9FAFB;color:#374151;border-radius:4px;cursor:pointer">False Positive</button>
-      <button onclick="event.stopPropagation();document.getElementById('alert-detail-overlay').remove();issueAction('${{cid.replace(/'/g,'')}}','accepted')" style="font-size:12px;padding:5px 14px;border:1px solid #D1D5DB;background:#F9FAFB;color:#374151;border-radius:4px;cursor:pointer">Accept Risk</button>`}}
+      ${{isAlertEvent ? `<button onclick="event.stopPropagation();document.getElementById('alert-detail-overlay').remove();reviewActiveAlert(${{iss.alert_event_id}})" style="font-size:12px;padding:5px 14px;border:1px solid #16A34A;background:#F0FDF4;color:#16A34A;border-radius:4px;cursor:pointer;font-weight:600">Mark reviewed</button>` : `<button data-cid="${{esc(cid)}}" onclick="event.stopPropagation();document.getElementById('alert-detail-overlay').remove();issueAction(this.dataset.cid,'resolved')" style="font-size:12px;padding:5px 14px;border:1px solid #16A34A;background:#F0FDF4;color:#16A34A;border-radius:4px;cursor:pointer;font-weight:600">Resolved</button>
+      <button data-cid="${{esc(cid)}}" onclick="event.stopPropagation();document.getElementById('alert-detail-overlay').remove();issueAction(this.dataset.cid,'false_positive')" style="font-size:12px;padding:5px 14px;border:1px solid #D1D5DB;background:#F9FAFB;color:#374151;border-radius:4px;cursor:pointer">False Positive</button>
+      <button data-cid="${{esc(cid)}}" onclick="event.stopPropagation();document.getElementById('alert-detail-overlay').remove();issueAction(this.dataset.cid,'accepted')" style="font-size:12px;padding:5px 14px;border:1px solid #D1D5DB;background:#F9FAFB;color:#374151;border-radius:4px;cursor:pointer">Accept Risk</button>`}}
       <button onclick="document.getElementById('alert-detail-overlay').remove()" style="background:#111827;border:1px solid #111827;color:#fff;border-radius:4px;padding:5px 16px;font-size:12px;cursor:pointer;font-weight:600">Close</button>
     </div>`;
   overlay.appendChild(modal);
@@ -12957,20 +13036,20 @@ async function loadAlertEvents() {{
       let title = '';
       if (ev.event_type === 'new_shadow_ai') {{
         const srcLabel = ev.source === 'saas_ai' ? 'SaaS AI (active session)' : ev.source || 'network';
-        title = `<strong>${{ev.service || 'Unknown service'}}</strong> detected on <strong>${{ev.device}}</strong>`;
-        if (ev.host) title += ` — ${{ev.host}}`;
-        title += `<span style="font-size:11px;color:#6B7280;margin-left:8px">via ${{srcLabel}}</span>`;
+        title = `<strong>${{esc(ev.service || 'Unknown service')}}</strong> detected on <strong>${{esc(ev.device)}}</strong>`;
+        if (ev.host) title += ` — ${{esc(ev.host)}}`;
+        title += `<span style="font-size:11px;color:#6B7280;margin-left:8px">via ${{esc(srcLabel)}}</span>`;
       }} else {{
-        title = `<strong>${{ev.check_id || ev.event_type}}</strong> on <strong>${{ev.device}}</strong>`;
-        if (ev.title) title += ` — ${{ev.title}}`;
+        title = `<strong>${{esc(ev.check_id || ev.event_type)}}</strong> on <strong>${{esc(ev.device)}}</strong>`;
+        if (ev.title) title += ` — ${{esc(ev.title)}}`;
       }}
       const channelBadges = (ev.channels || '').split(',').filter(Boolean).map(c =>
-        `<span style="font-size:10px;background:#F3F4F6;color:#374151;border-radius:4px;padding:1px 6px;white-space:nowrap">${{c.trim()}}</span>`
+        `<span style="font-size:10px;background:#F3F4F6;color:#374151;border-radius:4px;padding:1px 6px;white-space:nowrap">${{esc(c.trim())}}</span>`
       ).join(' ');
       const reviewedStyle = ev.reviewed ? 'opacity:0.55;' : '';
       return `<div onclick="openAlertDetail(${{ev.id}})" style="${{reviewedStyle}}cursor:pointer;background:#fff;border:1px solid ${{ev.reviewed ? '#F3F4F6' : sevBg}};border-left:3px solid ${{ev.reviewed ? '#E5E7EB' : sevColor}};border-radius:6px;padding:12px 16px;display:flex;gap:12px;align-items:flex-start;transition:border-color .15s" onmouseover="this.style.borderColor='#D1D5DB'" onmouseout="this.style.borderColor='${{ev.reviewed ? '#F3F4F6' : sevBg}}'">
         <div style="min-width:64px;text-align:center">
-          <div style="font-size:10px;font-weight:700;color:${{sevColor}};background:${{sevBg}};border-radius:4px;padding:2px 6px;white-space:nowrap">${{sev}}</div>
+          <div style="font-size:10px;font-weight:700;color:${{sevColor}};background:${{sevBg}};border-radius:4px;padding:2px 6px;white-space:nowrap">${{esc(sev)}}</div>
           ${{ev.event_type === 'new_shadow_ai' ? '<div style="font-size:10px;color:#6B7280;margin-top:3px">Shadow AI</div>' : '<div style="font-size:10px;color:#6B7280;margin-top:3px">Finding</div>'}}
         </div>
         <div style="flex:1;min-width:0">
@@ -13061,7 +13140,7 @@ function openAlertDetail(id) {{
   modal.innerHTML = `
     <div style="display:flex;align-items:flex-start;gap:12px;margin-bottom:16px;flex-shrink:0">
       <div style="min-width:72px;text-align:center">
-        <div style="font-size:11px;font-weight:700;color:${{sevColor}};background:${{sevBg}};border-radius:4px;padding:3px 8px;white-space:nowrap">${{sev}}</div>
+        <div style="font-size:11px;font-weight:700;color:${{sevColor}};background:${{sevBg}};border-radius:4px;padding:3px 8px;white-space:nowrap">${{esc(sev)}}</div>
         <div style="font-size:10px;color:#6B7280;margin-top:4px">${{esc(eventTypeLabel)}}</div>
       </div>
       <div style="flex:1;min-width:0">
@@ -13181,7 +13260,7 @@ async function loadETMFStudies() {{
     const sel = document.getElementById('etmf-study-select');
     const studies = d.studies || [];
     sel.innerHTML = studies.length
-      ? studies.map(s => `<option value="${{s}}">${{s}}</option>`).join('')
+      ? studies.map(s => `<option value="${{esc(s)}}">${{esc(s)}}</option>`).join('')
       : '<option value="">No studies yet</option>';
     if (studies.length) {{
       document.getElementById('etmf-empty').style.display = 'none';
