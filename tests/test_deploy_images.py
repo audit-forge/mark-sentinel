@@ -314,6 +314,103 @@ def test_command_failure_does_not_leak_output(setup):
     assert 'SECRET' not in str(error.value)
 
 
+READINESS_FAILED = ('readiness result=failed stage=auth elapsed_ms=60000 attempts=60 '
+                    'health=200 status=200 container=running oom=0 exit=0 restarts=0')
+
+
+@pytest.mark.parametrize('root', [REPO, Path('/opt/sentinel')])
+def test_restart_failure_extracts_last_complete_safe_diagnostic(monkeypatch, root):
+    monkeypatch.setattr(deploy, 'ROOT', root)
+    last = READINESS_FAILED.replace('stage=auth', 'stage=probe_docker_timeout')
+    output = ('SECRET before\n' + READINESS_FAILED + '\nSECRET nearby\n' + last
+              + '\n' + READINESS_FAILED + ' SECRET suffix\nSECRET after\n'
+              + READINESS_FAILED)  # An unterminated final line is not complete.
+    monkeypatch.setattr(deploy.subprocess, 'run', lambda argv, **kwargs:
+                        subprocess.CompletedProcess(argv, 1, output, 'SECRET stderr\n'))
+    with pytest.raises(deploy.DeploymentError) as error:
+        deploy.run(['bash', str(root / 'deploy/gcp/restart_customer.sh'), 'tenant-1'])
+    assert str(error.value) == 'Command failed (exit 1): ' + last
+
+
+@pytest.mark.parametrize('argv', [
+    ['bash', '/opt/sentinel/deploy/gcp/restart_customer.sh', 'tenant'],
+    ['bash', 'deploy/gcp/restart_customer.sh', 'tenant'],
+    ['bash', str(REPO / 'deploy/gcp/../gcp/restart_customer.sh'), 'tenant'],
+    ['/bin/bash', str(REPO / 'deploy/gcp/restart_customer.sh'), 'tenant'],
+    ['bash', str(REPO / 'deploy/gcp/restart_customer.sh'), 'tenant', 'extra'],
+    ['bash', str(REPO / 'deploy/gcp/restart_customer.sh')],
+    ['bash', str(REPO / 'deploy/gcp/restart_customer.sh'), '../SECRET'],
+    ['bash', str(REPO / 'deploy/gcp/restart_customer.sh'), 'tenant\nSECRET'],
+    ['bash', str(REPO / 'deploy/gcp/restart_customer.sh'), 'a' * 64],
+])
+def test_restart_diagnostics_require_exact_command_and_valid_tenant(monkeypatch, argv):
+    monkeypatch.setattr(deploy.subprocess, 'run', lambda argv, **kwargs:
+                        subprocess.CompletedProcess(argv, 1, READINESS_FAILED + '\n', 'SECRET'))
+    with pytest.raises(deploy.DeploymentError) as error:
+        deploy.run(argv)
+    assert str(error.value) == 'Command failed (exit 1)'
+
+
+@pytest.mark.parametrize('output', [
+    READINESS_FAILED,
+    'SECRET ' + READINESS_FAILED + '\n',
+    READINESS_FAILED + ' SECRET\n',
+    READINESS_FAILED.replace('stage=auth', 'stage=SECRET') + '\n',
+    READINESS_FAILED.replace('container=running', 'container=SECRET') + '\n',
+    READINESS_FAILED.replace('elapsed_ms=60000', 'elapsed_ms=1000000') + '\n',
+    READINESS_FAILED.replace('attempts=60', 'attempts=1000') + '\n',
+    READINESS_FAILED.replace('health=200', 'health=600') + '\n',
+    READINESS_FAILED.replace('status=200', 'status=-1') + '\n',
+    READINESS_FAILED.replace('oom=0', 'oom=2') + '\n',
+    READINESS_FAILED.replace('exit=0', 'exit=1000') + '\n',
+    READINESS_FAILED.replace('restarts=0', 'restarts=1000000') + '\n',
+    READINESS_FAILED.replace('elapsed_ms=60000', 'elapsed_ms=060000') + '\n',
+    READINESS_FAILED.replace('status=200', 'status=\u0662\u0660\u0660') + '\n',
+    READINESS_FAILED.replace('stage=auth', 'stage=ready') + '\n',
+    READINESS_FAILED.replace('result=failed', 'result=ready') + '\n',
+    READINESS_FAILED + '\r\n',
+    READINESS_FAILED + '\x1b[0m\n',
+])
+def test_restart_rejects_non_allowlisted_or_incomplete_output(monkeypatch, output):
+    monkeypatch.setattr(deploy.subprocess, 'run', lambda argv, **kwargs:
+                        subprocess.CompletedProcess(argv, 1, output, READINESS_FAILED + '\nSECRET'))
+    with pytest.raises(deploy.DeploymentError) as error:
+        deploy.run(['bash', str(REPO / 'deploy/gcp/restart_customer.sh'), 'tenant'])
+    assert str(error.value) == 'Command failed (exit 1)'
+
+
+def test_safe_restart_failure_is_journaled_before_rollback(setup, monkeypatch, capsys):
+    docker, args, engine = setup
+    monkeypatch.setattr(deploy.time, 'sleep', lambda seconds: None)
+    original = docker.run
+    failed = False
+    message = 'Command failed (exit 1): ' + READINESS_FAILED
+
+    def run(argv, **kwargs):
+        nonlocal failed
+        if failed:
+            journal = json.loads((args.state_dir / 'transaction.json').read_text())
+            assert journal['failure'] == {'stage': 'mfd.restart', 'message': message}
+        result = original(argv, **kwargs)
+        if (not failed and argv == ['bash', str(REPO / 'deploy/gcp/restart_customer.sh'), 'mfd']):
+            failed = True
+            return subprocess.CompletedProcess(argv, 1,
+                'SECRET before\n' + READINESS_FAILED + '\nSECRET after\n', 'SECRET stderr')
+        return result
+
+    monkeypatch.setattr(deploy.subprocess, 'run', run)
+    with pytest.raises(deploy.DeploymentError) as error:
+        engine.deploy()
+    journal = json.loads((args.state_dir / 'transaction.json').read_text())
+    assert failed and journal['status'] == 'rolled_back'
+    assert journal['failure'] == {'stage': 'mfd.restart', 'message': message}
+    assert docker.aliases == OLD_ALIASES
+    assert docker.images['sentinel-admin'] == OLD_ADMIN
+    assert all(image == OLD for name, image in docker.images.items() if name != 'sentinel-admin')
+    captured = capsys.readouterr()
+    assert 'SECRET' not in str(error.value) + json.dumps(journal) + captured.out + captured.err
+
+
 @pytest.mark.parametrize('stage', ['zeta.restart', 'zeta.verify', 'zeta.runtime',
                                    'public-smoke.canary', 'public-smoke.final'])
 def test_failure_diagnosis_is_saved_before_rollback(setup, monkeypatch, capsys, stage):
@@ -453,23 +550,8 @@ def test_main_takes_exclusive_flock_before_engine(tmp_path, monkeypatch):
 
 def test_restart_strict_readiness_logic():
     source = (REPO / 'deploy/gcp/restart_customer.sh').read_text()
-    snippet = source.split('"import urllib.request, urllib.error, sys\n', 1)[1].split('" \\\n', 1)[0]
-    code = 'import urllib.request, urllib.error, sys\n' + snippet
-    import urllib.error
-    from unittest.mock import patch
-    class Response:
-        status = 200
-    for health, status, expected in [(200, 401, 0), (401, 401, 1),
-                                      (500, 401, 1), (200, 200, 1), (200, 503, 1)]:
-        def urlopen(url, **kwargs):
-            value = health if url.endswith('/health') else status
-            if value != 200:
-                raise urllib.error.HTTPError(url, value, '', {}, None)
-            return Response()
-        with patch('urllib.request.urlopen', urlopen), pytest.raises(SystemExit) as exit_info:
-            exec(code, {})
-        assert exit_info.value.code == expected
-    assert 'if [ "$READY" != true ]; then' in source
+    assert 'python3 "$SCRIPT_DIR/wait_customer_ready.py" "$CONTAINER_NAME"' in source
+    assert source.index('wait_customer_ready.py') < source.index('activate_customer_gateway.sh')
     assert '"$SENTINEL_IMAGE"' in source
 
 

@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.0.84 - 2026-11-30
+
+### Fixed
+- Replace the 15-attempt customer readiness loop with a bounded 60-second monotonic deadline while preserving health 200 and unauthenticated status 401 requirements.
+- Reject crashed, OOM-killed, or restarting candidates promptly and bound each local probe.
+- Retain strictly allowlisted readiness failure diagnostics in deployment journals without forwarding raw subprocess output or credentials.
+- Republish security hardening after the 1.0.83 live rollout safely rolled back at MF Dynamics readiness. The original failure cause remains unproven; its quarantined revision is not retried.
+
 ## 1.0.83 - 2026-11-30
 
 ### Security

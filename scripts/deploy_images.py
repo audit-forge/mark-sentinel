@@ -36,6 +36,15 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = re.compile(r'sha256:[0-9a-f]{64}')
 TENANT = re.compile(r'[a-z0-9][a-z0-9-]{0,62}')
+READINESS_FAILURE = re.compile(
+    r'readiness result=failed stage=(?:deadline|health|auth|'
+    r'inspect(?:_(?:deadline|docker_timeout|docker_error|invalid_result|'
+    r'container_oom|container_restarted|container_stopped))?|'
+    r'probe(?:_(?:deadline|docker_timeout|docker_error|invalid_result))?) '
+    r'elapsed_ms=(?:0|[1-9][0-9]{0,5}) attempts=(?:0|[1-9][0-9]{0,2}) '
+    r'health=(?:0|[1-5][0-9]{2}) status=(?:0|[1-5][0-9]{2}) '
+    r'container=(?:unknown|created|running|paused|restarting|removing|exited|dead) '
+    r'oom=[01] exit=(?:0|[1-9][0-9]{0,2}) restarts=(?:0|[1-9][0-9]{0,5})')
 PUBLIC_CHECK = '''
 import os
 from urllib.parse import urlsplit
@@ -93,7 +102,17 @@ def run(argv, *, env=None, input=None):
     except (OSError, subprocess.TimeoutExpired):
         raise DeploymentError('Command could not complete') from None
     if result.returncode:
-        raise DeploymentError('Command failed (exit ' + str(result.returncode) + ')')
+        message = 'Command failed (exit ' + str(result.returncode) + ')'
+        if (len(argv) == 3 and argv[0] == 'bash'
+                and argv[1] == str(ROOT / 'deploy/gcp/restart_customer.sh')
+                and TENANT.fullmatch(argv[2])):
+            # Only complete allowlisted helper lines may enter the journal.
+            # Never forward stderr, nearby output, or a partial final line.
+            for line in reversed(result.stdout.split('\n')[:-1]):
+                if READINESS_FAILURE.fullmatch(line):
+                    message += ': ' + line
+                    break
+        raise DeploymentError(message)
     return result.stdout
 
 
