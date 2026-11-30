@@ -1623,7 +1623,7 @@ def run_endpoint_inventory_cycle(config: dict) -> bool:
         entries = build_inventory_snapshot(config)
     except Exception as e:
         log.warning('Endpoint AI inventory scan error (non-fatal): %s', e)
-        return True
+        return False
 
     if not entries:
         log.info('Endpoint AI inventory: no AI tools detected')
@@ -2009,7 +2009,6 @@ def _uninstall_service() -> None:
 
 
 def main() -> None:
-    _set_process_name()
     ap = argparse.ArgumentParser(
         description='RiskRaven Arckon Agent',
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2028,11 +2027,45 @@ def main() -> None:
                     help='Run one scan and exit (default without --daemon)')
     ap.add_argument('--verify-ai-session-runtime', action='store_true',
                     help=argparse.SUPPRESS)
+    ap.add_argument('--verify-endpoint-inventory-runtime', action='store_true',
+                    help=argparse.SUPPRESS)
     ap.add_argument('--install-service',   action='store_true',
                     help='Install as a background launchd service (macOS) or systemd unit (Linux)')
     ap.add_argument('--uninstall-service', action='store_true',
                     help='Remove the installed background service')
     args = ap.parse_args()
+
+    if args.verify_endpoint_inventory_runtime:
+        try:
+            import shadow_ai_inventory as inventory
+            installed = inventory.discover_installed_ai_tools
+            running = inventory.discover_running_ai_processes
+            # Exercise the packaged builder without inspecting the host or config.
+            tool = {'tool_name': 'Runtime Fixture', 'tool_category': 'coding_assistant',
+                    'install_path': '/runtime-fixture', 'source': 'cli_tool'}
+            try:
+                inventory.discover_installed_ai_tools = lambda: [dict(tool)]
+                inventory.discover_running_ai_processes = lambda: [dict(tool)]
+                entries = inventory.build_inventory_snapshot(
+                    {'sanctioned_ai_tools': ['Runtime Fixture']})
+                expected = dict(tool, running=True, governance_status='sanctioned',
+                                risk_score=65, risk_band='HIGH', risk_dimensions={
+                                    'data_sensitivity': 15, 'validation_status': 20,
+                                    'regulatory_impact': 15, 'human_oversight': 10,
+                                    'change_control': 20})
+                if entries != [expected]:
+                    raise RuntimeError('unexpected inventory fixture snapshot')
+                inventory.discover_installed_ai_tools = lambda: []
+                inventory.discover_running_ai_processes = lambda: []
+                if inventory.build_inventory_snapshot({}) != []:
+                    raise RuntimeError('unexpected empty inventory snapshot')
+            finally:
+                inventory.discover_installed_ai_tools = installed
+                inventory.discover_running_ai_processes = running
+        except Exception as e:
+            log.error('Endpoint inventory runtime check failed: %s', e)
+            sys.exit(1)
+        return
 
     if args.verify_ai_session_runtime:
         try:
@@ -2042,6 +2075,7 @@ def main() -> None:
             sys.exit(1)
         return
 
+    _set_process_name()
     cfg = load_config(args.config)
 
     if args.server:

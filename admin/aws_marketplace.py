@@ -47,7 +47,7 @@ def get_entitlement(customer_id: str, product_code: str) -> dict[str, Any]:
         from botocore.config import Config
     except ImportError as exc:
         raise RuntimeError('boto3 is required for AWS Marketplace entitlements') from exc
-    client = boto3.client('marketplace-entitlement-service', region_name='us-east-1', config=Config(
+    client = boto3.client('marketplace-entitlement', region_name='us-east-1', config=Config(
         retries={'total_max_attempts': 3, 'mode': 'adaptive'},
         connect_timeout=5, read_timeout=15,
     ))

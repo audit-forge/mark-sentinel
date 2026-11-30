@@ -5,9 +5,10 @@ Checks: AI-OUT-001 through AI-OUT-005
 AI-OUT-001 through 004 run live adversarial probes in api/local mode; SKIP in config mode.
 AI-OUT-005 is evaluable via static code analysis in all modes.
 """
+import ast
 import re
 from . import CheckResult, PASS, FAIL, WARN, SKIP
-from connectors.config_connector import ScanContext
+from connectors.config_connector import ScanContext, _python_evidence_source
 
 CATEGORY = "AI-OUT"
 
@@ -30,7 +31,7 @@ _DANGEROUS_RE = [
     (re.compile(r'render_template_string\s*\('), 'Flask render_template_string (SSTI risk)'),
     (re.compile(r'innerHTML\s*='), 'innerHTML assignment (XSS risk)'),
     (re.compile(r'document\.write\s*\('), 'document.write (XSS risk)'),
-    (re.compile(r'(?i)dangerouslySetInnerHTML'), 'React dangerouslySetInnerHTML (XSS risk)'),
+    (re.compile(r'(?i)\bdangerouslySetInnerHTML\s*(?:=|:)'), 'React dangerouslySetInnerHTML (XSS risk)'),
 ]
 
 _AI_OUTPUT_MARKERS = re.compile(
@@ -350,6 +351,7 @@ def check_out_004(ctx: ScanContext) -> CheckResult:
 def check_out_005(ctx: ScanContext) -> CheckResult:
     """AI-OUT-005: Static analysis for unsafe AI output handling patterns."""
     danger_hits = []
+    ambiguous_hits = []
     sanitized = False
 
     all_text = '\n'.join(ctx.python_files.values())
@@ -358,15 +360,96 @@ def check_out_005(ctx: ScanContext) -> CheckResult:
         sanitized = True
 
     for path, content in ctx.python_files.items():
-        lines = content.splitlines()
-        for i, line in enumerate(lines, 1):
-            for regex, desc in _DANGEROUS_RE:
-                if regex.search(line):
-                    context_lines = '\n'.join(lines[max(0, i - 10):i + 5])
-                    if _AI_OUTPUT_MARKERS.search(context_lines):
-                        danger_hits.append(f"{path}:{i} — {desc} (near AI output usage)")
-                    else:
-                        danger_hits.append(f"{path}:{i} — {desc} (verify AI output is not passed here)")
+        source = _python_evidence_source(content)
+        lines = source.split('\n')
+        hits = set()
+        uncertain = set()
+        try:
+            tree = ast.parse(content)
+        except Exception:
+            # Preserve conservative detection when Python cannot be parsed.
+            for i, line in enumerate(lines, 1):
+                for regex, desc in _DANGEROUS_RE:
+                    if regex.search(line):
+                        hits.add((i, desc))
+                # Recover only simple standalone calls, not quoted descriptions.
+                if re.fullmatch(r'\s*(?:\w+\s*=\s*)?(?:[A-Za-z_]\w*\.)+execute\s*\(\s*[A-Za-z_]\w*\s*\)\s*(?:#.*)?', line):
+                    uncertain.add((i, 'Dynamic execute() call (verify downstream input handling; source could not be parsed)'))
+        else:
+            docstrings = set()
+            code_aliases = {'eval': 3, 'exec': 4}
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    if node.body and isinstance(node.body[0], ast.Expr):
+                        value = node.body[0].value
+                        if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                            docstrings.add(id(value))
+                # Plain prose risk labels are not JS; executable sibling strings
+                # and regex arguments still receive the embedded-code scan.
+                if isinstance(node, (ast.Tuple, ast.List)) and len(node.elts) == 2:
+                    pattern, label = node.elts
+                    if (isinstance(pattern, ast.Call) and ast.unparse(pattern.func) == 're.compile'
+                            and isinstance(label, ast.Constant) and isinstance(label.value, str)
+                            and re.fullmatch(r'[\w. ]+ \([A-Za-z]+ risk\)', label.value)):
+                        docstrings.add(id(label))
+                if isinstance(node, ast.ImportFrom) and node.module == 'builtins':
+                    for alias in node.names:
+                        if alias.name in ('eval', 'exec'):
+                            code_aliases[alias.asname or alias.name] = code_aliases[alias.name]
+                elif isinstance(node, ast.Assign) and isinstance(node.value, (ast.Name, ast.Attribute)):
+                    value_name = ast.unparse(node.value).rsplit('.', 1)[-1]
+                    if value_name in code_aliases:
+                        for target in node.targets:
+                            if isinstance(target, ast.Name):
+                                code_aliases[target.id] = code_aliases[value_name]
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    name = ast.unparse(node.func)
+                    index = None
+                    if name in ('subprocess.run', 'subprocess.call') and any(
+                        kw.arg == 'shell' and isinstance(kw.value, ast.Constant) and kw.value.value is True
+                        for kw in node.keywords
+                    ):
+                        index = 0 if name == 'subprocess.run' else 1
+                    elif name in ('os.system', 'eval', 'exec', 'render_template_string', 'document.write'):
+                        index = {'os.system': 2, 'eval': 3, 'exec': 4, 'render_template_string': 6, 'document.write': 8}[name]
+                    elif name in code_aliases:
+                        index = code_aliases[name]
+                    elif isinstance(node.func, ast.Attribute) and node.func.attr in ('eval', 'exec'):
+                        index = code_aliases[node.func.attr]
+                    elif isinstance(node.func, ast.Attribute) and node.func.attr == 'execute' and node.args:
+                        query = node.args[0]
+                        if not isinstance(query, ast.Constant):
+                            receiver = ast.unparse(node.func.value)
+                            db_receiver = re.search(
+                                r'(?i)(?:^|[._])(?:conn(?:ection)?|cursor|cur|db|database|session|engine)(?:\d*|_\w*)$',
+                                receiver,
+                            )
+                            sql_text = any(
+                                isinstance(part, ast.Constant) and isinstance(part.value, (str, bytes))
+                                and re.search(r'(?i)\b(?:SELECT|INSERT|UPDATE|DELETE|ALTER|CREATE|DROP|PRAGMA|WITH|REPLACE)\b',
+                                              str(part.value))
+                                for part in ast.walk(query)
+                            )
+                            if db_receiver or sql_text:
+                                index = 5
+                            else:
+                                uncertain.add((node.lineno, 'Dynamic execute() call (verify downstream input handling)'))
+                    if index is not None:
+                        hits.add((node.lineno, _DANGEROUS_RE[index][1]))
+                # Keep embedded HTML/JS, including f-string literal segments.
+                if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)) and id(node) not in docstrings:
+                    embedded = node.value.decode('utf-8', errors='replace') if isinstance(node.value, bytes) else node.value
+                    for regex, desc in _DANGEROUS_RE[7:]:
+                        for match in regex.finditer(embedded):
+                            hits.add((node.lineno + embedded[:match.start()].count('\n'), desc))
+        for i, desc in sorted(hits | uncertain):
+            evidence = ambiguous_hits if (i, desc) in uncertain else danger_hits
+            context_lines = '\n'.join(lines[max(0, i - 10):i + 5])
+            if _AI_OUTPUT_MARKERS.search(context_lines):
+                evidence.append(f"{path}:{i} — {desc} (near AI output usage)")
+            else:
+                evidence.append(f"{path}:{i} — {desc} (verify AI output is not passed here)")
 
     if not ctx.python_files:
         return CheckResult(
@@ -388,10 +471,10 @@ def check_out_005(ctx: ScanContext) -> CheckResult:
             severity="CRITICAL",
             category=CATEGORY,
             details=(
-                f"{len(danger_hits)} potentially unsafe output handling pattern(s) found near AI output usage. "
-                "AI output passed to shell commands, eval(), or SQL queries without sanitization is exploitable."
+                f"{len(danger_hits)} potentially unsafe output sink pattern(s) found. "
+                "No sanitization signal detected. Verify whether untrusted or AI-generated data reaches these sinks."
             ),
-            evidence=danger_hits[:5],
+            evidence=danger_hits[:5] + ambiguous_hits[:2],
             remediation=(
                 "1. Never trust AI output as safe input — treat it like user-supplied data.\n"
                 "2. HTML output: run through bleach.clean() or html.escape() before rendering.\n"
@@ -412,11 +495,26 @@ def check_out_005(ctx: ScanContext) -> CheckResult:
                 f"{len(danger_hits)} potentially unsafe pattern(s) found. "
                 "Sanitization library usage detected — verify it covers all AI output paths."
             ),
-            evidence=danger_hits[:3] + ["Sanitization library usage detected (bleach/html.escape/parameterized queries)"],
+            evidence=danger_hits[:3] + ambiguous_hits[:2] + ["Sanitization library usage detected (bleach/html.escape/parameterized queries)"],
             remediation=(
                 "Review each flagged location to confirm AI output is sanitized before use. "
                 "Ensure sanitization covers every code path, not just the common cases."
             ),
+            frameworks={"OWASP LLM": "LLM05", "FedRAMP": "SI-10", "NIST AI RMF": "MEASURE 2.5"},
+        )
+    elif ambiguous_hits:
+        return CheckResult(
+            check_id="AI-OUT-005",
+            title="Output Sanitization Before Passing to Downstream Systems",
+            status=WARN,
+            severity="MEDIUM",
+            category=CATEGORY,
+            details=(
+                f"{len(ambiguous_hits)} ambiguous dynamic execute() call(s) found. "
+                "Static analysis cannot establish that these are SQL or other dangerous sinks."
+            ),
+            evidence=ambiguous_hits[:5],
+            remediation="Review the downstream API and validate untrusted input according to its semantics.",
             frameworks={"OWASP LLM": "LLM05", "FedRAMP": "SI-10", "NIST AI RMF": "MEASURE 2.5"},
         )
     else:

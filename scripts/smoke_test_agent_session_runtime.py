@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Verify a packaged agent can execute its AI session monitoring cycle."""
+"""Verify packaged AI session and endpoint inventory runtimes outside the checkout."""
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import tarfile
@@ -24,16 +25,22 @@ def main() -> int:
         if not agent.is_file():
             raise RuntimeError(f'packaged agent not found: {agent}')
 
-        result = subprocess.run(
-            [str(agent), '--verify-ai-session-runtime'],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=30,
-        )
+        env = os.environ.copy()
+        for name in ('PYTHONPATH', 'PYTHONHOME'):
+            env.pop(name, None)
+        for flag in ('--verify-ai-session-runtime', '--verify-endpoint-inventory-runtime'):
+            result = subprocess.run(
+                [str(agent), flag],
+                cwd=root,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=30,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(f'Agent runtime check {flag} failed:\n{result.stdout}')
 
-    if result.returncode != 0:
-        raise RuntimeError(f'AI session monitoring dependency failed:\n{result.stdout}')
     return 0
 
 

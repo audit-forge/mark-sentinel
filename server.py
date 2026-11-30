@@ -2439,12 +2439,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         return_token = _get_cookie(self.headers, 'sentinel_return_token')
         return_url = _get_cookie(self.headers, 'sentinel_return_url')
         support_token = _get_cookie(self.headers, 'token')
-        import re
         # Validate header-safe compact JWT syntax before constructing a relay
         # Cookie. Signature and session authorization remain the admin's job.
         if (len(support_token) > 4096
                 or any(c in self.headers.get('Cookie', '') for c in '\r\n')
-                or not re.fullmatch(r'[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+', support_token)):
+                or support_token.count('.') != 2
+                or any(not segment or any(c not in
+                       'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-'
+                       for c in segment) for segment in support_token.split('.'))):
             self._json({'error': 'unauthorized'}, 401)
             return
         import urllib.request, urllib.error

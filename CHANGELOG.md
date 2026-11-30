@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Security And Reliability
+- Include shadow-AI inventory in compiled agents and gate compiled artifacts on a side-effect-free inventory runtime check.
+- Distinguish inventory collection failures from successful empty inventories.
+- Replace support-token regex validation with bounded ASCII segment validation and parse test script elements with HTMLParser.
+- Harden generated HTML reports against mixed-case script terminators and malicious report fields.
+- Preserve root gitignore scope and improve model/sink evidence classification without approving unknown providers or suppressing genuine findings.
+- Pin audited dependency versions and correct the Marketplace entitlement SDK service name, with offline SDK regression coverage.
+
 ## 1.0.84 - 2026-11-30
 
 ### Fixed

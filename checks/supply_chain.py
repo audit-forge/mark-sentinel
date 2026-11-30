@@ -10,7 +10,7 @@ import yaml
 
 from . import CheckResult, PASS, FAIL, WARN, SKIP, NA
 from .runtime import _ai_in_use
-from connectors.config_connector import ScanContext
+from connectors.config_connector import ScanContext, _python_evidence_source
 
 CATEGORY = "AI-SUPPLY"
 
@@ -41,7 +41,8 @@ _FLOATING_MODEL_RE = re.compile(
     r'|qwen[a-z0-9._-]*'              # Floating Qwen (Alibaba)
     r'|[a-zA-Z0-9-]+:latest'          # :latest tag
     r')'
-    r'(?:[:\-][a-zA-Z0-9._:-]+)?'
+    r'[a-zA-Z0-9._:/-]*'
+    r'(?![a-zA-Z0-9._:/-])'
     r'["\x27]?'
 )
 
@@ -66,10 +67,15 @@ _PINNED_MODEL_RE = re.compile(
     r'|[a-zA-Z0-9-]+:[a-zA-Z0-9._-]+(?:sha256:[a-f0-9]+)?'  # model:version-sha256:abc
     r')'
     r'(?:[:\-][a-zA-Z0-9._:-]+)?'
+    r'(?![a-zA-Z0-9._:/-])'
     r'["\x27]?'
 )
 
-_LATEST_TAG_RE = re.compile(r'(?i):\s*"?latest"?|"model"\s*:\s*"[^"]+:latest"')
+_LATEST_TAG_RE = re.compile(
+    r'''(?im)(?:["']([a-z_][\w.-]*)["']\s*[:=]\s*|'''
+    r'''(?<![\w./:-])([a-z_][\w.-]*)\s*(?:=\s*|:\s+))["']?'''
+    r'((?:[a-zA-Z0-9][a-zA-Z0-9._:/-]*:)?latest)(?![a-zA-Z0-9._:/-])'
+)
 
 # Unpinned dependency patterns (no version == or >=X.X.X)
 _UNPINNED_DEP_RE = re.compile(r'^([a-zA-Z0-9_-]+)\s*$|^([a-zA-Z0-9_-]+)\s*>=', re.MULTILINE)
@@ -501,11 +507,11 @@ def _model_hit_kind(text: str) -> str | None:
     # Ignore pure container image tags that happen to contain a colon
     if not _MODEL_FAMILY_RE.search(t):
         return None
+    if t.endswith(':latest'):
+        return 'floating'
     # A pinned reference has a version/date/digest after the model family name
     if re.search(r':\w{2,}|:\d{8}|\d{4}-\d{2}-\d{2}|\d{8}|sha256:[a-f0-9]{8,}', t):
         return 'pinned'
-    if ':latest' in t:
-        return 'floating'
     return 'floating'
 
 
@@ -531,6 +537,8 @@ def check_supply_005(ctx: ScanContext) -> CheckResult:
     # GLM/Kimi/Ollama usage often appears in Python source, shell scripts, .env, and Modelfiles.
     seen_hits = set()
     for path, content in ctx.files.items():
+        if path.endswith('.py'):
+            content = _python_evidence_source(content, omit_argparse_help=True)
         for regex in (_FLOATING_MODEL_RE, _PINNED_MODEL_RE):
             for m in regex.finditer(content):
                 hit = m.group(0).strip()
@@ -550,7 +558,7 @@ def check_supply_005(ctx: ScanContext) -> CheckResult:
                 elif kind == 'pinned':
                     pinned_hits.append(f"{path} — {hit}")
 
-    # Also check for :latest in actual config files
+    # Unknown model families still need latest-tag checks, but image tags do not.
     latest_hits: list[str] = []
     _config_exts = ('.json', '.yml', '.yaml', '.toml', '.cfg', '.ini', '.env', '.conf')
     # Exclude system package directories — installed packages (botocore, AWS SDKs,
@@ -566,8 +574,16 @@ def check_supply_005(ctx: ScanContext) -> CheckResult:
             continue
         if any(path.startswith(p) or ('/' + p) in path for p in _SYSTEM_PATH_PREFIXES):
             continue
-        if _LATEST_TAG_RE.search(content):
-            latest_hits.append(f"{path} — uses ':latest' tag")
+        active_content = '\n'.join(line for line in content.split('\n')
+                                   if not line.lstrip().startswith(('#', ';', '//')))
+        for match in _LATEST_TAG_RE.finditer(active_content):
+            key = (match.group(1) or match.group(2)).lower()
+            image_key = key in ('image', 'images', 'image_name', 'image_id') or key.endswith(
+                ('_image', '-image', '_images', '-images')
+            )
+            if not image_key or re.search(r'(?:^|[_.-])model(?:$|[_.-])', key):
+                latest_hits.append(f"{path} — uses 'latest' model version")
+                break
 
     # Build a separate, stable model-inventory evidence line for the AI-BOM.
     model_inventory_evidence = []

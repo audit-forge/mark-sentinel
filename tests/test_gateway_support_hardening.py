@@ -258,7 +258,8 @@ def test_browser_end_does_not_claim_revocation_or_restore_cookie_on_relay_failur
     '.payload.signature', 'header..signature', 'header.payload.',
     'header.pay+load.signature', 'header.payload.signature=',
     'header.pay load.signature', 'header.pay\tload.signature',
-    'header.payload.sign\u00e9', 'header.pay\r\nX-Evil: yes.signature',
+    'header.payload.sign\u00e9', 'header.\u0661.signature', 'header.\uff21.signature',
+    'header.pay/load.signature', 'header.pay\r\nX-Evil: yes.signature',
     'header.payload.signature\r\n', 'a' * 4093 + '.b.c',
 ])
 def test_browser_end_rejects_malformed_cookie_before_relay(srv, monkeypatch, token):
@@ -276,6 +277,38 @@ def test_browser_end_rejects_malformed_cookie_before_relay(srv, monkeypatch, tok
     relay.assert_not_called()
     handler.send_header.assert_not_called()
     assert handler.headers['Cookie'] == cookie
+
+
+@pytest.mark.parametrize('token', ['a.b.c', 'AZaz09_-.AZaz09_-.AZaz09_-', 'a' * 4092 + '.b.c'])
+def test_browser_end_relays_header_safe_syntax_for_downstream_auth(srv, monkeypatch, token):
+    handler = object.__new__(srv._Handler)
+    handler.headers = {'Cookie': 'token=' + token + '; sentinel_return_token=return-secret'}
+    handler._admin_panel_url = lambda: 'http://admin.test'
+    handler._admin_relay_headers = lambda: {}
+    handler._json = Mock()
+    handler.send_header = Mock()
+    relay = Mock(side_effect=urllib.error.HTTPError(
+        'http://admin.test/api/reseller/impersonate/end', 401, 'invalid signature', {}, None))
+    monkeypatch.setattr('urllib.request.urlopen', relay)
+    handler._api_reseller_impersonate_end()
+    assert relay.call_args.args[0].get_header('Cookie') == 'token=' + token
+    assert relay.call_args.args[0].data == b'{}'
+    assert handler._json.call_args.args == ({'error': 'support session revocation failed'}, 401)
+    handler.send_header.assert_not_called()
+
+
+@pytest.mark.parametrize('newline', ['\r', '\n', '\r\n'])
+def test_browser_end_rejects_newlines_elsewhere_in_raw_cookie(srv, monkeypatch, newline):
+    handler = object.__new__(srv._Handler)
+    handler.headers = {'Cookie': 'token=a.b.c; other=value' + newline + 'X-Evil: yes'}
+    handler._json = Mock()
+    handler.send_header = Mock()
+    relay = Mock()
+    monkeypatch.setattr('urllib.request.urlopen', relay)
+    handler._api_reseller_impersonate_end()
+    assert handler._json.call_args.args == ({'error': 'unauthorized'}, 401)
+    relay.assert_not_called()
+    handler.send_header.assert_not_called()
 
 
 def test_support_issuance_prunes_only_expired_sessions_and_retains_audit(admin, monkeypatch):

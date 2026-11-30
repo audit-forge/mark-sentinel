@@ -34,13 +34,14 @@ RUN python -m nuitka --onefile --assume-yes-for-downloads \
     audit.py
 
 # Copy remaining agent source files
-COPY agent.py discovery.py network_inventory.py ./
+COPY agent.py discovery.py network_inventory.py shadow_ai_inventory.py ./
 COPY monitors/ ./monitors/
 
 # Compile agent binary (agent.py + passive network inventory + connectors/)
 RUN python -m nuitka --onefile --assume-yes-for-downloads \
     --include-module=discovery \
     --include-module=network_inventory \
+    --include-module=shadow_ai_inventory \
     --include-module=outbound_http \
     --include-module=crypto \
     --include-package=monitors \
