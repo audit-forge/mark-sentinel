@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## 1.0.85 - 2026-11-30
 
 ### Security And Reliability
 - Include shadow-AI inventory in compiled agents and gate compiled artifacts on a side-effect-free inventory runtime check.
