@@ -62,3 +62,23 @@ The original dirty checkout remains untouched. Changes are prepared in the
 isolated release worktree. Claude review is complete; production integration,
 merge, signed publication, and deployment must be recorded separately after
 successful execution.
+
+## First production attempt and recovery
+
+Release 1.0.83 was signed and published from `148f2e9`, following PR #39 and
+successful required GitHub checks. Its health-gated rollout upgraded the admin
+and OPCO, then failed during MF Dynamics readiness. The deployment engine
+successfully rolled back every changed workload; the operator also restored
+the prior shared gateway/map and host checkout. Public login/API/CSRF/enrollment
+smoke checks passed for MF Dynamics, OPCO, and PIX after restoration.
+
+The failed candidate remained running without an observed crash/OOM during its
+approximately 18-second probe window. An isolated, network-disabled instance
+of the exact signed image with a consistent private snapshot passed health 200
+and unauthenticated status 401; the snapshot and diagnostic container were
+removed. These observations do not establish the original failure cause.
+
+The operator authorized a new 1.0.84 release with a monotonic 60-second deadline,
+bounded individual probes, explicit crash/OOM/restart checks, and strictly
+allowlisted diagnostic journal messages. Security checks and rollback remain
+enabled. The 1.0.83 quarantine and deployment high-water marks are preserved.

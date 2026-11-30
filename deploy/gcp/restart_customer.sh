@@ -97,35 +97,13 @@ docker run -d \
 
 docker network connect arckon-net "$CONTAINER_NAME"
 
-# Wait up to 15s for server to be healthy.
-# Require health 200 AND unauthenticated status 401 (auth enforcement).
-READY=false
-for i in $(seq 1 15); do
-  if docker exec "$CONTAINER_NAME" python3 -c \
-      "import urllib.request, urllib.error, sys
-try:
-    assert urllib.request.urlopen('http://localhost:7331/health', timeout=2).status == 200
-except Exception:
-    sys.exit(1)
-try:
-    urllib.request.urlopen('http://localhost:7331/api/status', timeout=2)
-    sys.exit(1)
-except urllib.error.HTTPError as e:
-    sys.exit(0 if e.code == 401 else 1)
-except Exception:
-    sys.exit(1)" \
-      2>/dev/null; then
-    echo "  healthy after ${i}s"
-    READY=true
-    break
-  fi
-  sleep 1
-done
-if [ "$READY" != true ]; then
-  echo "ERROR: ${CONTAINER_NAME} readiness exhausted" >&2
-  exit 1
-fi
+# A monotonic 60s budget bounds Docker calls and both HTTP probes. Require
+# health 200 AND unauthenticated status 401, without logging response bodies.
+python3 "$SCRIPT_DIR/wait_customer_ready.py" "$CONTAINER_NAME"
 
 # Regenerate the gateway proxy-token map and retire stale dedicated vhosts.
-bash "$SCRIPT_DIR/activate_customer_gateway.sh" "$CUSTOMER_ID"
+if ! bash "$SCRIPT_DIR/activate_customer_gateway.sh" "$CUSTOMER_ID" >/dev/null 2>&1; then
+  echo "ERROR: restart stage=gateway_activation result=failed" >&2
+  exit 1
+fi
 echo "Done: ${CONTAINER_NAME} restarted and nginx reloaded."
