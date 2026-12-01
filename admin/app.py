@@ -1,6 +1,7 @@
 import os
 import uuid
 import json
+import logging
 import re
 import secrets
 import sqlite3
@@ -21,6 +22,8 @@ from auth import hash_password, verify_password, create_token, get_current_user,
 from monitor import start_monitor
 from aws_marketplace import get_entitlement, resolve_customer
 from browser_security import browser_mutation_allowed, safe_return_url
+
+_log = logging.getLogger(__name__)
 
 app = FastAPI(docs_url=None, redoc_url=None)
 templates = Jinja2Templates(directory="templates")
@@ -145,6 +148,28 @@ async def sync_aws_marketplace_entitlement(request: Request, customer_id: str):
 
 def _is_valid_customer_id(customer_id: str) -> bool:
     return bool(_CUSTOMER_ID_PATTERN.fullmatch(customer_id))
+
+
+_CUSTOMER_DATA_ROOT = "/data"
+
+
+def _safe_customer_path(customer_id: str, *parts: str) -> str | None:
+    """Build a path under /data/{customer_id}/... with traversal/symlink rejection.
+
+    Returns the normalized absolute path, or None if customer_id is invalid or
+    the resulting path escapes the customer's own directory (defence-in-depth
+    on top of the strict _CUSTOMER_ID_PATTERN allowlist)."""
+    if not _is_valid_customer_id(customer_id):
+        return None
+    # Use realpath (not normpath): normpath only collapses ".." lexically and
+    # does NOT resolve symlinks, so a symlinked component under /data could
+    # redirect the final path outside the customer root while still appearing
+    # to start with base. realpath resolves actual symlink targets.
+    base = os.path.realpath(_CUSTOMER_DATA_ROOT)
+    target = os.path.realpath(os.path.join(base, customer_id, *parts))
+    if target != base and not target.startswith(base + os.sep):
+        return None
+    return target
 
 def _check_rate_limit(ip: str) -> bool:
     """Return True if the IP is allowed to attempt login, False if locked out."""
@@ -281,8 +306,8 @@ def _get_client_orgs(customer_id: str) -> list[dict]:
     """
     if not _is_valid_customer_id(customer_id):
         return []
-    db_file = f"/data/{customer_id}/customers.db"
-    if not os.path.isfile(db_file):
+    db_file = _safe_customer_path(customer_id, "customers.db")
+    if not db_file or not os.path.isfile(db_file):
         return []
     try:
         conn = sqlite3.connect(db_file)
@@ -794,10 +819,18 @@ async def serve_installer(filename: str):
     }
     if filename not in allowed:
         raise HTTPException(404)
+    # Defence-in-depth: reject any path-traversal characters even though the
+    # allowlist above already pins filename to a fixed set of literals.
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", filename) or ".." in filename:
+        raise HTTPException(404)
+    _installers_root = os.path.realpath("/installers")
     # Canonical root installers are copied to /installers during the admin
     # image build. Do not serve legacy admin-local installer copies.
     for candidate in [f"/installers/{filename}"]:
         if os.path.exists(candidate):
+            real = os.path.realpath(candidate)
+            if real != _installers_root and not real.startswith(_installers_root + os.sep):
+                raise HTTPException(404)
             data = open(candidate, "rb").read()
             # Strip UTF-8 BOM so Invoke-WebRequest + [scriptblock]::Create works in PS 5.1
             if data[:3] == b"\xef\xbb\xbf":
@@ -2130,8 +2163,9 @@ async def dns_inventory_analyze(request: Request):
         sys.path.insert(0, _base)
     try:
         from dns_connector import connect as dns_connect
-    except ImportError as e:
-        return JSONResponse({"error": f"DNS connector not available: {e}"}, status_code=500)
+    except ImportError:
+        _log.exception("dns_connector import failed for /dns-inventory/analyze")
+        return JSONResponse({"error": "DNS connector not available"}, status_code=500)
     form = await request.form(max_part_size=200*1024*1024)
     log_content = ""
     upload = form.get("log_file")
@@ -2148,9 +2182,9 @@ async def dns_inventory_analyze(request: Request):
     try:
         result = dns_connect(log_content=log_content, approved_domains=approved)
         return JSONResponse(result)
-    except Exception as exc:
-        import traceback as _tb
-        return JSONResponse({"error": f"Analysis failed: {exc}", "detail": _tb.format_exc()}, status_code=500)
+    except Exception:
+        _log.exception("dns_inventory analyze failed")
+        return JSONResponse({"error": "Analysis failed; see server logs"}, status_code=500)
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────

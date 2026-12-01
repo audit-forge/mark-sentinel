@@ -13,15 +13,115 @@ import sqlite3
 import threading
 import time
 import os
+import re
 from pathlib import Path
+
+
+_DB_NAME_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,128}\.(db|sqlite3?)")
+
+# Top-level directories directly under the filesystem root where an application
+# database must never live. An absolute path whose first component names one of
+# these is rejected even when it carries no ".." segment, because such a path
+# would otherwise bypass the traversal guard and target an operator-uncontrolled
+# location (e.g. /etc/agents.db). Anything else is treated as an operator-owned
+# data root (derived from the path's own parent): /app/data, a per-customer
+# mount, or a test tmp_path are all accepted.
+_SYSTEM_DIR_NAMES = frozenset({
+    'etc', 'proc', 'sys', 'dev', 'boot', 'root', 'usr', 'bin', 'sbin',
+    'lib', 'lib64', 'run',
+})
+
+
+def _assert_absolute_under_approved_root(p: Path,
+                                         root: Path | None,
+                                         env_var: str,
+                                         label: str) -> None:
+    """Reject an absolute path that escapes the approved data root.
+
+    The approved root is resolved, in priority order, from an explicit ``root``
+    argument, the ``env_var`` environment variable, or — as a derived fallback
+    — the path's own parent, provided that parent is not a system-controlled
+    directory. The env/parameter path is a strict allowlist (containment is
+    checked on the resolved path so a symlink cannot redirect outside the
+    root). The derived fallback keeps operator-managed data directories
+    usable without extra configuration while still blocking absolute paths
+    into system directories.
+    """
+    approved: Path | None = None
+    if root is not None:
+        approved = Path(root)
+    else:
+        env_root = os.environ.get(env_var)
+        if env_root:
+            approved = Path(env_root)
+
+    if approved is not None:
+        try:
+            resolved = p.resolve(strict=False)
+            approved_resolved = approved.resolve(strict=False)
+        except OSError as exc:
+            raise ValueError(
+                f"{label} must resolve under the approved data root"
+            ) from exc
+        try:
+            resolved.relative_to(approved_resolved)
+        except ValueError as exc:
+            raise ValueError(
+                f"{label} must resolve under the approved data root"
+            ) from exc
+        return
+
+    parent = p.parent
+    parts = parent.parts
+    if parts == ('/',):
+        raise ValueError(
+            f"{label} must not live directly under the filesystem root"
+        )
+    if len(parts) >= 2 and parts[0] == '/' and parts[1] in _SYSTEM_DIR_NAMES:
+        raise ValueError(
+            f"{label} must not target a system-controlled directory"
+        )
+
+
+def _validate_db_path(db_path: Path, root: Path | None = None) -> Path:
+    """Reject path traversal, unsafe filenames, and absolute paths that escape
+    the approved data root for the agent store database.
+
+    db_path is built upstream from a customer_id; this helper is
+    defence-in-depth so an unvalidated identifier can never traverse out of the
+    customer data root or create arbitrary database files. ``..`` traversal is
+    always rejected. Absolute paths are accepted only when they resolve under
+    the approved data root (an explicit ``root`` argument, the
+    ``SENTINEL_DATA_ROOT`` env var, or — as a derived fallback — the path's own
+    parent provided it is not a system-controlled directory such as ``/etc``);
+    an absolute path like ``/etc/agents.db`` is rejected while
+    ``/app/data/agents.db`` and a test ``tmp_path/agents.db`` are accepted.
+    Symlinked parent directories are rejected separately in ``AgentStore``
+    so a planted symlink cannot redirect the SQLite store outside the
+    operator-controlled root.
+    """
+    p = Path(db_path)
+    parts = p.parts
+    if ".." in parts:
+        raise ValueError("db path must not contain parent-directory traversal")
+    if not _DB_NAME_PATTERN.fullmatch(p.name):
+        raise ValueError("db filename must be a safe .db/.sqlite name")
+    if p.is_absolute():
+        _assert_absolute_under_approved_root(p, root, "SENTINEL_DATA_ROOT", "db path")
+    return p
 
 
 class AgentStore:
     """Thread-safe SQLite store for distributed agent scan reports."""
 
     def __init__(self, db_path: Path):
-        self._path = Path(db_path)
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._path = _validate_db_path(db_path)
+        parent = self._path.parent
+        if parent.is_symlink():
+            raise ValueError("db parent directory must not be a symlink")
+        parent.mkdir(parents=True, exist_ok=True)
+        if parent.is_symlink():
+            raise ValueError("db parent directory must not be a symlink")
         self._lock = threading.Lock()
         self._init_db()
 
@@ -394,6 +494,17 @@ class AgentStore:
                     ON endpoint_ai_inventory(last_seen DESC);
                 CREATE INDEX IF NOT EXISTS idx_endpoint_ai_inventory_gov
                     ON endpoint_ai_inventory(governance_status);
+
+                CREATE TABLE IF NOT EXISTS inventory_receipts (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id       TEXT NOT NULL,
+                    received_at     INTEGER NOT NULL,
+                    tool_count      INTEGER NOT NULL DEFAULT 0,
+                    delivery_status TEXT NOT NULL DEFAULT 'ok',
+                    empty_snapshot  INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_inventory_receipts_device
+                    ON inventory_receipts(device_id, received_at DESC);
 
                 CREATE TABLE IF NOT EXISTS endpoint_ai_governance_overrides (
                     client_org_id TEXT NOT NULL,
@@ -1239,6 +1350,46 @@ class AgentStore:
                 conn.execute(
                     "UPDATE endpoint_ai_inventory SET running=0 WHERE device_id=?",
                     (device_id,))
+
+    def record_inventory_receipt(self, device_id: str, tool_count: int,
+                                 delivery_status: str = 'ok',
+                                 empty_snapshot: bool = False) -> None:
+        """Record a device-bound delivery receipt for an accepted inventory push.
+
+        Provides observability for inventory delivery: every accepted
+        /api/agent/ai-inventory ingest writes a row bound to the reporting
+        device so missing or empty snapshots are auditable over time.
+        """
+        if not isinstance(device_id, str) or not device_id:
+            raise ValueError('device_id is required')
+        if not isinstance(tool_count, int) or tool_count < 0:
+            raise ValueError('tool_count must be a non-negative integer')
+        if delivery_status not in ('ok', 'failed'):
+            delivery_status = 'ok'
+        now = int(time.time())
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """INSERT INTO inventory_receipts
+                   (device_id, received_at, tool_count, delivery_status, empty_snapshot)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (device_id, now, tool_count, delivery_status,
+                 1 if empty_snapshot else 0))
+
+    def list_inventory_receipts(self, device_id: str, limit: int = 50) -> list[dict]:
+        """Return the most recent inventory delivery receipts for a device."""
+        if not isinstance(device_id, str) or not device_id:
+            return []
+        if not isinstance(limit, int) or limit < 1:
+            limit = 50
+        if limit > 500:
+            limit = 500
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                """SELECT device_id, received_at, tool_count, delivery_status, empty_snapshot
+                   FROM inventory_receipts WHERE device_id = ?
+                   ORDER BY received_at DESC LIMIT ?""",
+                (device_id, limit)).fetchall()
+        return [dict(r) for r in rows]
 
     def set_endpoint_ai_governance(self, inventory_id: int, status: str | None,
                                    changed_by: str, actor_role: str = '',

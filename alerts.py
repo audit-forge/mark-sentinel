@@ -215,7 +215,49 @@ def save_alert_config(path: Path, new_data: dict, existing_path: Path) -> None:
             'alert_unapproved_only': bool(triggers_raw.get('alert_unapproved_only', False)),
         },
     }
-    path.write_text(json.dumps(clean, indent=2), encoding='utf-8')
+    _write_alert_config(path, json.dumps(clean, indent=2))
+
+
+def _write_alert_config(path: Path, payload: str) -> None:
+    """Persist the alert config at 0600 (it carries SMTP passwords, PSA keys,
+    and webhook URLs). Fail-closed on chmod/mode-verification error and reject
+    symlinked parent directories so an attacker who can plant a symlink cannot
+    redirect the secret-bearing config outside the operator-controlled root."""
+    target = Path(path)
+    parent = target.parent
+    if parent.is_symlink():
+        raise ValueError('alert config parent directory must not be a symlink')
+    parent.mkdir(parents=True, exist_ok=True)
+    if parent.is_symlink():
+        raise ValueError('alert config parent directory must not be a symlink')
+    # Check is_symlink() WITHOUT exists() first: a dangling symlink returns
+    # False from exists() (the link target is missing), which would skip this
+    # guard and let os.open(O_CREAT) write through the link to an attacker path.
+    if target.is_symlink():
+        raise ValueError('alert config target must not be a symlink')
+    import os as _os
+    # O_NOFOLLOW rejects a symlink planted at the target name after the check
+    # (defence-in-depth against the mkdir/create race).
+    fd = _os.open(str(target), _os.O_WRONLY | _os.O_CREAT | _os.O_TRUNC | _os.O_NOFOLLOW, 0o600)
+    try:
+        _os.fchmod(fd, 0o600)
+        _os.write(fd, payload.encode('utf-8'))
+    except OSError:
+        _os.close(fd)
+        try:
+            target.unlink()
+        except OSError:
+            pass
+        raise
+    else:
+        _os.close(fd)
+    mode = target.stat().st_mode & 0o777
+    if mode != 0o600:
+        try:
+            target.unlink()
+        except OSError:
+            pass
+        raise OSError(f'alert config {target} has insecure mode {oct(mode)}; refusing to store config')
 
 
 # ── Alert firing ──────────────────────────────────────────────────────────────

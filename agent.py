@@ -1627,12 +1627,16 @@ def run_endpoint_inventory_cycle(config: dict) -> bool:
 
     if not entries:
         log.info('Endpoint AI inventory: no AI tools detected')
-        # Still report an empty snapshot so the server marks tools as not running
-        _report_ai_inventory([], config, device_id, hostname)
+        # Still report an empty snapshot so the server marks tools as not running.
+        if not _report_ai_inventory([], config, device_id, hostname):
+            log.warning('Endpoint AI inventory empty-snapshot delivery failed')
+            return False
         return True
 
     log.info('Endpoint AI inventory: %d tool(s) detected', len(entries))
-    _report_ai_inventory(entries, config, device_id, hostname)
+    if not _report_ai_inventory(entries, config, device_id, hostname):
+        log.warning('Endpoint AI inventory delivery failed')
+        return False
     return True
 
 

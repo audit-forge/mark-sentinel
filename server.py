@@ -59,6 +59,8 @@ import http.server
 import json
 import logging
 import os
+import re
+import ssl
 import hmac
 import secrets
 import mimetypes
@@ -95,6 +97,69 @@ _BASELINE_PROFILES = frozenset({
     'owasp_agentic', 'eu_ai_act', 'iso42001', 'atlas',
 })
 _BASELINE_PROFILE_PATH = ROOT / 'data' / 'baseline_profile.json'
+
+
+# ── header / path sanitization helpers ───────────────────────────────────────
+# Centralized guards so a tainted query string, cookie, or identifier can never
+# reach a response header (response splitting / cookie injection) or escape its
+# intended directory (path traversal).
+
+_SAFE_ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,128}$')
+_FILENAME_SAFE_RE = re.compile(r'[^A-Za-z0-9._-]')
+_COOKIE_BAD_CHARS = frozenset('\r\n;,"\\"\\')
+
+
+def _validate_path_identifier(value: str, label: str = 'identifier') -> str:
+    """Validate an identifier used as a filesystem path component.
+
+    Rejects empty, over-long, or traversal-bearing values so a tainted id can
+    never escape its intended directory. Allowed charset covers UUIDs, the
+    'default' tenant, and registry-generated customer ids.
+    """
+    if (not isinstance(value, str) or not _SAFE_ID_RE.fullmatch(value)
+            or '..' in value or value == '.'):
+        raise ValueError(f'invalid {label}')
+    return value
+
+
+def _assert_no_crlf(value: str, label: str = 'header value') -> str:
+    """Reject header values containing CR or LF (response-splitting guard)."""
+    if isinstance(value, str) and ('\r' in value or '\n' in value):
+        raise ValueError(f'{label} contains newline')
+    return value
+
+
+def _safe_cookie_value(value: str, *, max_len: int = 4096) -> str:
+    """Bound a cookie value to header-safe ASCII with no delimiter or newline.
+
+    Cookie attribute injection (via ';' or CR/LF) and over-long values are
+    rejected; non-string or empty values normalize to an empty string so the
+    caller still emits a well-formed Set-Cookie.
+    """
+    if not isinstance(value, str):
+        return ''
+    if len(value) > max_len:
+        raise ValueError('cookie value too long')
+    if value and any(ord(c) < 32 or ord(c) > 126 or c in _COOKIE_BAD_CHARS for c in value):
+        raise ValueError('cookie value contains invalid character')
+    return value
+
+
+def _safe_filename_component(value: str, *, fallback: str = 'report',
+                             max_len: int = 120) -> str:
+    """Sanitize a user-controlled string for a Content-Disposition filename.
+
+    Strips CR/LF, quote, and backslash and restricts to [A-Za-z0-9._-] so a
+    tainted org name can neither split the header nor break out of the quotes.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return fallback
+    cleaned = value.replace('"', '').replace('\\', '')
+    cleaned = _FILENAME_SAFE_RE.sub('_', cleaned)
+    cleaned = cleaned.strip('._-') or fallback
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].strip('._-') or fallback
+    return cleaned
 
 
 def _load_baseline_profile() -> str:
@@ -195,9 +260,12 @@ def _get_store(customer_id: str = 'default'):
             # Production runs one container per customer, with that customer's
             # database mounted directly at /app/data/agents.db. The nested path
             # is retained for monolithic/local multi-tenant deployments.
+            # Validate the identifier first so a tainted customer_id can never
+            # reach the filesystem even when the dedicated db happens to exist.
+            safe_customer_id = _validate_path_identifier(customer_id, 'customer_id')
             dedicated_db = ROOT / 'data' / 'agents.db'
             db_path = (dedicated_db if dedicated_db.exists()
-                       else ROOT / 'data' / 'customers' / customer_id / 'agents.db')
+                       else ROOT / 'data' / 'customers' / safe_customer_id / 'agents.db')
             _store_cache[customer_id] = AgentStore(db_path)
     return _store_cache[customer_id]
 
@@ -223,6 +291,10 @@ def _get_store_for_device(device_id: str):
     if customers_dir.exists():
         for cust_dir in customers_dir.iterdir():
             if not cust_dir.is_dir() or cust_dir.name == 'default':
+                continue
+            try:
+                _validate_path_identifier(cust_dir.name, 'customer_id')
+            except ValueError:
                 continue
             db = cust_dir / 'agents.db'
             if not db.exists():
@@ -306,6 +378,7 @@ _SPEND_SECRET_ROOT = Path(os.environ.get('SENTINEL_SPEND_SECRET_DIR', '/opt/sent
 
 def _spend_customer_dir(customer_id: str) -> Path:
     """Return the per-customer directory used by this customer's AgentStore."""
+    _validate_path_identifier(customer_id, 'customer_id')
     return ROOT / 'data' / 'customers' / customer_id
 
 
@@ -2418,6 +2491,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return
 
         original_token = _get_cookie(self.headers, 'token')
+        try:
+            original_token = _safe_cookie_value(original_token) if original_token else ''
+            safe_return_url = _safe_cookie_value(data.get('return_url', ''))
+            safe_token = _safe_cookie_value(data.get('token', ''))
+        except ValueError:
+            self._json({'error': 'invalid session token'}, 400)
+            return
         body = json.dumps({'ok': True, 'dashboard_url': data.get('dashboard_url', '')}).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
@@ -2426,9 +2506,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.send_header('Set-Cookie',
                 f'sentinel_return_token={original_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1800')
             self.send_header('Set-Cookie',
-                f'sentinel_return_url={data.get("return_url", "")}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1800')
+                f'sentinel_return_url={safe_return_url}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1800')
         self.send_header('Set-Cookie',
-            f'token={data.get("token", "")}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1800')
+            f'token={safe_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=1800')
         self.end_headers()
         self.wfile.write(body)
 
@@ -2466,12 +2546,25 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._json({'error': 'support session revocation unavailable'}, 502)
             return
 
+        # Validate the stashed return token BEFORE any status line or header
+        # is written. Otherwise a ValueError below would call self._json(...,400)
+        # after send_response(200) already wrote a status line, producing a
+        # malformed double-status response.
+        if return_token:
+            try:
+                safe_return = _safe_cookie_value(return_token)
+            except ValueError:
+                self._json({'error': 'invalid return token'}, 400)
+                return
+        else:
+            safe_return = ''
+
         body = json.dumps({'ok': bool(return_token), 'redirect_url': return_url}).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', len(body))
         if return_token:
-            self.send_header('Set-Cookie', f'token={return_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=28800')
+            self.send_header('Set-Cookie', f'token={safe_return}; Path=/; HttpOnly; SameSite=Lax; Max-Age=28800')
         self.send_header('Set-Cookie', 'sentinel_return_token=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0')
         self.send_header('Set-Cookie', 'sentinel_return_url=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0')
         self.end_headers()
@@ -5467,7 +5560,7 @@ load();
             branding_path = ROOT / 'data' / 'branding.json'
             branding = json.loads(branding_path.read_text()) if branding_path.exists() else {}
 
-            safe_org = (org_name or 'Report').replace(' ', '_').replace('/', '-')
+            safe_org = _safe_filename_component(org_name, fallback='Report')
             if fmt == 'pdf':
                 from eu_ai_act_report import generate_eu_ai_act_report_pdf
                 pdf_bytes = generate_eu_ai_act_report_pdf(enriched, org_name, branding)
@@ -5529,7 +5622,7 @@ load();
             shadow   = store.list_shadow_devices()
             from aibom_generator import generate_aibom_json
             bom = generate_aibom_json(enriched, org_name, shadow)
-            safe_org = (org_name or 'Fleet').replace(' ', '_').replace('/', '-')
+            safe_org = _safe_filename_component(org_name, fallback='Fleet')
             data = json.dumps(bom, indent=2).encode()
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
@@ -5551,7 +5644,7 @@ load();
                        for d in store.list_devices(client_org_id=self._scoped_client_org())]
             from aibom_generator import generate_aibom_csv
             data = generate_aibom_csv(devices, org_name, store.list_shadow_devices())
-            safe_org = (org_name or 'Fleet').replace(' ', '_').replace('/', '-')
+            safe_org = _safe_filename_component(org_name, fallback='Fleet')
             self.send_response(200)
             self.send_header('Content-Type', 'text/csv; charset=utf-8')
             self.send_header('Content-Disposition', f'attachment; filename="AI_BOM_{safe_org}.csv"')
@@ -5572,7 +5665,7 @@ load();
                        for d in store.list_devices(client_org_id=self._scoped_client_org())]
             from aibom_generator import generate_aibom_pdf
             data = generate_aibom_pdf(devices, org_name, store.list_shadow_devices())
-            safe_org = (org_name or 'Fleet').replace(' ', '_').replace('/', '-')
+            safe_org = _safe_filename_component(org_name, fallback='Fleet')
             self.send_response(200)
             self.send_header('Content-Type', 'application/pdf')
             self.send_header('Content-Disposition', f'attachment; filename="AI_BOM_{safe_org}.pdf"')
@@ -6407,6 +6500,12 @@ load();
             cust = self._get_agent_customer()
             store = _get_store(cust['id']) if cust else self._store()
             store.upsert_endpoint_ai_inventory(device_id, hostname, validated)
+            try:
+                store.record_inventory_receipt(
+                    device_id, len(validated),
+                    delivery_status='ok', empty_snapshot=not validated)
+            except Exception as receipt_err:
+                log.warning('inventory_receipts write failed: %s', receipt_err)
             self._json({'ok': True, 'count': len(validated)})
         except Exception as e:
             log.error('Endpoint AI inventory ingest error: %s', e)
@@ -7439,6 +7538,7 @@ body{{background:#0d1117;color:#e6edf3;font-family:-apple-system,BlinkMacSystemF
     # ── helpers ───────────────────────────────────────────────────────────────
 
     def _redirect(self, location: str):
+        _assert_no_crlf(location, 'Location')
         self.send_response(302)
         self.send_header('Location', location)
         self.send_header('Content-Length', '0')
@@ -7448,6 +7548,7 @@ body{{background:#0d1117;color:#e6edf3;font-family:-apple-system,BlinkMacSystemF
         self._send(404, b'Not found', 'text/plain')
 
     def _send(self, code: int, body: bytes, ct: str):
+        _assert_no_crlf(ct, 'Content-Type')
         self.send_response(code)
         self.send_header('Content-Type', ct)
         self.send_header('Content-Length', len(body))
@@ -13770,6 +13871,22 @@ async function loadPFChainStatus() {{
 </html>"""
 
 
+def _build_tls_context(cert_path, key_path, ssl_module=ssl):
+    """Build a server-side TLS context enforcing TLS 1.2 as the floor.
+
+    Older protocols (SSLv3/TLS 1.0/1.1) are insecure and must never be
+    negotiated by the dashboard listener. Extracted from main() so the
+    minimum_version enforcement is unit-testable without binding a socket.
+    Returns the configured SSLContext, or None when either path is empty.
+    """
+    if not cert_path or not key_path:
+        return None
+    ctx = ssl_module.SSLContext(ssl_module.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl_module.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cert_path, key_path)
+    return ctx
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser(description='Arckon Dashboard Server')
@@ -13858,10 +13975,8 @@ def main():
 
     tls_cert = os.environ.get('SENTINEL_TLS_CERT', '')
     tls_key  = os.environ.get('SENTINEL_TLS_KEY', '')
-    if tls_cert and tls_key:
-        import ssl as _ssl
-        ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(tls_cert, tls_key)
+    ctx = _build_tls_context(tls_cert, tls_key)
+    if ctx is not None:
         server.socket = ctx.wrap_socket(server.socket, server_side=True)
         scheme = 'https'
     else:

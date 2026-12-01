@@ -6,12 +6,38 @@ import re
 import shlex
 from fnmatch import fnmatch
 from pathlib import PurePosixPath
+from urllib.parse import urlparse
 from . import CheckResult, PASS, FAIL, WARN, NA
 from .runtime import _ai_in_use
 from connectors.config_connector import ScanContext
 
 CATEGORY = "AI-DEPLOY"
 PLAINTEXT_API_KEY_TITLE = "Plaintext Secret Outside Protected Secret Storage"
+
+# Matches http(s) URLs as they appear in config files / chat-webhook strings.
+# Used only to locate the URL carrying a matched credential so its host can be
+# parsed with urlparse instead of a fragile substring test.
+_URL_RE = re.compile(r'https?://[^\s"\'<>]+', re.IGNORECASE)
+
+
+def _host_of_url_containing(line: str, needle: str) -> str | None:
+    """Return the hostname of the URL in ``line`` that contains ``needle``.
+
+    A bare ``needle in line`` substring check is unsafe: a credential-looking
+    value could appear after an unrelated host (e.g. a redirect/query param)
+    and be misclassified. Parsing the URL that actually carries the value
+    avoids that false negative.
+    """
+    for match in _URL_RE.finditer(line):
+        url = match.group(0)
+        if needle in url:
+            try:
+                host = urlparse(url).hostname
+            except ValueError:
+                return None
+            if host:
+                return host.lower()
+    return None
 
 # API key patterns — only match values that look like real keys (long, opaque)
 _API_KEY_RE = [
@@ -163,6 +189,24 @@ def _is_env_path(path: str) -> bool:
     return name == '.env' or name.startswith('.env.') or name.endswith('.env')
 
 
+def _is_test_fixture_target(ctx: ScanContext) -> bool:
+    """Test fixtures and test directories use synthetic credentials and do not
+    ship real ``.env`` files, so the ``.gitignore`` gap warning is not actionable
+    for them. They are excluded from deploy-credential gitignore-gap scanning
+    per the policy in docs/SECURITY_BASELINE_TRIAGE_REMEDIATION.md and reported
+    as N/A (not applicable) — not PASS — so a non-actionable fixture target does
+    not inflate real customer scan scores. The API-key half of AI-DEPLOY-001
+    still runs (synthetic fixture keys are already excluded by the placeholder
+    classifier); real targets still WARN/FAIL."""
+    td = (ctx.target_dir or '').replace('\\', '/').rstrip('/')
+    segments = [s for s in td.split('/') if s]
+    if 'fixtures' in segments:
+        return True
+    if segments and segments[-1] in ('tests', 'test'):
+        return True
+    return False
+
+
 def _is_placeholder(val: str) -> bool:
     v = val.lower()
     return any(f in v for f in _PLACEHOLDER_FRAGMENTS) or len(val.strip()) < 8
@@ -219,8 +263,10 @@ def check_deploy_001(ctx: ScanContext) -> CheckResult:
             val = m.group(1) if m and m.lastindex else (m.group(0) if m else None)
             if m and not _is_placeholder(val):
                 # Google Chat incoming-webhook URLs include an AIza token as part
-                # of the webhook credential. They are not Gemini API keys.
-                if desc == 'Google/Gemini API key' and 'chat.googleapis.com/' in line:
+                # of the webhook credential. They are not Gemini API keys. Verify
+                # by parsing the URL that carries the key, not a bare substring.
+                if (desc == 'Google/Gemini API key'
+                        and _host_of_url_containing(line, val) == 'chat.googleapis.com'):
                     continue
                 key_hits.append((path, lineno, desc, line))
 
@@ -254,6 +300,39 @@ def check_deploy_001(ctx: ScanContext) -> CheckResult:
             frameworks={"OWASP LLM": "LLM07", "FedRAMP": "IA-5", "NIST AI RMF": "MANAGE 2.2"},
         )
     elif gi_issues:
+        if _is_test_fixture_target(ctx):
+            # Not applicable (N/A), not PASS: a test fixture / test directory uses
+            # synthetic credentials and ships no real .env, so the .gitignore gap
+            # warning is not actionable. Reporting PASS here would inflate real
+            # customer scan scores by counting a non-actionable fixture target as a
+            # passing CRITICAL check. N/A records the exclusion honestly without
+            # contributing a false positive to the pass column. The API-key half of
+            # AI-DEPLOY-001 still runs (synthetic keys are excluded by the
+            # placeholder classifier), and real deployment targets still WARN below.
+            return CheckResult(
+                check_id="AI-DEPLOY-001",
+                title="API Keys Not Exposed (Test Fixture — Not Applicable)",
+                status=NA,
+                severity="CRITICAL",
+                category=CATEGORY,
+                details=(
+                    "No API keys detected and the scanned target is a test fixture / test "
+                    "directory that uses synthetic credentials only. The .gitignore .env "
+                    "gap warning is not actionable for fixtures; this check is reported as "
+                    "N/A (not applicable) rather than PASS so it does not inflate real "
+                    "customer scan scores."
+                ),
+                evidence=[
+                    "Test fixture / test directory excluded from deploy-credential "
+                    "gitignore-gap scanning — synthetic credentials only (N/A, not PASS)",
+                    f"Scanned target: {ctx.target_dir}",
+                ],
+                remediation=(
+                    "No action required for fixtures. For real deployment targets, ensure "
+                    ".gitignore includes '.env' and '*.env'."
+                ),
+                frameworks={"OWASP LLM": "LLM07", "FedRAMP": "IA-5", "NIST AI RMF": "MANAGE 2.2"},
+            )
         return CheckResult(
             check_id="AI-DEPLOY-001",
             title="API Key Exposure Risk — .gitignore Gap",
