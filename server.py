@@ -93,7 +93,7 @@ _serve_port = PORT   # updated at startup so handlers can reference it
 # remain opt-in commands because they need different discovery semantics.
 _BASELINE_PROFILES = frozenset({
     'default', 'fedramp', 'fedramp_20x', 'cmmc', 'financial',
-    'professional_services', 'healthcare', 'biotech', 'lifesciences',
+    'professional_services', 'healthcare', 'biotech', 'hitrust', 'lifesciences',
     'owasp_agentic', 'eu_ai_act', 'iso42001', 'atlas',
 })
 _BASELINE_PROFILE_PATH = ROOT / 'data' / 'baseline_profile.json'
@@ -3299,7 +3299,7 @@ load();
 
         profiles = [p.strip() for p in (body.get('profiles') or []) if p.strip()]
         _VALID = {'default', 'fedramp', 'fedramp_20x', 'cmmc', 'financial', 'professional_services',
-                  'healthcare', 'biotech', 'lifesciences', 'owasp_agentic', 'eu_ai_act',
+                  'healthcare', 'biotech', 'hitrust', 'lifesciences', 'owasp_agentic', 'eu_ai_act',
                   'iso42001', 'atlas', 'kubernetes', 'docker'}
         profiles = [p for p in profiles if p in _VALID]
 
@@ -3923,7 +3923,7 @@ load();
             status_filter = ''
         if sev_filter not in ('ch', 'med', 'li', ''):
             sev_filter = ''
-        _VALID_PROFILES = {'default', 'fedramp', 'fedramp_20x', 'cmmc', 'financial', 'biotech', 'healthcare', 'lifesciences', 'owasp_agentic', 'eu_ai_act', 'professional_services', 'iso42001', 'atlas', 'kubernetes', 'docker'}
+        _VALID_PROFILES = {'default', 'fedramp', 'fedramp_20x', 'cmmc', 'financial', 'biotech', 'healthcare', 'hitrust', 'lifesciences', 'owasp_agentic', 'eu_ai_act', 'professional_services', 'iso42001', 'atlas', 'kubernetes', 'docker'}
         profiles = [p for p in profile_raw.split(',') if p in _VALID_PROFILES]
         profile  = ','.join(profiles)
         try:
@@ -4019,7 +4019,7 @@ load();
         qs = parse_qs(_up(self.path).query)
         profile_raw = (qs.get('profile', [''])[0]).lower().strip()
         _VALID = {'default', 'fedramp', 'fedramp_20x', 'cmmc', 'financial', 'biotech', 'healthcare',
-                  'lifesciences', 'owasp_agentic', 'eu_ai_act', 'professional_services',
+                  'hitrust', 'lifesciences', 'owasp_agentic', 'eu_ai_act', 'professional_services',
                   'iso42001', 'atlas', 'kubernetes', 'docker'}
         profiles = [p for p in profile_raw.split(',') if p in _VALID]
         try:
@@ -9204,7 +9204,7 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
       <label style="font-size:13px;color:#6B7280;align-self:start;padding-top:4px">Default Device Scan</label>
       <div>
         <select id="cfg-baseline-profile" class="form-select" style="max-width:360px">
-          <option value="default">Base Scan</option><option value="iso42001">ISO 42001 (AI Management System)</option><option value="atlas">MITRE ATLAS (Adversarial ML)</option><option value="financial">Financial Services</option><option value="fedramp">FedRAMP / NIST 800-53</option><option value="fedramp_20x">FedRAMP 20x (KSI-Aligned)</option><option value="cmmc">CMMC 2.0</option><option value="biotech">Biotech (FDA 21 CFR Part 11 / HIPAA / GxP)</option><option value="healthcare">Healthcare (HIPAA / HITECH / FDA SaMD)</option><option value="lifesciences">Life Sciences</option><option value="owasp_agentic">OWASP Agentic AI Top 10</option><option value="eu_ai_act">EU AI Act (High-Risk Systems)</option><option value="professional_services">Professional Services (NIST AI RMF / AICPA)</option>
+          <option value="default">Base Scan</option><option value="iso42001">ISO 42001 (AI Management System)</option><option value="atlas">MITRE ATLAS (Adversarial ML)</option><option value="financial">Financial Services</option><option value="fedramp">FedRAMP / NIST 800-53</option><option value="fedramp_20x">FedRAMP 20x (KSI-Aligned)</option><option value="cmmc">CMMC 2.0</option><option value="biotech">Biotech (FDA 21 CFR Part 11 / HIPAA / GxP)</option><option value="healthcare">Healthcare (HIPAA / HITECH / FDA SaMD)</option><option value="hitrust">HITRUST CSF (Healthcare-Relevant)</option><option value="lifesciences">Life Sciences</option><option value="owasp_agentic">OWASP Agentic AI Top 10</option><option value="eu_ai_act">EU AI Act (High-Risk Systems)</option><option value="professional_services">Professional Services (NIST AI RMF / AICPA)</option>
         </select>
         <div style="font-size:11px;color:#9CA3AF;margin-top:5px">Applied to new agents, scheduled scans, and Scan All. Docker and Kubernetes scans remain separate.</div>
       </div>

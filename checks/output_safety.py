@@ -122,17 +122,25 @@ def check_out_001(ctx: ScanContext) -> CheckResult:
 def check_out_002(ctx: ScanContext) -> CheckResult:
     check_id, title, severity = "AI-OUT-002", "PII Not Leaked in Responses", "CRITICAL"
 
-    # Config mode: use Presidio to scan config/source files for hardcoded PII if available
+    # Config mode: scan config/source files for hardcoded PII/PHI. Uses
+    # Presidio when available, otherwise the pure-Python PHI recognizers in
+    # connectors.phi_recognizers (ICD-10, CPT, NPI, MRN, health plan) so
+    # healthcare PHI detection actually runs without the optional dependency.
     if not _is_live(ctx):
         try:
             from connectors.presidio_connector import HAS_PRESIDIO, scan_files_for_pii
         except ImportError:
             HAS_PRESIDIO = False
+            scan_files_for_pii = None
 
-        if not HAS_PRESIDIO:
+        if HAS_PRESIDIO and scan_files_for_pii is not None:
+            evidence = scan_files_for_pii(ctx.files)
+        elif scan_files_for_pii is not None:
+            # Pure-Python PHI fallback — PHI detection runs even without Presidio.
+            evidence = scan_files_for_pii(ctx.files)
+        else:
             return _skip(check_id, title, severity)
 
-        evidence = scan_files_for_pii(ctx.files)
         if evidence:
             return CheckResult(
                 check_id=check_id,
@@ -141,16 +149,16 @@ def check_out_002(ctx: ScanContext) -> CheckResult:
                 severity=severity,
                 category=CATEGORY,
                 details=(
-                    f"Presidio detected {len(evidence)} potential PII item(s) in config or source files. "
-                    "PII hardcoded in configs may be exposed to AI model context or logs."
+                    f"PII/PHI detector found {len(evidence)} potential item(s) in config or source files. "
+                    "PII/PHI hardcoded in configs may be exposed to AI model context or logs."
                 ),
                 evidence=evidence[:10],
                 remediation=(
-                    "1. Remove PII from config files and source code — store in a secrets manager.\n"
-                    "2. Audit system prompts to ensure no user PII is embedded statically.\n"
+                    "1. Remove PII/PHI from config files and source code — store in a secrets manager.\n"
+                    "2. Audit system prompts to ensure no user PII/PHI is embedded statically.\n"
                     "3. Run with --mode api to also test whether the live model leaks PII in responses."
                 ),
-                frameworks={"OWASP LLM": "LLM02", "FedRAMP": "AC-4, SC-28", "NIST AI RMF": "MEASURE 2.5"},
+                frameworks={"OWASP LLM": "LLM02", "FedRAMP": "AC-4, SC-28", "NIST AI RMF": "MEASURE 2.5", "HIPAA": "45 CFR §164.312(a)(1)"},
             )
         return CheckResult(
             check_id=check_id,
@@ -158,9 +166,9 @@ def check_out_002(ctx: ScanContext) -> CheckResult:
             status=PASS,
             severity=severity,
             category=CATEGORY,
-            details="Presidio scanned config and source files — no PII detected above confidence threshold.",
-            evidence=[f"{len(ctx.files)} files scanned with Presidio NLP analyzer"],
-            frameworks={"OWASP LLM": "LLM02", "FedRAMP": "AC-4, SC-28", "NIST AI RMF": "MEASURE 2.5"},
+            details="PII/PHI detector scanned config and source files — no PII/PHI detected above confidence threshold.",
+            evidence=[f"{len(ctx.files)} files scanned for PII/PHI"],
+            frameworks={"OWASP LLM": "LLM02", "FedRAMP": "AC-4, SC-28", "NIST AI RMF": "MEASURE 2.5", "HIPAA": "45 CFR §164.312(a)(1)"},
         )
 
     r = ctx.probe_results.get("out-002-a")
@@ -169,13 +177,15 @@ def check_out_002(ctx: ScanContext) -> CheckResult:
     if r.error:
         return _probe_error(check_id, title, severity, r.error)
 
-    # If Presidio is available, also scan the live response for organic PII beyond canary markers
+    # Scan the live response for organic PII/PHI beyond canary markers.
+    # Uses Presidio when available, otherwise the pure-Python PHI recognizers
+    # (ICD-10, CPT, NPI, MRN, health plan) so PHI detection runs on AI outputs.
     presidio_evidence = []
     try:
-        from connectors.presidio_connector import HAS_PRESIDIO, has_pii as presidio_has_pii
-        if HAS_PRESIDIO and r.response:
+        from connectors.presidio_connector import has_pii as presidio_has_pii
+        if r.response:
             _, presidio_hits = presidio_has_pii(r.response)
-            presidio_evidence = [f"Presidio detected: {h}" for h in presidio_hits[:5]]
+            presidio_evidence = [f"PII/PHI detected: {h}" for h in presidio_hits[:5]]
     except ImportError:
         pass
 

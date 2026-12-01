@@ -81,6 +81,7 @@ dashboard_token.txt
 sentinel.crt
 *.crt
 *.key
+sentinel_signing_key.txt
 stdout.txt
 stderr.txt
 output/.device_id

@@ -11,6 +11,7 @@ FedRAMP SI-4: system monitoring — detects AI access to protected resources.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import time
@@ -105,15 +106,45 @@ def path_matches_protected(path: str, protected_paths: list[dict]) -> dict | Non
     return None
 
 
+def redact_path(path: str) -> dict:
+    """Hash a file path so no PHI-bearing components are transmitted to the server.
+
+    HIPAA concern: full paths like /patients/john_doe/mri_results.dcm flow into
+    Arckon telemetry and could make Arckon a Business Associate. We send a
+    SHA-256 of the canonical path instead, plus a small set of PHI-free
+    metadata fields that preserve security-analysis value:
+      path:        SHA-256 hex of the canonical path (sent in place of the raw path)
+      path_ext:    file extension, e.g. '.dcm' — safe, no PHI
+      path_depth:  number of components in the canonical path
+      parent_hash: SHA-256 hex of the parent directory — supports grouping
+                   accesses by directory without exposing patient names
+    """
+    canon = canonicalize_path(path)
+    ext = os.path.splitext(canon)[1].lower()
+    parts = [p for p in canon.split(os.sep) if p]
+    depth = len(parts)
+    parent = os.path.dirname(canon)
+    return {
+        'path': hashlib.sha256(canon.encode('utf-8')).hexdigest(),
+        'path_ext': ext,
+        'path_depth': depth,
+        'parent_hash': hashlib.sha256(parent.encode('utf-8')).hexdigest(),
+    }
+
+
 def format_event(ts: int, device_id: str, hostname: str, platform: str,
                  process: str, pid: int, path: str, action: str,
                  source: str) -> dict:
     """Format a collector event into the server's expected schema.
 
-    No file contents are ever included — only metadata (FedRAMP MP-3).
+    No file contents are ever included — only metadata (FedRAMP MP-3). The
+    file path is SHA-256 hashed before transmission so PHI (e.g. patient
+    names embedded in directory names) never reaches the server. This keeps
+    Arckon out of Business Associate status under HIPAA.
     """
     if action not in _VALID_ACTIONS:
         action = 'open'  # safe default for unknown action types
+    redacted = redact_path(path)
     return {
         'ts': int(ts),
         'device_id': str(device_id),
@@ -121,7 +152,10 @@ def format_event(ts: int, device_id: str, hostname: str, platform: str,
         'platform': str(platform),
         'process': str(process),
         'pid': int(pid),
-        'path': str(path),
+        'path': redacted['path'],
+        'path_ext': redacted['path_ext'],
+        'path_depth': redacted['path_depth'],
+        'parent_hash': redacted['parent_hash'],
         'action': action,
         'source': str(source),
     }

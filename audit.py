@@ -37,6 +37,10 @@ from checks.governance import run_all as gov_checks
 from checks.ai_tools import run_all as tool_checks
 from checks.runtime import run_all as runtime_checks
 from checks.lifesciences import run_all as ls_checks
+from checks.hipaa import run_all as hipaa_checks
+from checks.hipaa_breach import run_all as hipaa_breach_checks
+from checks.hipaa_risk_analysis import run_all as hipaa_ra_checks
+from checks.deidentification import run_all as deid_checks
 from checks import FAIL
 from output.plain_english import format_report
 from output.json_report import format_json
@@ -578,6 +582,10 @@ examples:
     results.extend(tool_checks(ctx))
     results.extend(runtime_checks(ctx))
     results.extend(ls_checks(ctx))
+    results.extend(hipaa_checks(ctx))
+    results.extend(hipaa_breach_checks(ctx))
+    results.extend(hipaa_ra_checks(ctx))
+    results.extend(deid_checks(ctx))
 
     # Augment every result with MITRE ATLAS and ISO 42001 mappings
     # Find profiles directory in multiple places (important for compiled binary mode)
