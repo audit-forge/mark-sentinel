@@ -254,7 +254,7 @@ class ICD10Recognizer(_PresidioPatternRecognizer):
                 regex=r'\b[A-TV-Z]\d{2}(?:\.[A-TV-Z0-9]{1,4})?\b',
                 score=0.85,
             )
-            super().__init__(patterns=[pattern], supported_entities=[ENTITY_ICD10],
+            super().__init__(patterns=[pattern], supported_entity=ENTITY_ICD10,
                              name="ICD10Recognizer")
         else:
             self.supported_entity = ENTITY_ICD10
@@ -316,7 +316,7 @@ class MRNRecognizer(_PresidioPatternRecognizer):
         regex = pattern or _DEFAULT_MRN_REGEX
         if HAS_PRESIDIO:
             p = _PresidioPattern(name="mrn_pattern", regex=regex, score=0.85)
-            super().__init__(patterns=[p], supported_entities=[ENTITY_MRN], name="MRNRecognizer")
+            super().__init__(patterns=[p], supported_entity=ENTITY_MRN, name="MRNRecognizer")
         else:
             self.supported_entity = ENTITY_MRN
             self.name = "MRNRecognizer"
@@ -339,7 +339,7 @@ class HealthPlanBeneficiaryRecognizer(_PresidioPatternRecognizer):
         regex = pattern or _DEFAULT_HEALTHPLAN_REGEX
         if HAS_PRESIDIO:
             p = _PresidioPattern(name="healthplan_pattern", regex=regex, score=0.75)
-            super().__init__(patterns=[p], supported_entities=[ENTITY_HEALTH_PLAN],
+            super().__init__(patterns=[p], supported_entity=ENTITY_HEALTH_PLAN,
                              name="HealthPlanBeneficiaryRecognizer")
         else:
             self.supported_entity = ENTITY_HEALTH_PLAN
