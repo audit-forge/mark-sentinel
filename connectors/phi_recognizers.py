@@ -36,14 +36,18 @@ except ImportError:
             self.score = score
 
     class _PresidioPatternRecognizer:  # minimal stand-in
-        def __init__(self, patterns=None, supported_entity=None, name=None, **kwargs):
+        def __init__(self, patterns=None, supported_entity=None,
+                     supported_entities=None, name=None, **kwargs):
             self.patterns = patterns or []
-            self.supported_entity = supported_entity
-            self.name = name or supported_entity
+            self.supported_entity = supported_entity or (
+                supported_entities[0] if supported_entities else None)
+            self.name = name or self.supported_entity
 
     class _PresidioEntityRecognizer:  # minimal stand-in
-        def __init__(self, supported_entity=None, name=None, **kwargs):
-            self.supported_entity = supported_entity
+        def __init__(self, supported_entity=None, supported_entities=None,
+                     name=None, **kwargs):
+            self.supported_entity = supported_entity or (
+                supported_entities[0] if supported_entities else None)
             self.name = name
 
 
@@ -250,7 +254,7 @@ class ICD10Recognizer(_PresidioPatternRecognizer):
                 regex=r'\b[A-TV-Z]\d{2}(?:\.[A-TV-Z0-9]{1,4})?\b',
                 score=0.85,
             )
-            super().__init__(patterns=[pattern], supported_entity=ENTITY_ICD10,
+            super().__init__(patterns=[pattern], supported_entities=[ENTITY_ICD10],
                              name="ICD10Recognizer")
         else:
             self.supported_entity = ENTITY_ICD10
@@ -268,7 +272,7 @@ class CPTRecognizer(_PresidioEntityRecognizer):
     """Presidio recognizer for CPT procedure codes (context + range validated)."""
 
     def __init__(self):
-        super().__init__(supported_entity=ENTITY_CPT, name="CPTRecognizer")
+        super().__init__(supported_entities=[ENTITY_CPT], name="CPTRecognizer")
 
     def analyze(self, text, entities=None, nlp_artifacts=None):
         hits = _find_cpt(text)
@@ -288,7 +292,7 @@ class NPIRecognizer(_PresidioEntityRecognizer):
     """Presidio recognizer for NPI (10-digit Luhn with 80840 prefix)."""
 
     def __init__(self):
-        super().__init__(supported_entity=ENTITY_NPI, name="NPIRecognizer")
+        super().__init__(supported_entities=[ENTITY_NPI], name="NPIRecognizer")
 
     def analyze(self, text, entities=None, nlp_artifacts=None):
         hits = _find_npi(text)
@@ -312,7 +316,7 @@ class MRNRecognizer(_PresidioPatternRecognizer):
         regex = pattern or _DEFAULT_MRN_REGEX
         if HAS_PRESIDIO:
             p = _PresidioPattern(name="mrn_pattern", regex=regex, score=0.85)
-            super().__init__(patterns=[p], supported_entity=ENTITY_MRN, name="MRNRecognizer")
+            super().__init__(patterns=[p], supported_entities=[ENTITY_MRN], name="MRNRecognizer")
         else:
             self.supported_entity = ENTITY_MRN
             self.name = "MRNRecognizer"
@@ -335,7 +339,7 @@ class HealthPlanBeneficiaryRecognizer(_PresidioPatternRecognizer):
         regex = pattern or _DEFAULT_HEALTHPLAN_REGEX
         if HAS_PRESIDIO:
             p = _PresidioPattern(name="healthplan_pattern", regex=regex, score=0.75)
-            super().__init__(patterns=[p], supported_entity=ENTITY_HEALTH_PLAN,
+            super().__init__(patterns=[p], supported_entities=[ENTITY_HEALTH_PLAN],
                              name="HealthPlanBeneficiaryRecognizer")
         else:
             self.supported_entity = ENTITY_HEALTH_PLAN
