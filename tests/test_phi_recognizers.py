@@ -171,15 +171,20 @@ def test_all_phi_entities_listed():
 
 # --- Recognizer class instantiation (works with or without Presidio) ---
 
+def _supported_entity(rec):
+    return getattr(rec, 'supported_entity', None) or (
+        rec.supported_entities[0] if hasattr(rec, 'supported_entities') and rec.supported_entities else None)
+
+
 def test_recognizer_classes_instantiate():
     for rec in all_recognizers():
         assert rec.name
-        assert rec.supported_entity in ALL_PHI_ENTITIES
+        assert _supported_entity(rec) in ALL_PHI_ENTITIES
 
 
 def test_recognizer_classes_have_expected_entities():
-    assert ICD10Recognizer().supported_entity == ENTITY_ICD10
-    assert CPTRecognizer().supported_entity == ENTITY_CPT
-    assert NPIRecognizer().supported_entity == ENTITY_NPI
-    assert MRNRecognizer().supported_entity == ENTITY_MRN
-    assert HealthPlanBeneficiaryRecognizer().supported_entity == ENTITY_HEALTH_PLAN
+    assert _supported_entity(ICD10Recognizer()) == ENTITY_ICD10
+    assert _supported_entity(CPTRecognizer()) == ENTITY_CPT
+    assert _supported_entity(NPIRecognizer()) == ENTITY_NPI
+    assert _supported_entity(MRNRecognizer()) == ENTITY_MRN
+    assert _supported_entity(HealthPlanBeneficiaryRecognizer()) == ENTITY_HEALTH_PLAN
