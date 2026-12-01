@@ -218,7 +218,12 @@ def main() -> int:
               'fix configuration/decryption/permissions and retry with the same key '
               'and a fresh backup directory.', file=sys.stderr)
         return 1
-    print(('Applied' if args.apply else 'Check passed') + ': ' + json.dumps(counts))
+    # Log only sanitized integer counts and a status label — never raw values,
+    # keys, exception text, or secret-bearing paths. Coerce to int so a future
+    # regression cannot leak field material through this stdout line (the
+    # upgrade harness parses it as JSON).
+    sanitized = {str(k): int(v) for k, v in counts.items() if isinstance(v, int)}
+    print(('Applied' if args.apply else 'Check passed') + ': ' + json.dumps(sanitized))
     return 0
 
 

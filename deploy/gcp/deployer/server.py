@@ -48,9 +48,25 @@ def _authorized(provided: str, expected: str) -> bool:
     return bool(expected) and compare_digest(provided, expected)
 
 
+def _safe_customer_path(base: str, customer_id: str) -> str:
+    """Join customer_id under base, rejecting traversal and non-conforming ids.
+
+    customer_id is constrained to a strict lowercased slug, so '/' and '..'
+    cannot appear, but we still verify the normalized path stays within base
+    to defend against any future regression or environment misconfiguration.
+    """
+    if not _CUSTOMER_ID.fullmatch(customer_id):
+        raise ValueError("invalid customer ID")
+    base_abs = os.path.abspath(base)
+    target = os.path.abspath(os.path.join(base_abs, customer_id))
+    if target != base_abs and not target.startswith(base_abs + os.sep):
+        raise ValueError("unsafe customer path")
+    return target
+
+
 def _write_license(payload: dict) -> None:
     customer_id = payload["customer_id"]
-    customer_dir = os.path.join(LICENSES_DIR, customer_id)
+    customer_dir = _safe_customer_path(LICENSES_DIR, customer_id)
     os.makedirs(customer_dir, mode=0o750, exist_ok=True)
     os.chown(customer_dir, CUSTOMER_UID, CUSTOMER_UID)
     os.chmod(customer_dir, 0o700)

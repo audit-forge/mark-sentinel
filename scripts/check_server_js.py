@@ -11,10 +11,10 @@ Usage:
   python3 scripts/check_server_js.py            # check server.py in cwd
   python3 scripts/check_server_js.py server.py  # explicit path
 """
-import re
 import subprocess
 import sys
 import tempfile
+from html.parser import HTMLParser
 from pathlib import Path
 
 
@@ -40,8 +40,37 @@ def _check_js(js: str, label: str) -> bool:
     return True
 
 
+class _ScriptExtractor(HTMLParser):
+    """Collect the text content of every <script> block in document order."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.blocks: list[str] = []
+        self._current: list[str] | None = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script":
+            self._current = []
+
+    def handle_endtag(self, tag):
+        if tag == "script" and self._current is not None:
+            self.blocks.append("".join(self._current))
+            self._current = None
+
+    def handle_data(self, data):
+        if self._current is not None:
+            self._current.append(data)
+
+
+def _extract_script_blocks(html: str) -> list[str]:
+    parser = _ScriptExtractor()
+    parser.feed(html)
+    parser.close()
+    return parser.blocks
+
+
 def _largest_script(html: str) -> str:
-    blocks = re.findall(r"<script>(.*?)</script>", html, re.DOTALL)
+    blocks = _extract_script_blocks(html)
     return max(blocks, key=len) if blocks else ""
 
 
@@ -70,14 +99,12 @@ def check_server_js(server_path: Path) -> bool:
             blocks.append((start, end, end - start))
 
     start, end, _ = max(blocks, key=lambda x: x[2])
-    js_raw = "".join(lines[start : end + 1])
+    # Drop the <script>/</script> wrapper lines themselves; keep only the JS
+    # body so no tag parsing is needed on the f-string source.
+    js_raw = "".join(lines[start + 1:end])
 
     # Unescape Python f-string double-braces → single braces
     js = js_raw.replace("{{", "{").replace("}}", "}")
-
-    # Strip <script> / </script> wrappers
-    js = re.sub(r"^<script>\n?", "", js)
-    js = re.sub(r"\n?</script>\n?$", "", js)
 
     # Also check for smart/curly quotes directly in the source bytes
     src_bytes = server_path.read_bytes()

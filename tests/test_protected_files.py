@@ -79,7 +79,11 @@ class TestCrypto(unittest.TestCase):
 
 class TestStorage(unittest.TestCase):
     def setUp(self):
-        self.db = Path(tempfile.mktemp(suffix='.db'))
+        # mktemp is deprecated and predictable (CWE-377); mkstemp creates the
+        # file with a random 0600 name and hands us an fd we close immediately.
+        fd, path = tempfile.mkstemp(suffix='.db')
+        os.close(fd)
+        self.db = Path(path)
         import storage
         self.store = storage.AgentStore(self.db)
 

@@ -10,7 +10,7 @@ Quick checklist
 - Run a config-mode scan (SMB profile):
   python audit.py --mode config --profile smb --output plain
 - Run a local Ollama scan (if Ollama available):
-  python audit.py --mode local --ollama-host http://localhost:11434 --model llama3 --output sarif,plain
+  python audit.py --mode local --ollama-host http://localhost:11434 --model llama3.1:8b-instruct-q4_K_M --output sarif,plain
 
 What to validate
 - Config mode should detect insecure baseline fixture and pass hardened fixture.

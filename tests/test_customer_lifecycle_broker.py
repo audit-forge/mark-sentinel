@@ -65,6 +65,47 @@ def test_lifecycle_broker_writes_a_restrictive_license(tmp_path, monkeypatch):
     assert license_path.stat().st_mode & 0o777 == 0o400
 
 
+def test_safe_customer_path_rejects_traversal(tmp_path):
+    broker = _load_broker()
+    base = str(tmp_path / "licenses")
+    tmp_path.joinpath("licenses").mkdir()
+    # The slug regex already blocks '/' and '..', but _safe_customer_path must
+    # still refuse anything that escapes base if the regex is ever relaxed.
+    for bad in ("..", "../etc", "a/../../etc", "a/b", "UPPER"):
+        with pytest.raises(ValueError):
+            broker._safe_customer_path(base, bad)
+
+
+def test_safe_customer_path_stays_under_base(tmp_path):
+    broker = _load_broker()
+    base = str(tmp_path / "licenses")
+    tmp_path.joinpath("licenses").mkdir()
+    resolved = broker._safe_customer_path(base, "acme-corp")
+    assert resolved == str(tmp_path / "licenses" / "acme-corp")
+    # Symlink escape attempt: a valid slug cannot contain '/', so confirming
+    # the normalized path startswith base + sep is the defense-in-depth guard.
+    assert resolved.startswith(str(tmp_path / "licenses") + "/")
+
+
+def test_write_license_rejects_path_injection_customer_id(tmp_path, monkeypatch):
+    broker = _load_broker()
+    broker.LICENSES_DIR = str(tmp_path)
+    monkeypatch.setattr(broker.os, "chown", lambda *_args: None)
+    payload = {
+        "customer_id": "../../etc",
+        "customer_name": "Acme",
+        "tier": "standard",
+        "expires": "2027-01-01",
+        "issued_at": "2026-01-01",
+        "max_seats": 5,
+    }
+    with pytest.raises(ValueError):
+        broker._write_license(payload)
+    # Nothing should have been written outside the licenses root.
+    assert not (tmp_path / "etc").exists()
+    assert list(tmp_path.glob("**/license.json")) == []
+
+
 def test_lifecycle_broker_counts_agents_from_customer_runtime(monkeypatch):
     broker = _load_broker()
     monkeypatch.setattr(

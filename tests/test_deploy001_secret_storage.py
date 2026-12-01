@@ -37,3 +37,26 @@ def test_google_chat_webhook_is_not_reported_as_a_gemini_api_key():
 
     assert result.status != FAIL
     assert result.title == "API Keys Not Exposed"
+
+
+def test_gemini_key_on_decoy_host_is_reported_even_with_chat_host_in_query():
+    # Regression for the old `'chat.googleapis.com/' in line` substring check:
+    # a real Gemini key on an unrelated host must NOT be excused just because
+    # the chat host string appears somewhere else on the same line (e.g. in a
+    # redirect/trackback query parameter). URL parsing confirms the key's
+    # actual carrier host is not chat.googleapis.com.
+    ctx = ScanContext(target_dir="/runtime-data")
+    ctx.files = {
+        "alerts_config.json": (
+            '{"gemini": "https://api.generativelanguage.googleapis.com/v1beta?key=AIza'
+            + "a" * 35
+            + '&from=chat.googleapis.com/v1/spaces/x"}'
+        ),
+    }
+    ctx.has_gitignore = True
+    ctx.gitignore_content = ".env\n*.env\n"
+
+    result = check_deploy_001(ctx)
+
+    assert result.status == FAIL
+    assert result.severity == "CRITICAL"

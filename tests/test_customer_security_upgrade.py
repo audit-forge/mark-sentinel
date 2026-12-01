@@ -15,6 +15,7 @@ import pytest
 from crypto import decrypt_field, encrypt_field
 from scripts import upgrade_customer_security as upgrade
 from scripts.migrate_field_encryption import migrate
+from scripts import migrate_field_encryption as migrate_mod
 
 
 @pytest.fixture
@@ -165,6 +166,57 @@ def test_identical_persistent_siem_is_accepted(host):
     upgrade.upgrade('tenant', 'reviewed', host.data_root, host.secrets,
                     maintenance=True, legacy_dev_key=True)
     assert host.prepared.call_count == 1
+
+
+def test_upgrade_does_not_print_secret_bearing_backup_path(host, capsys):
+    h = host
+    upgrade.upgrade('tenant', 'reviewed', h.data_root, h.secrets,
+                    maintenance=True, legacy_dev_key=True)
+    out = capsys.readouterr().out
+    # The paired-backup directory lives under the secrets root and contains
+    # plaintext/legacy ciphertext, so its path must never be echoed to stdout.
+    assert 'Paired backups' not in out
+    assert str(h.tenant_secrets) not in out
+    for line in out.splitlines():
+        assert 'before' not in line
+    # The key hand-off status line should still be emitted.
+    assert 'Verified; key handed off' in out
+
+
+def test_migrate_check_stdout_logs_only_integer_counts(tmp_path, monkeypatch, capsys):
+    """The migration success line must emit only sanitized integer counts so
+    that no decrypted field material or key path can leak through stdout
+    (which the upgrade harness parses)."""
+    import json as _json
+    legacy = hashlib.sha256(b'arckon-dev-key-DO-NOT-USE-IN-PROD').digest()
+    db = tmp_path / 'agents.db'
+    conn = sqlite3.connect(db)
+    conn.execute('CREATE TABLE protected_paths (id INTEGER PRIMARY KEY, path TEXT)')
+    conn.execute('INSERT INTO protected_paths VALUES (1, ?)', (encrypt_field('/private', legacy),))
+    conn.execute('CREATE TABLE protected_paths_audit (id INTEGER PRIMARY KEY, path TEXT)')
+    conn.execute('INSERT INTO protected_paths_audit VALUES (1, ?)', (encrypt_field('/audit', legacy),))
+    conn.commit()
+    conn.close()
+    siem = tmp_path / 'siem_config.json'
+    siem.write_bytes(_json.dumps({'splunk': {'hec_token': encrypt_field('secret-token', legacy)}}).encode())
+    key_file = tmp_path / 'master-key'
+
+    monkeypatch.setattr(migrate_mod.sys, 'argv', [
+        'migrate_field_encryption.py', '--check',
+        '--db', str(db), '--siem-config', str(siem),
+        '--new-key-file', str(key_file), '--legacy-dev-key',
+    ])
+    rc = migrate_mod.main()
+    assert rc == 0
+    out = capsys.readouterr().out.strip()
+    assert out.startswith('Check passed: ')
+    payload = out.split(': ', 1)[1]
+    counts = _json.loads(payload)
+    # Every emitted value is an int; no plaintext secrets or paths leaked.
+    assert all(isinstance(v, int) for v in counts.values())
+    assert '/private' not in out and 'secret-token' not in out and str(key_file) not in out
+    # The two protected-path tables and siem_secrets counters are present.
+    assert {'protected_paths', 'protected_paths_audit', 'siem_secrets'} <= set(counts)
 
 
 def test_copy_failure_is_not_treated_as_missing_siem(host, monkeypatch):

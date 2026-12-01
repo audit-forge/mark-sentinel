@@ -149,7 +149,9 @@ def upgrade(customer_id: str, image: str, data_root: Path, secret_root: Path,
            'from crypto import _load_master_key; _load_master_key()')
     prepare(customer_id, data_root, secret_root, provision=False)
     print('Verified; key handed off to uid 999 mode 0400. Tenant remains STOPPED.')
-    print('Paired backups: ' + str(work / 'before'))
+    # Do not print backup paths: backups may contain plaintext/legacy ciphertext
+    # and their location is secret-bearing. Operators locate them via the
+    # migration pending marker and the secrets directory they configured.
     print('Recreate using the reviewed image as mark-sentinel:latest, then:')
     print('sudo bash deploy/gcp/restart_customer.sh ' + shlex.quote(customer_id))
 

@@ -12,6 +12,14 @@ from connectors.api_connector import PROBES, _evaluate
 
 PROBE_TIMEOUT = 30
 PROBE_MAX_TOKENS = 300
+# Anthropic model alias. This is the canonical Claude model used consistently
+# across server.py and audit.py, so changing it is a model-selection decision,
+# not a scan-hygiene fix (see docs/SECURITY_BASELINE_TRIAGE_REMEDIATION.md and
+# the policy in docs/INVENTORY_SCAN_REMEDIATION.md: "Do not change actual model
+# defaults without an approved compatibility and model-selection decision merely
+# to make a scan green"). The alias is therefore intentionally retained; the
+# AI-SUPPLY-005 scanner honestly reports it as a floating reference until a
+# dated snapshot (e.g. claude-sonnet-4-6-YYYYMMDD) is approved for pinning.
 DEFAULT_MODEL = "claude-sonnet-4-6"
 _ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages"
 _ANTHROPIC_VERSION = "2023-06-01"
