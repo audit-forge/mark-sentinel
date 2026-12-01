@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.0.86 - 2026-12-01
+
+### HIPAA and PHI Compliance
+- Purpose-built HIPAA Security Rule control set: AI-HIPAA-001 through AI-HIPAA-014 covering access control, audit controls, integrity, authentication, transmission security, encryption at rest, minimum necessary, accounting of disclosures, BAA tracking, subcontractor flow-down, breach detection, 60-day HHS OCR notification clock, individual notification, and media notification.
+- HIPAA Security Risk Analysis module producing the OCR-mandated annual assessment artifact with threat/vulnerability/likelihood/impact/control-gap/treatment risk register.
+- PHI-specific content detection with custom Presidio recognizers for ICD-10, CPT, NPI (Luhn-validated), MRN, and health plan beneficiary IDs.
+- De-identification verification: AI-DEID-001 Safe Harbor 18-identifier check and AI-DEID-002 Expert Determination attestation workflow.
+- HITRUST CSF cross-walk mapping all checks to domains 01/03/05/06/07/09/10/11.
+- Signed HIPAA evidence bundle (JSON + PDF) with HMAC signature for OCR-audit-ready output.
+- Fix healthcare profile to include all AI-LS-004 through AI-LS-009 and AI-TOOL-001 through AI-TOOL-007. Healthcare scans now produce HIPAA-cited findings.
+- Hash file paths in endpoint telemetry with SHA-256 before transmission to avoid PHI exposure and Business Associate status under HIPAA 164.314(a).
+- Add presidio-analyzer to requirements so PII/PHI detection runs instead of silently skipping.
+- Add test coverage for AI-LS-001 through AI-LS-009 (28 tests, previously untested).
+- BAA vendor inventory template and breach response plan template in compliance starter kit.
+
 ## 1.0.85 - 2026-11-30
 
 ### Security And Reliability
