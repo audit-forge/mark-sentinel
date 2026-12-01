@@ -8,6 +8,7 @@ FedRAMP-aligned test coverage:
   SI-4:  AI process matching + event filtering
 """
 import base64
+import json
 import os
 import sys
 import tempfile
@@ -149,6 +150,41 @@ class TestStorage(unittest.TestCase):
         n = self.store.ingest_access_events(events)
         self.assertEqual(n, 0)
 
+    def test_storage_hashes_legacy_raw_paths(self):
+        """Server-side defense: a legacy agent sending a raw path still has
+        it hashed before persistence (no PHI at rest)."""
+        import hashlib
+        events = [
+            {'ts': 1700000000, 'device_id': 'd1', 'process': 'claude', 'pid': 1,
+             'path': '/patients/jane_doe/lab_results.txt', 'action': 'read'},
+        ]
+        n = self.store.ingest_access_events(events)
+        self.assertEqual(n, 1)
+        rows = self.store.get_access_events()
+        self.assertEqual(len(rows), 1)
+        stored = rows[0]['path']
+        # Stored path must be the SHA-256 of the raw path, not the raw path.
+        self.assertEqual(stored, hashlib.sha256(b'/patients/jane_doe/lab_results.txt').hexdigest())
+        self.assertNotIn('jane_doe', stored)
+        # Chain stays intact.
+        self.assertTrue(self.store.verify_access_event_chain())
+
+    def test_storage_accepts_pre_hashed_paths(self):
+        """New agents send a pre-hashed path; the server must not double-hash."""
+        import hashlib
+        raw = '/patients/bob/lab.txt'
+        prehashed = hashlib.sha256(raw.encode('utf-8')).hexdigest()
+        events = [
+            {'ts': 1700000000, 'device_id': 'd1', 'process': 'claude', 'pid': 1,
+             'path': prehashed, 'path_ext': '.txt', 'path_depth': 3, 'action': 'read'},
+        ]
+        self.store.ingest_access_events(events)
+        rows = self.store.get_access_events()
+        self.assertEqual(rows[0]['path'], prehashed)
+        self.assertEqual(rows[0]['path_ext'], '.txt')
+        self.assertEqual(rows[0]['path_depth'], 3)
+        self.assertTrue(self.store.verify_access_event_chain())
+
 
 class TestBaseCollector(unittest.TestCase):
     def test_ai_process_matching(self):
@@ -181,6 +217,37 @@ class TestBaseCollector(unittest.TestCase):
         self.assertEqual(evt['action'], 'read')
         self.assertNotIn('contents', evt)
         self.assertNotIn('file_data', evt)
+
+    def test_event_format_redacts_raw_file_path(self):
+        """HIPAA: raw file paths must never be transmitted to the server."""
+        from monitors.base import format_event, redact_path
+        raw = '/patients/john_doe/mri_results.dcm'
+        evt = format_event(1700000000, 'd1', 'h1', 'macos', 'claude', 1234,
+                           raw, 'read', 'esf')
+        # The path field must be a SHA-256 hex, never the raw PHI-bearing path.
+        self.assertNotEqual(evt['path'], raw)
+        self.assertNotIn('john_doe', evt['path'])
+        self.assertNotIn('mri_results', evt['path'])
+        self.assertEqual(len(evt['path']), 64)  # SHA-256 hex
+        # PHI-free metadata is preserved for security analysis.
+        self.assertEqual(evt['path_ext'], '.dcm')
+        self.assertGreater(evt['path_depth'], 1)
+        self.assertEqual(len(evt['parent_hash']), 64)
+        # redact_path is deterministic — same input yields same hash.
+        r1 = redact_path(raw)
+        r2 = redact_path(raw)
+        self.assertEqual(r1['path'], r2['path'])
+        self.assertEqual(r1['parent_hash'], r2['parent_hash'])
+
+    def test_event_format_redaction_has_no_phi_components(self):
+        """No PHI string from the raw path may appear anywhere in the event."""
+        from monitors.base import format_event
+        raw = '/hospital/ward_3c/Patient_Maria_Garcia/chart_NIH_7788.pdf'
+        evt = format_event(1700000000, 'd1', 'h1', 'macos', 'cursor', 99,
+                           raw, 'open', 'esf')
+        blob = json.dumps(evt)
+        for phi in ('Maria', 'Garcia', 'Patient_Maria', 'chart_NIH_7788', 'ward_3c', 'hospital'):
+            self.assertNotIn(phi, blob, f'PHI component {phi!r} leaked into event')
 
     def test_event_queue(self):
         from monitors.base import EventQueue

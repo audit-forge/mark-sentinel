@@ -388,7 +388,10 @@ class AgentStore:
                 CREATE INDEX IF NOT EXISTS idx_protected_paths_device
                     ON protected_paths(device_id);
 
-                -- AU-2: access_events form a tamper-evident SHA-256 hash chain
+                -- AU-2: access_events form a tamper-evident SHA-256 hash chain.
+                -- HIPAA: the `path` column stores a SHA-256 hash of the file path,
+                -- never the raw path, so PHI (patient names in directory components)
+                -- is not retained server-side and Arckon is not a Business Associate.
                 CREATE TABLE IF NOT EXISTS access_events (
                     id          INTEGER PRIMARY KEY AUTOINCREMENT,
                     ts          INTEGER NOT NULL,
@@ -398,6 +401,9 @@ class AgentStore:
                     process     TEXT NOT NULL,
                     pid         INTEGER NOT NULL DEFAULT 0,
                     path        TEXT NOT NULL,
+                    path_ext    TEXT NOT NULL DEFAULT '',
+                    path_depth  INTEGER NOT NULL DEFAULT 0,
+                    parent_hash TEXT NOT NULL DEFAULT '',
                     action      TEXT NOT NULL,
                     source      TEXT NOT NULL DEFAULT '',
                     prev_hash   TEXT NOT NULL DEFAULT '',
@@ -682,6 +688,15 @@ class AgentStore:
                 conn.execute("ALTER TABLE network_assets ADD COLUMN port INTEGER NOT NULL DEFAULT 0")
             if 'service' not in network_cols:
                 conn.execute("ALTER TABLE network_assets ADD COLUMN service TEXT NOT NULL DEFAULT ''")
+            # access_events: HIPAA path-redaction migration. New columns hold
+            # PHI-free metadata; the `path` column is expected to hold a hash.
+            ae_cols = {r[1] for r in conn.execute("PRAGMA table_info(access_events)")}
+            if 'path_ext' not in ae_cols:
+                conn.execute("ALTER TABLE access_events ADD COLUMN path_ext TEXT NOT NULL DEFAULT ''")
+            if 'path_depth' not in ae_cols:
+                conn.execute("ALTER TABLE access_events ADD COLUMN path_depth INTEGER NOT NULL DEFAULT 0")
+            if 'parent_hash' not in ae_cols:
+                conn.execute("ALTER TABLE access_events ADD COLUMN parent_hash TEXT NOT NULL DEFAULT ''")
 
         # Prune old reports per retention policy (env var or default 90 days)
         self.prune_old_reports(int(os.environ.get('SENTINEL_RETAIN_DAYS', '90')))
@@ -1989,11 +2004,19 @@ class AgentStore:
 
         Events are validated: required fields must be present, and the hash
         chain is continued from the last stored event_hash.
+
+        HIPAA: the `path` field must already be a SHA-256 hash from a
+        redacting agent (monitors.base.redact_path). As a defensive measure,
+        any legacy raw path that reaches the server is hashed in-place before
+        storage so no PHI is ever persisted.
         """
         import crypto
+        import hashlib as _hashlib
+        import re as _re
         if not events:
             return 0
         required = {'ts', 'device_id', 'process', 'path', 'action'}
+        _hex64 = _re.compile(r'^[0-9a-f]{64}$')
         stored = 0
         with self._lock, self._conn() as conn:
             # Get the last event_hash to continue the chain
@@ -2004,6 +2027,12 @@ class AgentStore:
             for evt in events:
                 if not required.issubset(evt):
                     continue
+                raw_path = str(evt['path'])
+                # Defensive: hash any raw path a legacy agent sent in the clear.
+                if not _hex64.match(raw_path):
+                    stored_path = _hashlib.sha256(raw_path.encode('utf-8')).hexdigest()
+                else:
+                    stored_path = raw_path
                 data = {
                     'ts': int(evt['ts']),
                     'device_id': str(evt['device_id']),
@@ -2011,7 +2040,10 @@ class AgentStore:
                     'platform': str(evt.get('platform', '')),
                     'process': str(evt['process']),
                     'pid': int(evt.get('pid', 0)),
-                    'path': str(evt['path']),
+                    'path': stored_path,
+                    'path_ext': str(evt.get('path_ext', '')),
+                    'path_depth': int(evt.get('path_depth', 0)),
+                    'parent_hash': str(evt.get('parent_hash', '')),
                     'action': str(evt['action']),
                     'source': str(evt.get('source', '')),
                 }
@@ -2019,11 +2051,14 @@ class AgentStore:
                 conn.execute(
                     """INSERT INTO access_events
                            (ts, device_id, hostname, platform, process, pid,
-                            path, action, source, prev_hash, event_hash)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            path, path_ext, path_depth, parent_hash,
+                            action, source, prev_hash, event_hash)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (data['ts'], data['device_id'], data['hostname'],
                      data['platform'], data['process'], data['pid'],
-                     data['path'], data['action'], data['source'],
+                     data['path'], data['path_ext'], data['path_depth'],
+                     data['parent_hash'],
+                     data['action'], data['source'],
                      prev_hash, event_hash))
                 prev_hash = event_hash
                 stored += 1
@@ -2083,6 +2118,9 @@ class AgentStore:
                 'process': d['process'],
                 'pid': d['pid'],
                 'path': d['path'],
+                'path_ext': d.get('path_ext', ''),
+                'path_depth': d.get('path_depth', 0),
+                'parent_hash': d.get('parent_hash', ''),
                 'action': d['action'],
                 'source': d.get('source', ''),
             }

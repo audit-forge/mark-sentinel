@@ -18,3 +18,7 @@ setuptools==84.1.0
 certifi==2026.10.23
 # Endpoint AI-tool session monitoring.
 psutil==6.1.1
+# Presidio PII/PHI detection for AI-OUT-002 and healthcare scans.
+# Pins to 2.2.357 to pick up the regex + NLP analyzer used by
+# connectors/presidio_connector.py (PHI recognizers: ICD-10, CPT, NPI, MRN).
+presidio-analyzer==2.2.357

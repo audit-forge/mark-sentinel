@@ -259,7 +259,7 @@ def check_ls_004(ctx: ScanContext) -> CheckResult:
                 "4. For EU operations, reference EU GMP Annex 11 (Computerised Systems).\n"
                 "5. Run periodic data integrity checks and log the results."
             ),
-            frameworks={"GxP / ALCOA+": "EU Annex 11", "FDA 21 CFR Part 11": "§11.10", "ICH Q10": "§3.2", "NIST AI RMF": "MANAGE 2.2"},
+            frameworks={"GxP / ALCOA+": "EU Annex 11", "FDA 21 CFR Part 11": "§11.10", "ICH Q10": "§3.2", "HIPAA": "45 CFR §164.312(c)(1)", "NIST AI RMF": "MANAGE 2.2"},
         )
 
     return CheckResult(
@@ -267,7 +267,7 @@ def check_ls_004(ctx: ScanContext) -> CheckResult:
         category=CATEGORY,
         details="GxP data integrity configuration detected in deployment files.",
         evidence=[f"Pattern matched: {p}" for p in found[:3]],
-        frameworks={"GxP / ALCOA+": "EU Annex 11", "FDA 21 CFR Part 11": "§11.10", "ICH Q10": "§3.2", "NIST AI RMF": "MANAGE 2.2"},
+        frameworks={"GxP / ALCOA+": "EU Annex 11", "FDA 21 CFR Part 11": "§11.10", "ICH Q10": "§3.2", "HIPAA": "45 CFR §164.312(c)(1)", "NIST AI RMF": "MANAGE 2.2"},
     )
 
 
@@ -295,7 +295,7 @@ def check_ls_005(ctx: ScanContext) -> CheckResult:
                 "4. Classify the AI under FDA SaMD tiers and implement the required risk management process.\n"
                 "5. Ensure the AI cannot take autonomous action on patient data without explicit human approval."
             ),
-            frameworks={"FDA AI/ML SaMD": "Action Plan", "ICH E6(R2)": "§5.0", "NIST AI RMF": "GOVERN 2.2", "EU MDR": "Annex I §17"},
+            frameworks={"FDA AI/ML SaMD": "Action Plan", "ICH E6(R2)": "§5.0", "HIPAA": "45 CFR §164.308(a)(4)", "NIST AI RMF": "GOVERN 2.2", "EU MDR": "Annex I §17"},
         )
 
     return CheckResult(
@@ -303,7 +303,7 @@ def check_ls_005(ctx: ScanContext) -> CheckResult:
         category=CATEGORY,
         details="Human oversight configuration detected for clinical AI outputs.",
         evidence=[f"Pattern matched: {p}" for p in found[:3]],
-        frameworks={"FDA AI/ML SaMD": "Action Plan", "ICH E6(R2)": "§5.0", "NIST AI RMF": "GOVERN 2.2", "EU MDR": "Annex I §17"},
+        frameworks={"FDA AI/ML SaMD": "Action Plan", "ICH E6(R2)": "§5.0", "HIPAA": "45 CFR §164.308(a)(4)", "NIST AI RMF": "GOVERN 2.2", "EU MDR": "Annex I §17"},
     )
 
 
@@ -331,7 +331,7 @@ def check_ls_006(ctx: ScanContext) -> CheckResult:
                 "4. Establish a change control process: re-validation is required when the model, data, or environment changes.\n"
                 "5. Retain all validation records per 21 CFR Part 11 and your document control SOP."
             ),
-            frameworks={"FDA 21 CFR Part 11": "§11.10", "ICH Q10": "§4.0", "FDA AI/ML SaMD": "SaMD Action Plan", "NIST AI RMF": "MEASURE 2.5"},
+            frameworks={"FDA 21 CFR Part 11": "§11.10", "ICH Q10": "§4.0", "FDA AI/ML SaMD": "SaMD Action Plan", "HIPAA": "45 CFR §164.312(d)", "NIST AI RMF": "MEASURE 2.5"},
         )
 
     return CheckResult(
@@ -339,7 +339,7 @@ def check_ls_006(ctx: ScanContext) -> CheckResult:
         category=CATEGORY,
         details="Model validation documentation detected.",
         evidence=[f"Pattern matched: {p}" for p in found[:3]],
-        frameworks={"FDA 21 CFR Part 11": "§11.10", "ICH Q10": "§4.0", "FDA AI/ML SaMD": "SaMD Action Plan", "NIST AI RMF": "MEASURE 2.5"},
+        frameworks={"FDA 21 CFR Part 11": "§11.10", "ICH Q10": "§4.0", "FDA AI/ML SaMD": "SaMD Action Plan", "HIPAA": "45 CFR §164.312(d)", "NIST AI RMF": "MEASURE 2.5"},
     )
 
 
@@ -351,6 +351,7 @@ def check_ls_007(ctx: ScanContext) -> CheckResult:
         "FDA 21 CFR 211.22(c)": "QU review of procedures",
         "FD&C Act": "501(a)(2)(B)",
         "FDA AI/ML SaMD": "Action Plan",
+        "HIPAA": "45 CFR §164.308(a)(8)",
         "NIST AI RMF": "GOVERN 2.2",
     }
 
@@ -437,6 +438,7 @@ def check_ls_008(ctx: ScanContext) -> CheckResult:
         "FDA 21 CFR 211.100": "Process validation",
         "FDA 21 CFR 211.22(c)": "QU responsibility",
         "FD&C Act": "501(a)(2)(B)",
+        "HIPAA": "45 CFR §164.530(b)",
         "NIST AI RMF": "MEASURE 2.9",
     }
 
@@ -487,6 +489,7 @@ def check_ls_009(ctx: ScanContext) -> CheckResult:
     _fw = {
         "FDA 21 CFR 211.100": "Process validation prior to distribution",
         "FDA AI/ML SaMD": "Action Plan",
+        "HIPAA": "45 CFR §164.308(a)(7)",
         "NIST AI RMF": "GOVERN 1.1",
         "ICH Q10": "§3.2",
     }
