@@ -22,6 +22,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v4
@@ -117,6 +118,9 @@ jobs:
           ARTIFACT: ${{ steps.package.outputs.artifact }}
         run: python scripts/smoke_test_agent_session_runtime.py "$ARTIFACT"
 
+      - name: Smoke test packaged healthcare runtime
+        run: python scripts/smoke_test_healthcare_runtime.py "releases/linux/${{ steps.package.outputs.artifact }}"
+
       - name: Upload Linux release files
         uses: actions/upload-artifact@v4
         with:
@@ -198,6 +202,9 @@ jobs:
 
       - name: Smoke test packaged AI session and endpoint inventory runtimes
         run: python scripts/smoke_test_agent_session_runtime.py "${{ steps.package.outputs.artifact }}"
+
+      - name: Smoke test packaged healthcare runtime
+        run: python scripts/smoke_test_healthcare_runtime.py "releases/macos/${{ steps.package.outputs.artifact }}"
 
       - name: Upload macOS release files
         uses: actions/upload-artifact@v4
@@ -284,6 +291,10 @@ jobs:
       - name: Smoke test packaged AI session and endpoint inventory runtimes
         shell: bash
         run: python scripts/smoke_test_agent_session_runtime.py "${{ steps.package.outputs.artifact }}"
+
+      - name: Smoke test packaged healthcare runtime
+        shell: bash
+        run: python scripts/smoke_test_healthcare_runtime.py "releases/windows/${{ steps.package.outputs.artifact }}"
 
       - name: Upload Windows release files
         uses: actions/upload-artifact@v4

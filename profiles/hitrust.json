@@ -1,6 +1,6 @@
 {
-  "name": "HITRUST CSF (Healthcare-Relevant)",
-  "description": "HITRUST CSF v11 profile \u2014 includes all healthcare-relevant Arckon checks with cross-walk mappings to HITRUST CSF control objectives. HITRUST inherits from the HIPAA Security Rule (45 CFR \u00a7164), NIST 800-53 Rev. 5, and ISO 27001/27002. Use with profiles/hitrust_controls.json to emphasise the HITRUST control references. Coverage spans the key HITRUST domains: 01 Information Protection Program, 03 Human Resources Security, 05 Endpoint Security, 06 Access Control, 07 Mobile Device Security, 09 Third-Party Risk Management, 10 Business Continuity, 11 Cybersecurity Incident Management.",
+  "name": "HITRUST CSF Planning (Unvalidated)",
+  "description": "Unvalidated planning alignment for healthcare security review. profiles/hitrust_controls.json contains local topic labels, not HITRUST domain or control references. This is not a licensed normative crosswalk, verified CSF version mapping, coverage assessment, HITRUST assessment or certification, HIPAA compliance determination, or assurance of OCR readiness. Static HIPAA evidence remains unverified; other included modules have independent limitations. Validate scope and requirements with current licensed HITRUST materials and qualified assessors.",
   "checks": [
     "AI-DEPLOY-001",
     "AI-DEPLOY-002",

@@ -2,20 +2,37 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.0.87 - 2026-12-01
+
+### Release Safety
+- Accept the exact bounded tar-record padding produced by the catalog packer, including the 10,752-byte trailer case, while retaining member, signature, checksum, gzip-footer, and size verification.
+- Remove deployment traceback debugging and preserve generic, non-sensitive signing errors.
+- Preserve verification of historical and mixed-version access-event chains without rewriting past hashes or silently deleting retained evidence.
+- Use keyed path pseudonyms, minimize extension metadata, and build access alerts only from sanitized, committed records. Privacy-key failures reject legacy batches explicitly without a raw-path fallback.
+- Remove detected identifier snippets from new PHI/de-identification evidence and make limited detector coverage visible rather than reporting a clean PASS.
+- Replace keyword-based HIPAA/clinical compliance assertions with unverified configuration/documentation findings; de-identification screening does not certify Safe Harbor or an expert determination.
+- Make risk analysis a side-effect-free draft; explicit evidence exports use private, exclusive output files and caller-supplied signing keys.
+- Require supported HIPAA modules instead of silently omitting them, and gate signed platform artifacts on actual packaged healthcare checks.
+
 ## 1.0.86 - 2026-12-01
 
-### HIPAA and PHI Compliance
-- Purpose-built HIPAA Security Rule control set: AI-HIPAA-001 through AI-HIPAA-014 covering access control, audit controls, integrity, authentication, transmission security, encryption at rest, minimum necessary, accounting of disclosures, BAA tracking, subcontractor flow-down, breach detection, 60-day HHS OCR notification clock, individual notification, and media notification.
-- HIPAA Security Risk Analysis module producing the OCR-mandated annual assessment artifact with threat/vulnerability/likelihood/impact/control-gap/treatment risk register.
-- PHI-specific content detection with custom Presidio recognizers for ICD-10, CPT, NPI (Luhn-validated), MRN, and health plan beneficiary IDs.
-- De-identification verification: AI-DEID-001 Safe Harbor 18-identifier check and AI-DEID-002 Expert Determination attestation workflow.
-- HITRUST CSF cross-walk mapping all checks to domains 01/03/05/06/07/09/10/11.
-- Signed HIPAA evidence bundle (JSON + PDF) with HMAC signature for OCR-audit-ready output.
-- Fix healthcare profile to include all AI-LS-004 through AI-LS-009 and AI-TOOL-001 through AI-TOOL-007. Healthcare scans now produce HIPAA-cited findings.
-- Hash file paths in endpoint telemetry with SHA-256 before transmission to avoid PHI exposure and Business Associate status under HIPAA 164.314(a).
-- Add presidio-analyzer to requirements so PII/PHI detection runs instead of silently skipping.
+This attempted release was not promoted to production. Its draft/tag association
+is superseded by the v1.0.87 candidate; do not reuse its artifacts for
+the corrected source revision.
+
+### HIPAA Evidence Screening and Planning
+- AI-HIPAA-001 through AI-HIPAA-014 screen configuration/documentation for access, audit, integrity, authentication, transmission/storage encryption, minimum necessary, disclosure accounting, BAA/subcontractor tracking, and breach-response topics. These are 14 static checks, not 14 enforced safeguards: evidence remains unverified, missing evidence is not proof of absence, and runtime effectiveness and legal applicability require human review.
+- HIPAA Security Risk Analysis module builds a draft, unverified questionnaire-based risk register and treatment plan; it does not complete the organization's risk analysis. HIPAA does not impose a fixed annual SRA cadence.
+- Partial PHI/PII screening with custom recognizers for ICD-10, CPT, NPI (checksum-validated), MRN, and health plan beneficiary IDs. Codes alone do not establish PHI, and no hits do not establish its absence.
+- AI-DEID-001 provides partial identifier screening, not verification or certification of all Safe Harbor requirements. AI-DEID-002 identifies candidate Expert Determination documentation; keywords or an attestation do not replace a qualified expert's documented determination.
+- HITRUST planning labels are unvalidated local topic alignment, not an authoritative, licensed, version-specific CSF crosswalk, assessment, or certification.
+- Draft, unverified HIPAA evidence summaries (JSON + PDF), unsigned by default, with optional explicit-key HMAC shared-secret integrity protection. Neither export nor HMAC establishes OCR audit readiness, regulatory acceptance, or independent certification.
+- Include AI-LS-004 through AI-LS-009 and AI-TOOL-001 through AI-TOOL-007 in the healthcare profile. Framework references are contextual review leads, not proof that clinical/GxP probes verify HIPAA safeguards.
+- Pseudonymize new access-event paths with keyed HMAC and constrained metadata, and preserve versioned legacy event-chain verification. This reduces raw-path exposure in that event path; it is not de-identification, a guarantee of no PHI, or a Business Associate/BAA exemption. Existing raw-path history is retained without automatic purge.
+- Declare presidio-analyzer as a dependency; actual detector availability and coverage still depend on local dependencies/models, with degraded or fallback coverage reported explicitly.
 - Add test coverage for AI-LS-001 through AI-LS-009 (28 tests, previously untested).
 - BAA vendor inventory template and breach response plan template in compliance starter kit.
+- Release boundaries, regression cases, breach-notification distinctions, and authoritative HHS references: [HIPAA Release Safety](docs/HIPAA_RELEASE_SAFETY.md).
 
 ## 1.0.85 - 2026-11-30
 

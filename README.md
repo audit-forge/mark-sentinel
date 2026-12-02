@@ -6,6 +6,7 @@ Short summary
 
 Quick links
 - Release (v1.0.0): https://github.com/audit-forge/mark-sentinel/releases/tag/v1.0.0
+- [HIPAA release safety and limitations](docs/HIPAA_RELEASE_SAFETY.md): configuration/documentation screening supports human review, not a compliance determination or certification.
 
 1) SMB Quickstart (Plain English)
 

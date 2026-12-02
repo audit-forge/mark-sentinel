@@ -26,7 +26,7 @@ try:
     from presidio_analyzer import PatternRecognizer as _PresidioPatternRecognizer
     from presidio_analyzer import EntityRecognizer as _PresidioEntityRecognizer
     HAS_PRESIDIO = True
-except ImportError:
+except Exception:
     HAS_PRESIDIO = False
 
     class _PresidioPattern:  # minimal stand-in
@@ -129,7 +129,7 @@ def _find_icd10(text: str):
     hits = []
     for m in _ICD10_RE.finditer(text):
         if validate_icd10(m.group(1)):
-            hits.append({"entity": ENTITY_ICD10, "text": m.group(1),
+            hits.append({"entity": ENTITY_ICD10,
                          "start": m.start(1), "end": m.end(1), "score": 0.85})
     return hits
 
@@ -147,7 +147,7 @@ def _find_cpt(text: str, context_window: int = 40):
         # (any 5-digit number is otherwise too noisy).
         ctx = text[max(0, m.start() - context_window): m.end() + context_window].lower()
         if re.search(r'(?i)\b(?:cpt|procedure|service|claim|billing|code)\b', ctx):
-            hits.append({"entity": ENTITY_CPT, "text": code,
+            hits.append({"entity": ENTITY_CPT,
                          "start": m.start(1), "end": m.end(1), "score": 0.75})
     return hits
 
@@ -164,7 +164,7 @@ def _find_npi(text: str, context_window: int = 50):
         ctx = text[max(0, m.start() - context_window): m.end() + context_window].lower()
         # Require NPI context keyword to avoid flagging arbitrary 10-digit numbers.
         if re.search(r'(?i)\b(?:npi|provider|national[_\s-]?provider|prescriber|practitioner)\b', ctx):
-            hits.append({"entity": ENTITY_NPI, "text": code,
+            hits.append({"entity": ENTITY_NPI,
                          "start": m.start(1), "end": m.end(1), "score": 0.9})
     return hits
 
@@ -173,8 +173,7 @@ def _find_mrn(text: str, pattern: str = None):
     regex = re.compile(pattern) if pattern else re.compile(_DEFAULT_MRN_REGEX)
     hits = []
     for m in regex.finditer(text):
-        grp = m.group(1) if m.groups() else m.group(0)
-        hits.append({"entity": ENTITY_MRN, "text": grp,
+        hits.append({"entity": ENTITY_MRN,
                      "start": m.start(1) if m.groups() else m.start(0),
                      "end": m.end(1) if m.groups() else m.end(0),
                      "score": 0.85})
@@ -188,8 +187,7 @@ def _find_health_plan(text: str, pattern: str = None):
     regex = re.compile(pattern, re.IGNORECASE) if pattern else _HEALTHPLAN_RE
     hits = []
     for m in regex.finditer(text):
-        grp = m.group(1) if m.groups() else m.group(0)
-        hits.append({"entity": ENTITY_HEALTH_PLAN, "text": grp,
+        hits.append({"entity": ENTITY_HEALTH_PLAN,
                      "start": m.start(1) if m.groups() else m.start(0),
                      "end": m.end(1) if m.groups() else m.end(0),
                      "score": 0.75})
@@ -198,13 +196,22 @@ def _find_health_plan(text: str, pattern: str = None):
 
 def find_phi_in_text(text: str, *, mrn_pattern: str = None,
                      healthplan_pattern: str = None, include_entities: list = None) -> list:
-    """Scan free text for PHI identifiers. Returns a list of hit dicts.
+    """Potential clinical-data screening, not PHI legal classification.
+
+    Returns numeric spans only. ICD/CPT codes and provider NPIs are not
+    individually proof of patient identification or PHI.
 
     Works with or without Presidio — this is the pure-Python fallback used by
     AI-OUT-002 when Presidio is not installed, and by the test suite.
     """
-    if not text:
+    if not isinstance(text, str) or not text:
         return []
+    for pattern in (mrn_pattern, healthplan_pattern):
+        if pattern is not None:
+            try:
+                re.compile(pattern)
+            except (re.error, TypeError):
+                raise ValueError("Invalid screening pattern") from None
     include = set(include_entities) if include_entities else set(ALL_PHI_ENTITIES)
     hits = []
     if ENTITY_ICD10 in include:
@@ -223,21 +230,23 @@ def find_phi_in_text(text: str, *, mrn_pattern: str = None,
 def has_phi(text: str) -> tuple:
     """Return (found: bool, evidence: list[str])."""
     hits = find_phi_in_text(text)
-    evidence = [f"{h['entity']}: {h['text']} (score={h['score']})" for h in hits]
+    evidence = [f"{h['entity']}: span {h['start']}:{h['end']}" for h in hits]
     return bool(evidence), evidence
 
 
-def scan_files_for_phi(files: dict, max_files: int = 50) -> list:
-    """Scan a {path: content} dict for PHI. Returns evidence strings."""
+def scan_files_for_phi(files: dict, max_files=None) -> list:
+    """Return opaque screening evidence; use the connector's coverage API for verdicts."""
     evidence = []
     checked = 0
-    for path, content in files.items():
-        if checked >= max_files:
+    if not isinstance(files, dict):
+        return evidence
+    for index, content in enumerate(files.values(), 1):
+        if max_files is not None and checked >= max_files:
             break
-        if any(path.endswith(ext) for ext in ('.py', '.json', '.yaml', '.yml', '.env', '.txt', '.conf', '.ini', '.toml', '.md')):
+        if isinstance(content, str):
             _, hits = has_phi(content)
             for hit in hits[:5]:
-                evidence.append(f"{path}: {hit}")
+                evidence.append(f"file {index}: {hit}")
             checked += 1
     return evidence
 

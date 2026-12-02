@@ -28,7 +28,7 @@ def test_hipaa_011_warn_when_no_detection():
     assert "164.402" in res.frameworks.get("HIPAA", "")
 
 
-def test_hipaa_011_pass_with_detection_markers():
+def test_hipaa_011_unverified_with_detection_markers():
     content = (
         "# Hipaa Breach Response Plan\n"
         "AI-assisted breach detection via egress monitoring and DLP.\n"
@@ -36,7 +36,8 @@ def test_hipaa_011_pass_with_detection_markers():
     )
     ctx = make_ctx({"compliance/hipaa_breach_response_plan.md": content})
     res = check_hipaa_011(ctx)
-    assert res.status == PASS
+    assert res.status == WARN
+    assert res.evidence
 
 
 # --- AI-HIPAA-012 ---
@@ -54,10 +55,10 @@ def test_hipaa_012_warn_when_hhs_but_no_60day():
     ctx = make_ctx({"compliance/hipaa_breach_response_plan.md": content})
     res = check_hipaa_012(ctx)
     assert res.status == WARN
-    assert "60-day" in res.details.lower() or "60 day" in res.details.lower()
+    assert "60 calendar days" in res.remediation
 
 
-def test_hipaa_012_pass_with_60day_and_hhs():
+def test_hipaa_012_unverified_with_60day_and_hhs():
     content = (
         "# Hipaa Breach Response Plan\n"
         "Individual notification no later than 60 calendar days after discovery.\n"
@@ -65,7 +66,8 @@ def test_hipaa_012_pass_with_60day_and_hhs():
     )
     ctx = make_ctx({"compliance/hipaa_breach_response_plan.md": content})
     res = check_hipaa_012(ctx)
-    assert res.status == PASS
+    assert res.status == WARN
+    assert res.evidence
 
 
 # --- AI-HIPAA-013 ---
@@ -75,10 +77,11 @@ def test_hipaa_013_warn_when_no_individual_notification():
     res = check_hipaa_013(ctx)
     assert res.check_id == "AI-HIPAA-013"
     assert res.status == WARN
-    assert "164.404(b)" in res.frameworks.get("HIPAA", "")
+    assert "164.404(a)-(d)" in res.frameworks.get("HIPAA", "")
+    assert "164.404(c)" in res.remediation
 
 
-def test_hipaa_013_pass_with_template_content():
+def test_hipaa_013_unverified_with_template_content():
     content = (
         "# Hipaa Breach Response Plan\n"
         "Individual notification template: description of the breach, types of "
@@ -87,7 +90,8 @@ def test_hipaa_013_pass_with_template_content():
     )
     ctx = make_ctx({"compliance/hipaa_breach_response_plan.md": content})
     res = check_hipaa_013(ctx)
-    assert res.status == PASS
+    assert res.status == WARN
+    assert res.evidence
 
 
 # --- AI-HIPAA-014 ---
@@ -100,7 +104,7 @@ def test_hipaa_014_warn_when_no_media_process():
     assert "164.406" in res.frameworks.get("HIPAA", "")
 
 
-def test_hipaa_014_pass_with_media_notification():
+def test_hipaa_014_unverified_with_media_notification():
     content = (
         "# Hipaa Breach Response Plan\n"
         "For 500 or more residents of a state or jurisdiction, notify prominent "
@@ -108,7 +112,8 @@ def test_hipaa_014_pass_with_media_notification():
     )
     ctx = make_ctx({"compliance/hipaa_breach_response_plan.md": content})
     res = check_hipaa_014(ctx)
-    assert res.status == PASS
+    assert res.status == WARN
+    assert res.evidence
 
 
 # --- run_all ---

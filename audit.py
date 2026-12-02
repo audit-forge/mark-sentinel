@@ -37,22 +37,10 @@ from checks.governance import run_all as gov_checks
 from checks.ai_tools import run_all as tool_checks
 from checks.runtime import run_all as runtime_checks
 from checks.lifesciences import run_all as ls_checks
-try:
-    from checks.hipaa import run_all as hipaa_checks
-except ImportError:
-    def hipaa_checks(ctx): return []
-try:
-    from checks.hipaa_breach import run_all as hipaa_breach_checks
-except ImportError:
-    def hipaa_breach_checks(ctx): return []
-try:
-    from checks.hipaa_risk_analysis import run_all as hipaa_ra_checks
-except ImportError:
-    def hipaa_ra_checks(ctx): return []
-try:
-    from checks.deidentification import run_all as deid_checks
-except ImportError:
-    def deid_checks(ctx): return []
+from checks.hipaa import run_all as hipaa_checks
+from checks.hipaa_breach import run_all as hipaa_breach_checks
+from checks.hipaa_risk_analysis import run_all as hipaa_ra_checks
+from checks.deidentification import run_all as deid_checks
 from checks import FAIL
 from output.plain_english import format_report
 from output.json_report import format_json

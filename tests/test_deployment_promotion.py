@@ -1,5 +1,6 @@
 import argparse
 import base64
+import gzip
 import io
 import json
 import os
@@ -475,6 +476,69 @@ def test_catalog_outer_hash_checked_before_unpack(release, host):
         promotion.poll(host[0])
     assert live_links() == before
     assert not mutations(host[1])
+
+
+@pytest.mark.parametrize('record_offset', range(20))
+def test_packed_catalog_canonical_trailer_all_offsets(tmp_path, monkeypatch, record_offset):
+    monkeypatch.setattr(promotion, 'verify_catalog', lambda directory, release_version: None)
+    source = tmp_path / 'source'
+    source.mkdir()
+    names = sorted(promotion.catalog_files('1.2.3'))
+    for name in names:
+        path = source / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b'x')
+    # Nine one-block files start at block 18; add blocks to reach each residue.
+    extra_blocks = (record_offset - 18) % 20
+    (source / names[0]).write_bytes(b'x' * (1 + 512 * extra_blocks))
+    archive = tmp_path / 'catalog.tar.gz'
+    promotion.pack_catalog(source, archive, '1.2.3')
+    data = gzip.decompress(archive.read_bytes())
+    offset = (18 + extra_blocks) * 512
+    trailer_size = 1024 + (-(offset + 1024) % tarfile.RECORDSIZE)
+    assert offset % tarfile.RECORDSIZE == record_offset * 512
+    assert data[offset:] == b'\x00' * trailer_size
+    if record_offset == 19:
+        assert trailer_size == 10752
+    destination = tmp_path / 'unpacked'
+    promotion.unpack_catalog(archive, destination, '1.2.3')
+    for name in names:
+        assert (destination / name).read_bytes() == (source / name).read_bytes()
+
+
+@pytest.mark.parametrize('kind', ['nonzero', 'excess', 'short', 'missing', 'truncated-gzip', 'bad-crc', 'concat-excess'])
+def test_catalog_rejects_invalid_trailer_or_gzip(release, tmp_path, kind):
+    archive = release[1].directory / 'catalog.tar.gz'
+    compressed = archive.read_bytes()
+    data = gzip.decompress(compressed)
+    if kind == 'nonzero':
+        compressed = gzip.compress(data[:-1] + b'\x01')
+    elif kind == 'excess':
+        compressed = gzip.compress(data + b'\x00')
+    elif kind == 'short':
+        compressed = gzip.compress(data[:-1])
+    elif kind == 'missing':
+        with tarfile.open(archive, 'r:gz') as tar:
+            last = tar.getmembers()[-1]
+            offset = last.offset_data + (last.size + 511) // 512 * 512
+        compressed = gzip.compress(data[:offset])
+    elif kind == 'truncated-gzip':
+        compressed = compressed[:-1]
+    elif kind == 'bad-crc':
+        compressed = compressed[:-8] + bytes([compressed[-8] ^ 1]) + compressed[-7:]
+    else:
+        compressed += gzip.compress(b'\x00')
+    archive.write_bytes(compressed)
+    with pytest.raises((ValueError, EOFError, gzip.BadGzipFile)):
+        promotion.unpack_catalog(archive, tmp_path / 'unpacked', release[1].version)
+
+
+def test_catalog_accepts_concatenated_gzip_members(release, tmp_path):
+    archive = release[1].directory / 'catalog.tar.gz'
+    data = gzip.decompress(archive.read_bytes())
+    split = len(data) // 2
+    archive.write_bytes(gzip.compress(data[:split]) + gzip.compress(data[split:]))
+    promotion.unpack_catalog(archive, tmp_path / 'unpacked', release[1].version)
 
 
 def test_engine_failure_quarantines_revision_restores_catalog_and_allows_newer(release, host, monkeypatch):

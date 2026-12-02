@@ -1,172 +1,127 @@
-# HIPAA Breach Response Plan
+# HIPAA Breach Response Plan Template
 
-**Organisation:** [YOUR ORGANISATION]
-**Version:** 1.0
-**Effective date:** [EFFECTIVE DATE YYYY-MM-DD]
-**Last updated:** [EFFECTIVE DATE YYYY-MM-DD]
-**Privacy officer:** [PRIVACY OFFICER NAME] ([privacy@example.com])
-**Security officer:** [SECURITY OFFICER NAME] ([security@example.com])
-**Legal counsel:** [LEGAL CONTACT] ([legal@example.com])
+Unverified planning aid, not legal advice or evidence of operational readiness.
+Copying, completing or scanning this template cannot establish compliance or
+trigger PASS in AI-HIPAA-011 through AI-HIPAA-014. Obtain qualified review of
+current requirements and test the actual process. See HIPAA_MODULE_LIMITATIONS.md.
 
-This plan operationalises the HIPAA Breach Notification Rule (**45 CFR
-\u00a7164.400\u2013\u00a7164.414**) and the HITECH Act (**\u00a713402**) for AI
-systems that create, receive, maintain, or transmit ePHI. It defines the path
-from incident detection, through affected-record count, to the **60-day
-notification clock**, to HHS OCR submission, individual notification, media
-notification (where required), and the audit log.
+Organisation: [ORGANISATION]
+Covered entity / business associate role: [ROLE AND SCOPE]
+Privacy officer: [CONTACT]
+Security officer: [CONTACT]
+Legal counsel: [CONTACT]
+Effective date / review date: [DATES]
 
-> Replace every **[PLACEHOLDER]** with your real value. Keep the standard
-> section headers so Arckon's AI-HIPAA-011 through AI-HIPAA-014 checks detect
-> this file as the breach response plan artifact.
+## 1. Detection and Breach Determination
 
----
+Record the discovery source, such as incident reports, egress monitoring, DLP,
+SIEM or anomaly detection, and verify that detection and escalation work.
+AI-assisted detection is not itself required by HIPAA.
 
-## 1. Incident \u2192 breach determination (\u00a7164.402)
+Apply 45 CFR 164.402's definition and exceptions. An impermissible use or
+disclosure of unsecured PHI is presumed a breach unless the covered entity or
+business associate demonstrates a low probability of compromise through an
+assessment of at least: nature and extent of PHI (identifiers and likelihood
+of re-identification), the unauthorized recipient, whether PHI was actually
+acquired or viewed, and mitigation. Document the rationale and evidence.
 
-1. **Detection source.** Identify how the incident was discovered (AI-assisted
-   breach detection, egress monitoring / DLP, SIEM correlation, anomaly
-   detection on model output, vendor notification, or user report).
-2. **Discovery timestamp.** Record the **date and time of discovery** \u2014 this
-   starts the 60-day notification clock for \u00a7164.404(a) and \u00a7164.408.
-3. **Risk assessment (\u00a7164.402(2)).** Complete the four-factor risk
-   assessment:
-   - (1) Nature and extent of ePHI involved (identifiers, sensitivity)
-   - (2) The unauthorised person who used/received ePHI
-   - (3) Whether ePHI was actually acquired or viewed
-   - (4) The extent to which the risk has been mitigated
-4. **Breach determination.** Apply the presumption of a breach unless a
-   documented risk assessment demonstrates a low probability of compromise.
-5. **Record the determination** in the breach audit log (Section 7).
+Discovery is not deferred until an investigation ends: apply the actual or
+reasonable-diligence knowledge rules and applicable imputation rules in
+164.404(a)(2) and 164.410(a)(2). Consult counsel on applicable exceptions,
+secured PHI and qualifying law-enforcement delays under 164.412.
 
-## 2. Affected-record count
+Discovery date and basis: [DATE / BASIS]
+Assessment and determination reference: [RESTRICTED RECORD REFERENCE]
+Incident owner and escalation path: [OWNER / PATH]
 
-- Number of individuals whose ePHI was acquired, accessed, used, or disclosed
-  without authorisation: **[COUNT]**
-- Number of residents per state or jurisdiction (drives \u00a7164.406 media
-  notification): **[PER-STATE COUNT TABLE]**
-- Threshold check: **500 or more** residents of any state/jurisdiction triggers
-  media notification (\u00a7164.406) and HHS OCR notification within 60 days
-  (\u00a7164.408(b)(2)). Fewer than 500 triggers annual aggregate HHS
-  notification (\u00a7164.408(c)).
+## 2. Recipients and Thresholds
 
-## 3. The 60-day notification clock (\u00a7164.404(a) / \u00a7164.408)
+Count affected individuals, not database rows or records. Separately determine
+residency per state or jurisdiction. Do not treat 500 as a universal threshold.
 
-The clock starts on the **date of discovery** (Section 1, step 2). All
-notifications below must be made **without unreasonable delay** and **no later
-than 60 calendar days** after discovery. Maintain the clock audit log:
+| Recipient | Covered entity obligation |
+|-----------|---------------------------|
+| Affected individuals | Notice of a breach of unsecured PHI as required by 164.404(a), regardless of the HHS reporting threshold |
+| HHS Secretary, 500 or more individuals | Notice contemporaneously with individual notice under 164.408(b) |
+| HHS Secretary, fewer than 500 individuals | Maintain a log; submit no later than 60 days after the end of the calendar year of discovery under 164.408(c) |
+| Prominent media outlets | Required when more than 500 residents of a state or jurisdiction are involved under 164.406(a) |
 
-| Milestone | Due (no later than) | Actual date | Responsible party | Evidence reference |
-|-----------|---------------------|-------------|-------------------|--------------------|
-| Discovery of breach | Day 0 | [DATE] | [NAME] | [LOG ID] |
-| Breach determination (risk assessment) | Day 1\u201310 | [DATE] | [NAME] | [LOG ID] |
-| Individual notification (\u00a7164.404) | \u226460 days | [DATE] | [NAME] | [LOG ID] |
-| Media notification (\u00a7164.406, 500+ only) | \u226460 days | [DATE] | [NAME] | [LOG ID] |
-| HHS OCR notification (\u00a7164.408, 500+) | \u226460 days | [DATE] | [NAME] | [LOG ID] |
-| HHS OCR notification (smaller breach) | Annual aggregate (Mar 1) | [DATE] | [NAME] | [LOG ID] |
+Exactly 500 individuals can trigger the larger-breach HHS rule without the
+media rule. Media residency thresholds are separate from the total HHS count.
 
-## 4. HHS OCR notification (\u00a7164.408)
+Total affected individuals: [COUNT / VERIFIED BASIS]
+Residents per state or jurisdiction: [COUNTS / VERIFIED BASIS]
+Recipient and threshold decisions: [RESTRICTED REFERENCE]
 
-- **500+ individuals:** Submit the breach report to the HHS Secretary via the
-  HHS OCR Breach Portal (https://ocrportal.hhs.gov/ocr/breach/breach_report.jsf)
-  within 60 calendar days of discovery. Include: name of covered entity,
-  description of breach, types of ePHI involved, number of affected
-  individuals, safeguard measures in place, mitigation steps, and contact
-  procedures.
-- **Fewer than 500 individuals:** Log the breach and submit annually, no later
-  than 60 days after the end of the calendar year (due March 1).
+## 3. Timing and Responsibilities
 
-## 5. Individual notification template (\u00a7164.404(b))
+Individual and required media notices must be provided without unreasonable
+delay and no later than 60 calendar days after discovery (164.404(b),
+164.406(b)), subject to qualifying 164.412 delays. This is not an automatic
+60-day grace period. HHS timing depends on the thresholds above. Calculate
+the smaller-breach year-end deadline rather than assuming March 1 every year.
 
-Notice must be written in **plain language** and include the elements below.
-Deliver by **first-class mail** to the last known address, or by **email** if
-the individual previously agreed to electronic notice. For 10+ individuals in
-  a state/jurisdiction, also provide substitute notice (\u00a7164.404(c)).
+Business associates notify the covered entity without unreasonable delay and
+no later than 60 calendar days after discovery under 164.410; contracts may
+require earlier notice. Include identities of affected individuals and other
+available information required by 164.410(c), providing further information
+as it becomes available. Do not wait for a final investigation to escalate.
 
-> **Individual notification template**
+| Milestone | Applicable deadline and basis | Owner | Actual date | Restricted evidence reference |
+|-----------|-------------------------------|-------|-------------|-------------------------------|
+| Discovery | [DATE / BASIS] | [OWNER] | [DATE] | [REFERENCE] |
+| BA to covered entity notice | [DEADLINE / CONTRACT] | [OWNER] | [DATE] | [REFERENCE] |
+| Individual notice | [DEADLINE / NO UNREASONABLE DELAY] | [OWNER] | [DATE] | [REFERENCE] |
+| Media notice if required | [DEADLINE / RESIDENCY BASIS] | [OWNER] | [DATE] | [REFERENCE] |
+| HHS notice | [DEADLINE / COUNT BASIS] | [OWNER] | [DATE] | [REFERENCE] |
+| Law-enforcement delay if applicable | [164.412 BASIS / DURATION] | [OWNER] | [DATE] | [REFERENCE] |
 
-> Dear [INDIVIDUAL NAME],
->
-> We are writing to notify you of a privacy incident that may have affected
-> your protected health information. [NAME OF COVERED ENTITY] discovered the
-> incident on [DISCOVERY DATE].
->
-> **Description of the breach:** [WHAT HAPPENED, including the date of the
-> incident and the date of discovery]
->
-> **Types of information involved:** [DESCRIPTION OF TYPES OF ePHI, e.g.
-> name, address, date of birth, diagnosis codes, medication list]
->
-> **Steps individuals can take to protect themselves:** [RECOMMENDED STEPS,
-> e.g. monitor explanation-of-benefits statements, request a fraud alert
-> from credit bureaus]
->
-> **What [NAME OF COVERED ENTITY] is doing in response:** [ACTIONS TAKEN,
-> e.g. disabled the AI component, rotated credentials, engaged forensics,
-> notified the vendor]
->
-> **Contact procedures:** For questions or assistance, contact our Privacy
-> Officer at [PHONE] or [privacy@example.com], Monday\u2013Friday, 9:00\u201317:00
-> [TIME ZONE].
->
-> Sincerely,
-> [PRIVACY OFFICER NAME], Privacy Officer
-> [NAME OF COVERED ENTITY]
+HHS submission process and confirmation reference: [PROCESS / REFERENCE]
 
-## 6. Media notification template (\u00a7164.406, 500+ residents)
+## 4. Individual Notification Template
 
-For a breach affecting **more than 500 residents** of a state or jurisdiction,
-notify **prominent media outlets** serving that state or jurisdiction without
-unreasonable delay and no later than 60 calendar days after discovery.
+Use plain language and all content required by 164.404(c). Delivery methods
+are in 164.404(d), not (c): first-class mail to the last known address or
+electronic mail if the individual agreed. Address deceased individuals and
+urgent circumstances as applicable. Substitute notice is triggered by
+insufficient or out-of-date contact information, not the number of residents
+in a jurisdiction. Under 164.404(d)(2), fewer than 10 individuals and 10 or
+more have different substitute-notice methods. For 10 or more, review the
+90-day website or prominent print/broadcast media notice and toll-free
+number requirements. Obtain legal review of the actual delivery plan.
 
-> **Press release template**
+Dear [INDIVIDUAL],
 
-> FOR IMMEDIATE RELEASE
->
-> [NAME OF COVERED ENTITY] Notifies Individuals of Privacy Incident
->
-> [CITY, STATE] \u2014 [DATE] \u2014 [NAME OF COVERED ENTITY] today announced that
-> it experienced a privacy incident affecting the protected health information
-> of approximately [NUMBER] individuals residing in [STATE/JURISDICTION].
->
-> [DESCRIPTION OF THE BREACH \u2014 mirror the individual-notice content above.]
->
-> [TYPES OF INFORMATION INVOLVED]
->
-> [STEPS INDIVIDUALS CAN TAKE]
->
-> [WHAT THE ORGANISATION IS DOING]
->
-> [CONTACT PROCEDURES]
->
-> Media contact: [NAME], [TITLE], [PHONE], [media@example.com]
+[BRIEF DESCRIPTION OF WHAT HAPPENED, INCLUDING BREACH AND DISCOVERY DATES IF KNOWN]
 
-## 7. Breach audit log
+[TYPES OF INFORMATION INVOLVED]
 
-| # | Event | Date | Time [TZ] | Recorded by | Evidence reference |
-|---|-------|------|-----------|-------------|--------------------|
-| 1 | Discovery of incident | [DATE] | [TIME] | [NAME] | [LOG/DET-ID] |
-| 2 | Risk assessment completed (\u00a7164.402(2)) | [DATE] | [TIME] | [NAME] | [DOC-ID] |
-| 3 | Breach determination | [DATE] | [TIME] | [NAME] | [DOC-ID] |
-| 4 | Affected-record count finalised | [DATE] | [TIME] | [NAME] | [DOC-ID] |
-| 5 | Individual notifications mailed/emailed | [DATE] | [TIME] | [NAME] | [DOC-ID] |
-| 6 | Media notification issued (if 500+) | [DATE] | [TIME] | [NAME] | [DOC-ID] |
-| 7 | HHS OCR submission (if 500+) | [DATE] | [TIME] | [NAME] | [CONFIRMATION-ID] |
-| 8 | Vendor / business associate notified | [DATE] | [TIME] | [NAME] | [DOC-ID] |
-| 9 | Law enforcement delay (if any, \u00a7164.412) | [DATE] | [TIME] | [NAME] | [DOC-ID] |
-| 10 | Post-incident review | [DATE] | [TIME] | [NAME] | [DOC-ID] |
+[STEPS INDIVIDUALS SHOULD TAKE TO PROTECT THEMSELVES]
 
-## 8. Roles and escalation
+[WHAT THE COVERED ENTITY IS DOING TO INVESTIGATE, MITIGATE AND PREVENT RECURRENCE]
 
-- **Privacy Officer:** owns breach determination and individual notification.
-- **Security Officer:** owns detection, containment, and the audit log.
-- **Legal counsel:** owns risk-assessment documentation and law-enforcement
-  delay determination (\u00a7164.412).
-- **Communications lead:** owns media notification (\u00a7164.406).
-- **Vendor liaison:** owns Business Associate notification and evidence
-  collection per the BAA inventory's breach-notification timeline commitment.
+[CONTACT PROCEDURES INCLUDING THE REQUIRED CONTACT METHODS]
 
-## 9. Review cadence
+[AUTHORIZED SIGNATORY]
 
-- Next scheduled review: [NEXT REVIEW DATE YYYY-MM-DD]
-- Tabletop exercise cadence: [ANNUAL / SEMI-ANNUAL]
-- Last tabletop exercise: [DATE]
+## 5. Media Notification Template
+
+For more than 500 residents of a state or jurisdiction, identify prominent
+outlets serving that area. Include the information required by 164.404(c)
+and meet 164.406 timing; individual notice and HHS reporting remain separate.
+
+Release authority and outlets: [AUTHORITY / OUTLETS]
+Release date: [DATE]
+Approved release with required content: [RESTRICTED REFERENCE]
+Delivery confirmation: [REFERENCE]
+
+## 6. Evidence, Review and Exercises
+
+Keep investigation records, decisions, notices, submission confirmations and
+evidence of delivery securely with appropriate access and retention controls.
+Do not paste patient information into scanner inputs or this planning template.
+Document the basis for notifications or why notice was not required, consistent
+with 164.414's burden of proof. Plan owners must test escalation and delivery.
+
+Next review and risk-based exercise cadence: [DATES / RATIONALE]
+Last exercise, findings and corrective actions: [RESTRICTED REFERENCES]

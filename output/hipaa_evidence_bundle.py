@@ -1,37 +1,21 @@
+"""Minimized draft scanner summaries, not certification or compliance evidence.
+
+Optional HMAC establishes integrity only among holders of the same secret. It
+does not provide external verification, auditor approval or control assurance.
 """
-HIPAA Evidence Bundle \u2014 OCR-audit-ready signed evidence artifact.
-
-Analogous to the FedRAMP ATO evidence bundle, this module assembles a
-HIPAA-specific evidence package from Arckon check results and produces:
-
-  - a structured JSON document (`generate_bundle`)
-  - a printable, OCR-audit-ready PDF (`render_bundle_pdf`)
-  - a signed bundle envelope via `output.signing.sign_content`
-
-The bundle covers the evidence areas an HHS OCR auditor expects for an AI
-system that creates, receives, maintains, or transmits ePHI:
-
-  1. Security Risk Analysis report
-  2. HIPAA Security Rule control assessment results
-  3. ePHI encryption verification evidence
-  4. BAA inventory status
-  5. Breach response plan status
-  6. De-identification verification results
-  7. HITRUST CSF cross-walk coverage
-
-The module is intentionally dependency-light: fpdf2 is only imported when a
-PDF is actually rendered, so `generate_bundle` and JSON serialisation work in
-environments without fpdf2 installed.
-"""
+import hashlib
+import hmac
 import json
+import os
+import re
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 from checks import CheckResult
-from output.signing import sign_content, key_fingerprint
 
-BUNDLE_SCHEMA_VERSION = "1.0"
+BUNDLE_SCHEMA_VERSION = "2.0"
 
 # Arckon check IDs that map to each HIPAA evidence section. Adding a check
 # here means its result feeds the corresponding evidence area of the bundle.
@@ -69,14 +53,10 @@ def _now_iso() -> str:
 def _result_to_dict(r: CheckResult) -> dict:
     return {
         "check_id": r.check_id,
-        "title": r.title,
-        "status": r.status,
-        "severity": r.severity,
-        "category": r.category,
-        "details": r.details,
-        "evidence": list(r.evidence) if r.evidence else [],
-        "remediation": r.remediation,
-        "frameworks": dict(r.frameworks) if r.frameworks else {},
+        "title": "Unverified scanner observation",
+        "status": r.status if r.status in {"PASS", "WARN", "FAIL", "SKIP", "N/A"} else "WARN",
+        "severity": r.severity if r.severity in {"CRITICAL", "HIGH", "MEDIUM", "LOW"} else "UNKNOWN",
+        "verification_status": "UNVERIFIED",
     }
 
 
@@ -93,12 +73,12 @@ def _section(results: list[CheckResult], ids: set[str]) -> dict:
     """Build an evidence section from the checks whose IDs are in `ids`."""
     matching = [r for r in results if r.check_id in ids]
     counts = _status_counts(matching)
-    overall = "PASS"
+    overall = "UNVERIFIED"
     if counts["FAIL"] > 0:
         overall = "FAIL"
     elif counts["WARN"] > 0:
         overall = "WARN"
-    elif counts["total"] == 0:
+    elif counts["total"] == 0 or counts["SKIP"] + counts["N/A"] == counts["total"]:
         overall = "NOT_ASSESSED"
     return {
         "overall_status": overall,
@@ -110,7 +90,8 @@ def _section(results: list[CheckResult], ids: set[str]) -> dict:
 def _hitrust_coverage(results: list[CheckResult], controls_map: dict | None) -> dict:
     """Summarise HITRUST cross-walk coverage over the assessed checks."""
     controls_map = controls_map or {}
-    assessed_ids = {r.check_id for r in results}
+    assessed_ids = {r.check_id for r in results
+                    if re.fullmatch(r'AI-(?:[A-Z]+-)?(?:[0-9]{3}|RA)', r.check_id)}
     mapped_ids = {cid for cid in controls_map
                   if not cid.startswith("_") and isinstance(controls_map[cid], list)}
     covered = assessed_ids & mapped_ids
@@ -119,11 +100,14 @@ def _hitrust_coverage(results: list[CheckResult], controls_map: dict | None) -> 
     by_domain: dict[str, list[str]] = {}
     for cid in covered:
         for ref in controls_map.get(cid, []):
+            if not isinstance(ref, str) or not re.fullmatch(r'[0-9]{2}\.[a-z]', ref):
+                continue
             domain = str(ref).split(".", 1)[0]
             by_domain.setdefault(domain, []).append(cid)
     # Deduplicate per-domain lists.
     by_domain = {d: sorted(set(ids)) for d, ids in by_domain.items()}
     return {
+        "meaning": "Reference mapping only; not HITRUST compliance or certification.",
         "controls_map_entries": len(mapped_ids),
         "assessed_checks": len(assessed_ids),
         "covered_checks": len(covered),
@@ -150,6 +134,13 @@ class HipaaEvidenceBundle:
     hitrust_crosswalk: dict = field(default_factory=dict)
     report_id: str = ""
     signature_hex: str = ""
+    assessment_status: str = "DRAFT"
+    signature_status: str = "UNSIGNED"
+    limitations: str = (
+        "Unverified scanner summary, not a completed risk analysis or compliance determination. "
+        "Self-declared policies and templates do not demonstrate control effectiveness. "
+        "HMAC is shared-secret integrity only, not externally verifiable certification."
+    )
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -158,29 +149,33 @@ class HipaaEvidenceBundle:
 def generate_bundle(
     results: list[CheckResult],
     target: str,
-    profile_name: str = "HIPAA PHI Compliance",
+    profile_name: str = "HIPAA Draft",
     hitrust_controls_map: dict | None = None,
-    sign: bool = True,
+    sign: bool = False,
+    signing_key: bytes | None = None,
 ) -> HipaaEvidenceBundle:
-    """Assemble a HIPAA evidence bundle from check results.
+    """Build a minimized draft with a unique identity and no filesystem effects.
 
-    `results` is a list of `checks.CheckResult` objects. The bundle is
-    deterministic given those results. When `sign` is True (default) the JSON
-    serialisation is HMAC-signed via `output.signing` and the report id /
-    signature are embedded in the returned bundle.
+    Caller must obtain any signing key from protected configuration. No key is
+    loaded from disk, generated, persisted or inherited from shared signing code.
+    Raw targets, profile labels and free-text finding content are never exported.
     """
+    if sign and (not isinstance(signing_key, bytes) or len(signing_key) < 32):
+        raise ValueError('Signing requires an explicit key of at least 32 bytes')
     counts = _status_counts(results)
 
     bundle = HipaaEvidenceBundle(
         schema_version=BUNDLE_SCHEMA_VERSION,
         generated_at=_now_iso(),
-        target=str(target),
-        profile_name=str(profile_name),
-        signing_key_fingerprint=key_fingerprint() if sign else "",
+        target="[redacted]",
+        profile_name="HIPAA Draft",
+        report_id=uuid4().hex,
+        signing_key_fingerprint=hashlib.sha256(signing_key).hexdigest()[:16] if sign else "",
+        signature_status="HMAC_SHARED_SECRET" if sign else "UNSIGNED",
         summary={
             "overall_status": (
                 "FAIL" if counts["FAIL"] else "WARN" if counts["WARN"]
-                else "PASS" if counts["total"] else "NOT_ASSESSED"
+                else "UNVERIFIED" if counts["total"] > counts["SKIP"] + counts["N/A"] else "NOT_ASSESSED"
             ),
             "counts": counts,
         },
@@ -195,9 +190,7 @@ def generate_bundle(
 
     if sign:
         payload = json.dumps(bundle.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
-        report_id, sig = sign_content(payload)
-        bundle.report_id = report_id
-        bundle.signature_hex = sig
+        bundle.signature_hex = hmac.new(signing_key, payload, hashlib.sha256).hexdigest()
 
     return bundle
 
@@ -209,11 +202,37 @@ def bundle_to_json(bundle: HipaaEvidenceBundle, pretty: bool = True) -> str:
 
 
 def write_bundle_json(path: str | Path, bundle: HipaaEvidenceBundle, pretty: bool = True) -> None:
-    Path(path).write_text(bundle_to_json(bundle, pretty=pretty), encoding="utf-8")
+    _write_exclusive(path, bundle_to_json(bundle, pretty=pretty).encode('utf-8'))
+
+
+def _write_exclusive(path: str | Path, content: bytes) -> None:
+    """Create one private export, refusing symlinks in every path component.
+
+    Directory descriptors prevent parent replacement races. Existing destinations
+    are never overwritten, including under concurrent export attempts.
+    """
+    if '..' in Path(path).parts:
+        raise ValueError('Export path must not contain parent traversal')
+    destination = Path(os.path.abspath(path))
+    directory = os.open(destination.anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for component in destination.parts[1:-1]:
+            child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                            dir_fd=directory)
+            os.close(directory)
+            directory = child
+        fd = os.open(destination.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+    finally:
+        os.close(directory)
 
 
 # ---------------------------------------------------------------------------
-# PDF rendering (OCR-audit-ready)
+# PDF rendering (draft summary)
 # ---------------------------------------------------------------------------
 
 def _safe_text(s) -> str:
@@ -238,7 +257,7 @@ def _section_overview_line(section: dict) -> str:
 
 
 def render_bundle_pdf(bundle: HipaaEvidenceBundle) -> bytes:
-    """Render the bundle to a printable, OCR-audit-ready PDF (requires fpdf2)."""
+    """Render a draft summary PDF (requires fpdf2)."""
     try:
         from fpdf import FPDF
     except ImportError as e:
@@ -254,7 +273,7 @@ def render_bundle_pdf(bundle: HipaaEvidenceBundle) -> bytes:
         pdf.set_y(-15)
         pdf.set_font("Helvetica", size=8)
         pdf.cell(0, 5,
-                 _safe_text("HIPAA Evidence Bundle  |  OCR-Audit-Ready  |  RiskRaven Arckon"),
+                 _safe_text("HIPAA Draft Summary | UNVERIFIED | RiskRaven Arckon"),
                  align="L")
         pdf.cell(0, 5, _safe_text(f"Page {pdf.page_no()}"), align="R")
 
@@ -263,7 +282,9 @@ def render_bundle_pdf(bundle: HipaaEvidenceBundle) -> bytes:
     pdf.set_font("Helvetica", "B", 16)
     pdf.cell(0, 10, _safe_text("HIPAA Evidence Bundle"), ln=1)
     pdf.set_font("Helvetica", size=10)
-    pdf.cell(0, 7, _safe_text("OCR-Audit-Ready Evidence Package"), ln=1)
+    pdf.cell(0, 7, _safe_text("DRAFT / UNVERIFIED - not certification"), ln=1)
+    pdf.set_font("Helvetica", size=9)
+    pdf.multi_cell(0, 5, _safe_text(bundle.limitations))
     pdf.ln(4)
     meta = [
         ("Schema version", bundle.schema_version),
@@ -271,6 +292,7 @@ def render_bundle_pdf(bundle: HipaaEvidenceBundle) -> bytes:
         ("Target", bundle.target),
         ("Profile", bundle.profile_name),
         ("Report ID", bundle.report_id or "(unsigned)"),
+        ("Signature status", bundle.signature_status),
         ("Signature (HMAC-SHA256)", bundle.signature_hex or "(unsigned)"),
         ("Signing key fingerprint", bundle.signing_key_fingerprint or "(unsigned)"),
     ]
@@ -294,12 +316,12 @@ def render_bundle_pdf(bundle: HipaaEvidenceBundle) -> bytes:
 
     # Section pages
     sections = [
-        ("1. Security Risk Analysis Report", bundle.security_risk_analysis),
-        ("2. HIPAA Security Rule Control Assessment", bundle.security_rule_assessment),
-        ("3. ePHI Encryption Verification Evidence", bundle.ephi_encryption),
-        ("4. BAA Inventory Status", bundle.baa_inventory),
-        ("5. Breach Response Plan Status", bundle.breach_response),
-        ("6. De-Identification Verification Results", bundle.deidentification),
+        ("1. Risk Analysis Draft Observations", bundle.security_risk_analysis),
+        ("2. Security Rule Scanner Observations", bundle.security_rule_assessment),
+        ("3. Encryption Scanner Observations", bundle.ephi_encryption),
+        ("4. BAA Scanner Observations", bundle.baa_inventory),
+        ("5. Breach Response Scanner Observations", bundle.breach_response),
+        ("6. De-Identification Scanner Observations", bundle.deidentification),
     ]
     for heading, section in sections:
         pdf.add_page()
@@ -333,7 +355,7 @@ def render_bundle_pdf(bundle: HipaaEvidenceBundle) -> bytes:
     # HITRUST cross-walk page
     pdf.add_page()
     pdf.set_font("Helvetica", "B", 13)
-    pdf.cell(0, 8, _safe_text("7. HITRUST CSF Cross-Walk Coverage"), ln=1)
+    pdf.cell(0, 8, _safe_text("7. HITRUST Reference Mapping (not certification)"), ln=1)
     pdf.set_font("Helvetica", size=10)
     hx = bundle.hitrust_crosswalk
     for label in ("controls_map_entries", "assessed_checks", "covered_checks",
@@ -358,11 +380,11 @@ def render_bundle_pdf(bundle: HipaaEvidenceBundle) -> bytes:
     out = pdf.output()
     if isinstance(out, str):
         out = out.encode("latin-1")
-    return out
+    return bytes(out)
 
 
 def write_bundle_pdf(path: str | Path, bundle: HipaaEvidenceBundle) -> None:
-    Path(path).write_bytes(render_bundle_pdf(bundle))
+    _write_exclusive(path, render_bundle_pdf(bundle))
 
 
 def write_signed_bundle(
@@ -370,13 +392,17 @@ def write_signed_bundle(
     pdf_path: str | Path | None,
     results: list[CheckResult],
     target: str,
-    profile_name: str = "HIPAA PHI Compliance",
+    profile_name: str = "HIPAA Draft",
     hitrust_controls_map: dict | None = None,
+    signing_key: bytes | None = None,
 ) -> HipaaEvidenceBundle:
-    """Convenience: generate a signed bundle and write JSON + optional PDF."""
+    """Explicit shared-secret export; missing key and writer errors propagate.
+
+    JSON and PDF are individually exclusive, not a multi-file transaction.
+    """
     bundle = generate_bundle(
         results, target=target, profile_name=profile_name,
-        hitrust_controls_map=hitrust_controls_map, sign=True,
+        hitrust_controls_map=hitrust_controls_map, sign=True, signing_key=signing_key,
     )
     write_bundle_json(json_path, bundle, pretty=True)
     if pdf_path:

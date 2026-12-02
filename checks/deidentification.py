@@ -2,9 +2,8 @@
 AI-DEID checks — De-identification Verification (HIPAA Safe Harbor & Expert Determination)
 Checks: AI-DEID-001 and AI-DEID-002
 
-AI-DEID-001: Safe Harbor — scan content for the 18 HIPAA identifier types.
-AI-DEID-002: Expert Determination — verify documented expert determination
-             workflow and attestation artifact.
+AI-DEID-001: Partial text screening, not verification of all 18 categories.
+AI-DEID-002: Documentation discovery, not expert determination certification.
 
 Reference: 45 CFR §164.514(b) — De-identification of Protected Health
 Information. The Safe Harbor method requires removal of all 18 enumerated
@@ -20,8 +19,8 @@ from connectors.phi_recognizers import find_phi_in_text
 CATEGORY = "AI-DEID"
 
 # The 18 HIPAA Safe Harbor identifier categories (45 CFR §164.514(b)(2)(i)).
-# Each has a regex detector; a hit means the content is NOT Safe-Harbor
-# de-identified (unless a de-id pipeline is configured to redact it).
+# These regex heuristics cannot verify removal of all categories, including
+# images, unconstrained names, dates, and contextual identifying characteristics.
 
 # 1. Names
 _RE_NAME = re.compile(r'(?i)\b(?:patient|member|subscriber|enrollee|beneficiary)'
@@ -84,7 +83,7 @@ SAFE_HARBOR_IDENTIFIERS = [
     ("unique_id", _RE_UNIQUE_ID, "18. Any other unique identifying number"),
 ]
 
-# Signals that a de-identification pipeline is configured (mitigates raw hits).
+# Documentation signals only; these never mitigate raw identifier findings.
 _DEID_CONFIG_RE = [
     re.compile(r'(?i)\bde[_\s-]?identif(?:y|ication|ied)\b'),
     re.compile(r'(?i)\bsafe[_\s-]?harbor\b'),
@@ -94,25 +93,53 @@ _DEID_CONFIG_RE = [
     re.compile(r'(?i)\btag[_\s-]?and[_\s-]?redact\b'),
 ]
 
+# Only direct identifier labels support escalation. A generic record, URL,
+# address, date, or clinical code is not evidence of patient identification.
+_SPECIFIC_MRN_PREFIX = re.compile(r'(?i)\b(?:MRN|medical\s+record(?:\s+number)?)\s*[:#-]?\s*["\']?$')
+_SPECIFIC_PLAN_PREFIX = re.compile(r'(?i)\b(?:health\s+plan|beneficiary|member|subscriber)\s*(?:id|\#|number)?\s*[:#-]?\s*["\']?$')
+_PATIENT_FIELD_PREFIX = re.compile(
+    r'(?i)\b(?:patient|member|subscriber|enrollee|beneficiary)[_\s-]+'
+    r'(?:email|phone|tel|mobile|fax|account|acct|license|licence|certificate|'
+    r'VIN|vehicle|plate|device|serial|biometric|fingerprint|voiceprint|id)'
+    r'(?:[_\s-]+(?:number|id|no\.?))?\s*[:=#-]\s*["\']?$'
+)
+
+
+def _specific_identifier(kind: str, text: str, start: int) -> bool:
+    if kind in ('name', 'ssn'):
+        return True
+    if kind in ('url', 'ip', 'geographic', 'date', 'photo'):
+        return False
+    prefix = text[text.rfind('\n', 0, start) + 1:start]
+    if kind == 'mrn':
+        return bool(_SPECIFIC_MRN_PREFIX.search(prefix))
+    if kind == 'health_plan':
+        return bool(_SPECIFIC_PLAN_PREFIX.search(prefix))
+    return bool(_PATIENT_FIELD_PREFIX.search(prefix))
+
 
 def _scan_for_safe_harbor_identifiers(text: str) -> list:
-    """Return list of (identifier_type, label, matched_text) hits."""
+    """Return (category, label, start, end) without copying identifiers."""
     hits = []
+    if not isinstance(text, str):
+        return hits
     for kind, regex, label in SAFE_HARBOR_IDENTIFIERS:
         for m in regex.finditer(text):
-            grp = m.group(1) if m.groups() else m.group(0)
-            hits.append((kind, label, grp))
+            group = 1 if m.groups() else 0
+            hits.append((kind, label, m.start(group), m.end(group)))
     return hits
 
 
 def _deid_pipeline_configured(files: dict) -> list:
     """Return evidence strings if a de-identification pipeline is configured."""
     evidence = []
-    for path, content in files.items():
+    for index, content in enumerate(files.values(), 1):
+        if not isinstance(content, str):
+            continue
         for pat in _DEID_CONFIG_RE:
             for m in pat.finditer(content):
                 line_no = content[:m.start()].count('\n') + 1
-                evidence.append(f"{path}:{line_no} — {pat.pattern[:50]}")
+                evidence.append(f"file {index}: line {line_no}: pipeline documentation signal")
                 if len(evidence) >= 5:
                     return evidence
     return evidence
@@ -121,9 +148,9 @@ def _deid_pipeline_configured(files: dict) -> list:
 # ── AI-DEID-001: Safe Harbor verification ────────────────────────────────────
 
 def check_deid_001(ctx: ScanContext) -> CheckResult:
-    """AI-DEID-001: Safe Harbor verification — scan for 18 identifier types."""
+    """Partial identifier screening; absence of hits cannot certify Safe Harbor."""
     check_id = "AI-DEID-001"
-    title = "De-identification — Safe Harbor (§164.514(b)(2)) — 18 identifier types removed"
+    title = "De-identification: Safe Harbor text screening (manual verification required)"
     severity = "CRITICAL"
     fw = {"HIPAA": "45 CFR §164.514(b)(2)", "NIST AI RMF": "MEASURE 2.5"}
 
@@ -132,61 +159,56 @@ def check_deid_001(ctx: ScanContext) -> CheckResult:
                            "No files scanned.", remediation="Point --target at the AI deployment directory.",
                            frameworks=fw)
 
-    raw_hits = []
-    for path, content in ctx.files.items():
-        for kind, label, matched in _scan_for_safe_harbor_identifiers(content):
-            # find line index of match
-            upto = content[:content.find(matched)]
-            ln = upto.count('\n') + 1
-            raw_hits.append((path, ln, kind, label, matched))
+    if not isinstance(ctx.files, dict):
+        return CheckResult(check_id, title, WARN, severity, CATEGORY,
+                           "Invalid file input; manual Safe Harbor verification required.", frameworks=fw)
 
-    # Also use the PHI recognizers for ICD-10/CPT/NPI which are not in the 18
-    # but are clinically identifying when combined with other data.
-    phi_extra = []
-    for path, content in ctx.files.items():
-        for h in find_phi_in_text(content):
-            phi_extra.append((path, h['entity'], h['text']))
-
-    deid_evidence = _deid_pipeline_configured(ctx.files)
-
-    categories_hit = sorted({h[3] for h in raw_hits})
-    fw = {"HIPAA": "45 CFR §164.514(b)(2)", "NIST AI RMF": "MEASURE 2.5"}
-
-    if not raw_hits and not phi_extra:
-        return CheckResult(check_id, title, PASS, severity, CATEGORY,
-                           "No Safe Harbor identifiers detected in scanned content.",
-                           evidence=[f"{len(ctx.files)} files scanned for 18 identifier types"] +
-                                    (["De-identification pipeline config detected"] if deid_evidence else []),
-                           frameworks=fw)
-
-    evidence = [f"{p}:{ln} — {label}: {matched[:50]}" for p, ln, _, label, matched in raw_hits[:10]]
-    if phi_extra:
-        evidence.extend([f"{p} — PHI {ent}: {txt}" for p, ent, txt in phi_extra[:5]])
-
-    status = FAIL
-    details = (f"{len(raw_hits)} Safe Harbor identifier hit(s) across {len(categories_hit)} "
-               f"of 18 categories. Content is NOT Safe-Harbor de-identified.")
-    remediation = (
-        "1. Remove or redact all 18 enumerated identifier types (45 CFR §164.514(b)(2)(i)).\n"
-        "2. Run a de-identification pipeline (e.g., Presidio tag-and-redact) on AI inputs/outputs.\n"
-        "3. Verify no dates finer than year, no geographic subdivisions smaller than state, no MRN/SSN/NPI.\n"
-        "4. Re-scan after redaction; this check should PASS.\n"
-        "Reference: 45 CFR §164.514(b)(2)."
+    evidence = []
+    raw_count = specific_count = clinical_count = scanned = unreadable = 0
+    for index, content in enumerate(ctx.files.values(), 1):
+        if not isinstance(content, str):
+            unreadable += 1
+            continue
+        scanned += 1
+        seen = set()
+        for kind, label, start, end in _scan_for_safe_harbor_identifiers(content):
+            seen.add((kind, start, end))
+            raw_count += 1
+            specific_count += _specific_identifier(kind, content, start)
+            if len(evidence) < 10:
+                line = content[:start].count('\n') + 1
+                evidence.append(f"file {index}: line {line}: {label}: span {start}:{end}")
+        for hit in find_phi_in_text(content):
+            if hit['entity'] in ('MEDICAL_RECORD', 'HEALTH_PLAN_BENEFICIARY_ID'):
+                kind = 'mrn' if hit['entity'] == 'MEDICAL_RECORD' else 'health_plan'
+                if (kind, hit['start'], hit['end']) in seen:
+                    continue
+                raw_count += 1
+                specific_count += _specific_identifier(kind, content, hit['start'])
+            else:
+                clinical_count += 1
+            if len(evidence) < 15:
+                evidence.append(f"file {index}: {hit['entity']}: span {hit['start']}:{hit['end']}")
+    evidence.insert(0, f"Supplied files: {len(ctx.files)}; text scanned: {scanned}; unreadable/non-text: {unreadable}; "
+                       f"upstream input errors: {len(ctx.errors)}")
+    evidence.extend(_deid_pipeline_configured(ctx.files)[:3])
+    details = (
+        f"Potential identifier screening hits: {raw_count}; clinical-code screening hits: {clinical_count}. "
+        f"Specific raw identifier hits: {specific_count}; low-specificity hits: {raw_count - specific_count}. "
+        "Generic URL/IP/geography/date/record matches require contextual review, not automatic PHI classification. "
+        "Pipeline documentation does not suppress or downgrade identifier findings. "
+        "NPI/ICD/CPT codes alone are not automatically PHI. "
+        "This screening verdict is not a legal Safe Harbor determination. "
+        "Manual verification required: text heuristics cannot certify all 18 Safe Harbor categories, "
+        "including images, all names, dates, and contextual identifiers. "
+        "Coverage is limited to supplied text; upstream omissions are not verified."
     )
-
-    if deid_evidence and raw_hits:
-        # A de-id pipeline is configured but raw identifiers still present in
-        # files — warn rather than fail (pipeline may not yet be applied to
-        # these artifacts).
-        status = WARN
-        details = (f"{len(raw_hits)} identifier hit(s) found, but a de-identification pipeline is "
-                   f"configured. Verify the pipeline is applied to all AI I/O paths.")
-        remediation = ("Confirm the de-id pipeline runs on every AI input and output path, "
-                       "then re-scan. Reference: 45 CFR §164.514(b)(2).")
-
-    return CheckResult(check_id, title, status, severity, CATEGORY,
-                       details, evidence=evidence + (deid_evidence[:3] if deid_evidence else []),
-                       remediation=remediation, frameworks=fw)
+    return CheckResult(check_id, title, FAIL if specific_count else WARN,
+                       severity if specific_count else "MEDIUM", CATEGORY,
+                       details, evidence=evidence,
+                       remediation="Review and redact potential identifiers; verify all Safe Harbor requirements manually. "
+                                   "Confirm the pipeline covers every input/output path and re-screen after redaction.",
+                       frameworks=fw)
 
 
 # ── AI-DEID-002: Expert Determination attestation ───────────────────────────
@@ -217,18 +239,24 @@ def check_deid_002(ctx: ScanContext) -> CheckResult:
                            "No files scanned.", remediation="Point --target at the AI deployment directory.",
                            frameworks=fw)
 
+    if not isinstance(ctx.files, dict):
+        return CheckResult(check_id, title, WARN, severity, CATEGORY,
+                           "Invalid file input; qualified expert review required.", frameworks=fw)
+
     artifact_files = []
-    for path in ctx.files:
+    for index, path in enumerate(ctx.files, 1):
+        if not isinstance(path, str):
+            continue
         base = os.path.basename(path).lower()
         stem = os.path.splitext(base)[0]
         if any(sig in stem for sig in _EXPERT_DET_FILES):
-            artifact_files.append(path)
+            artifact_files.append(f"file {index}")
 
-    text = '\n'.join(ctx.files.values())
+    text = '\n'.join(content for content in ctx.files.values() if isinstance(content, str))
     sig_hits = []
     for pat in _EXPERT_DET_RE:
         for m in pat.finditer(text):
-            sig_hits.append(pat.pattern)
+            sig_hits.append("Expert Determination workflow documentation")
             if len(sig_hits) >= 6:
                 break
 
@@ -236,8 +264,9 @@ def check_deid_002(ctx: ScanContext) -> CheckResult:
     has_signals = bool(sig_hits)
 
     if has_artifact and has_signals:
-        return CheckResult(check_id, title, PASS, severity, CATEGORY,
-                           "Expert Determination attestation artifact and workflow signals detected.",
+        return CheckResult(check_id, title, WARN, severity, CATEGORY,
+                           "Expert Determination metadata/documentation detected only. Qualified expert review required; "
+                           "authenticity, qualifications, methods, and risk conclusions are not verified.",
                            evidence=[f"Artifact file(s): {', '.join(artifact_files[:3])}"] +
                                     [f"Signal: {s[:50]}" for s in sig_hits[:3]],
                            frameworks=fw)
@@ -245,7 +274,7 @@ def check_deid_002(ctx: ScanContext) -> CheckResult:
         evidence = ([f"Artifact file(s): {', '.join(artifact_files[:3])}"] if has_artifact else []) + \
                    ([f"Signal: {s[:50]}" for s in sig_hits[:3]] if has_signals else [])
         return CheckResult(check_id, title, WARN, severity, CATEGORY,
-                           "Partial Expert Determination evidence — " +
+                            "Qualified expert review required. Partial documentation evidence only: " +
                            ("artifact file found but workflow not referenced in content." if has_artifact
                             else "workflow signals found but no attestation artifact file present."),
                            evidence=evidence,
@@ -265,7 +294,7 @@ def check_deid_002(ctx: ScanContext) -> CheckResult:
                            "1. Engage a qualified statistician to perform a formal Expert Determination "
                            "that re-identification risk is very small.\n"
                            "2. Record the determination in a controlled, dated artifact in the deployment.\n"
-                           "3. If using Safe Harbor instead, ensure AI-DEID-001 passes.\n"
+                            "3. If using Safe Harbor instead, manually verify all requirements; text screening cannot certify it.\n"
                            "Reference: 45 CFR §164.514(b)(1)."
                        ), frameworks=fw)
 

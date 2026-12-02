@@ -9,8 +9,7 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
 
 COPY requirements.txt ./
 RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
-    pip install --no-cache-dir -r requirements.txt && \
-    pip uninstall -y presidio-analyzer spacy en-core-web-lg 2>/dev/null || true && \
+    python -c "from pathlib import Path; import re, subprocess, sys; requirements = Path('requirements.txt').read_text(); Path('requirements-compiler.txt').write_text('\n'.join(line for line in requirements.splitlines() if not re.match(r'^presidio[-_]analyzer(?:[=<>!~;\\s]|$)', line.strip(), re.I)) + '\n'); subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '-r', 'requirements-compiler.txt'], check=True)" && \
     pip install --no-cache-dir "nuitka[onefile]" ordered-set zstandard
 
 # Copy source files while preserving Python package directories. A multi-source
@@ -22,9 +21,11 @@ COPY output/ ./output/
 COPY connectors/ ./connectors/
 
 # Compile scanner binary (audit.py)
+# Compiled endpoints use limited regex screening, disclosed by detector reports.
 # Bundle all runtime packages: onefile binaries execute from a temporary
 # directory, not the source checkout used during compilation.
 RUN python -m nuitka --onefile --assume-yes-for-downloads \
+    --nofollow-import-to=presidio_analyzer,spacy \
     --include-module=arckon_version \
     --include-module=outbound_http \
     --include-module=crypto \
@@ -40,6 +41,7 @@ COPY monitors/ ./monitors/
 
 # Compile agent binary (agent.py + passive network inventory + connectors/)
 RUN python -m nuitka --onefile --assume-yes-for-downloads \
+    --nofollow-import-to=presidio_analyzer,spacy \
     --include-module=discovery \
     --include-module=network_inventory \
     --include-module=shadow_ai_inventory \

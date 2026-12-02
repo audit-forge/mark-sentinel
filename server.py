@@ -6357,13 +6357,18 @@ load();
             return
         cust = self._get_agent_customer()
         store = _get_store(cust['id'] if cust else 'default')
-        stored = store.ingest_access_events(events)
-        # Fire alerts for each AI access to a protected file
+        from storage import AccessEventPrivacyError
+        accepted_events = []
+        try:
+            stored = store.ingest_access_events(events, accepted_events=accepted_events)
+        except AccessEventPrivacyError:
+            log.error('Access-event ingest unavailable: privacy protection unavailable')
+            self._json({'error': 'Access-event privacy protection unavailable'}, 503)
+            return
+        # Only committed, sanitized values may reach alert sinks.
         from alerts import fire_access_alert, load_alert_config
         alert_cfg = load_alert_config(ROOT / 'data' / 'alerts_config.json') or {}
-        for evt in events:
-            if not isinstance(evt, dict):
-                continue
+        for evt in accepted_events:
             try:
                 fire_access_alert(
                     device_id=str(evt.get('device_id', '')),
@@ -6374,8 +6379,8 @@ load();
                     platform=str(evt.get('platform', '')),
                     alert_cfg=alert_cfg, store=store,
                 )
-            except Exception as e:
-                log.error('access alert fire error: %s', e)
+            except Exception:
+                log.error('Access alert delivery failed')
         log.info('access events ingested: %d stored, %d events from agent', stored, len(events))
         self._json({'status': 'accepted', 'stored': stored})
 

@@ -38,11 +38,10 @@ def test_hitrust_controls_loads_and_has_meta():
     assert "_meta" in data
     meta = data["_meta"]
     assert meta["framework"].startswith("HITRUST CSF")
-    assert "HIPAA Security Rule (45 CFR \u00a7164)" in meta["inherits_from"]
-    assert "NIST 800-53 Rev. 5" in meta["inherits_from"]
-    domains = meta["domains"]
-    for d in ("01", "03", "05", "06", "07", "09", "10", "11"):
-        assert d in domains
+    assert meta["mapping_status"] == "unvalidated"
+    assert "not normative references" in meta["reference_type"]
+    assert "licensed normative crosswalk" in meta["description"]
+    assert "domains" not in meta
 
 
 def test_hitrust_controls_map_every_profiled_check():
@@ -53,16 +52,14 @@ def test_hitrust_controls_map_every_profiled_check():
     assert not missing, f"Profile checks without HITRUST mapping: {missing}"
 
 
-def test_hitrust_controls_use_domain_prefixed_refs():
+def test_hitrust_controls_use_only_local_planning_labels():
     controls = json.loads(CONTROLS_PATH.read_text(encoding="utf-8"))
-    valid_domains = {"01", "03", "05", "06", "07", "09", "10", "11"}
     for cid, refs in controls.items():
         if cid.startswith("_"):
             continue
         assert isinstance(refs, list) and refs, f"{cid} has no refs"
         for ref in refs:
-            domain = str(ref).split(".", 1)[0]
-            assert domain in valid_domains, f"{cid} ref {ref} not in a known HITRUST domain"
+            assert ref.startswith("Planning: "), f"{cid} must not imply a normative reference"
 
 
 def test_hitrust_controls_cover_hipaa_breach_and_baa_checks():
@@ -72,9 +69,9 @@ def test_hitrust_controls_cover_hipaa_breach_and_baa_checks():
                 "AI-HIPAA-013", "AI-HIPAA-014"):
         assert cid in controls, f"{cid} missing from HITRUST controls map"
         if cid in ("AI-HIPAA-009", "AI-HIPAA-010"):
-            assert any(r.startswith("09.") for r in controls[cid])
+            assert all(r.startswith("Planning: ") for r in controls[cid])
         if cid in ("AI-HIPAA-011", "AI-HIPAA-012", "AI-HIPAA-013", "AI-HIPAA-014"):
-            assert any(r.startswith("11.") for r in controls[cid])
+            assert all(r.startswith("Planning: ") for r in controls[cid])
 
 
 def test_hitrust_controls_json_keys_subset_of_known_check_ids():

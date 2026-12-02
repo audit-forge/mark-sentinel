@@ -27,6 +27,9 @@ jobs:
       SECRET_KEY: ci-validation-synthetic-key-not-for-production
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Upgrade regressions execute the actual historical storage writers.
+          fetch-depth: 0
       - name: Set up Python
         uses: actions/setup-python@v4
         with:

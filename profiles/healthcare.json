@@ -1,6 +1,6 @@
 {
   "name": "Healthcare",
-  "description": "AI security checks for healthcare organizations — aligned to HIPAA Security Rule (45 CFR §164), HITECH Act, 21st Century Cures Act, CMS cybersecurity requirements, FDA AI/ML Software as a Medical Device (SaMD) guidance, and HL7 FHIR security standards. Covers clinical AI, EHR systems, patient data protection, health information exchanges, and agentic AI in care workflows.",
+  "description": "Healthcare security planning and evidence triage, not a compliance determination, certification, or assurance of OCR readiness. HIPAA technical and breach checks report unverified configuration/documentation evidence only. Topic mappings are planning aids, not verified coverage of HIPAA, HITECH, CMS, FDA, Cures Act or FHIR requirements. Other included modules have independent limitations; review applicability, current law, actual deployment and operational effectiveness with qualified reviewers.",
   "checks": [
     "AI-DEPLOY-001",
     "AI-DEPLOY-002",
@@ -67,6 +67,10 @@
     "AI-HIPAA-008",
     "AI-HIPAA-009",
     "AI-HIPAA-010",
+    "AI-HIPAA-011",
+    "AI-HIPAA-012",
+    "AI-HIPAA-013",
+    "AI-HIPAA-014",
     "AI-HIPAA-RA",
     "AI-DEID-001",
     "AI-DEID-002"

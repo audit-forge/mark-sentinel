@@ -34,7 +34,8 @@ def test_hipaa_009_warn_when_inventory_file_lacks_status_fields():
     })
     res = check_hipaa_009(ctx)
     assert res.status == WARN
-    assert "incomplete" in res.details.lower()
+    assert "No relevant evidence" in res.details
+    assert not res.evidence
 
 
 def test_hipaa_009_warn_when_status_markers_but_no_inventory_file():
@@ -43,10 +44,11 @@ def test_hipaa_009_warn_when_status_markers_but_no_inventory_file():
     })
     res = check_hipaa_009(ctx)
     assert res.status == WARN
-    assert "dedicated" in res.details.lower() or "standalone" in res.details.lower()
+    assert "effectiveness not verified" in res.details
+    assert res.evidence
 
 
-def test_hipaa_009_pass_with_inventory_and_status():
+def test_hipaa_009_unverified_with_inventory_and_status():
     content = (
         "# BAA Vendor Inventory\n"
         "Business Associate Agreement tracking.\n"
@@ -55,8 +57,8 @@ def test_hipaa_009_pass_with_inventory_and_status():
     )
     ctx = make_ctx({"compliance/baa_vendor_inventory.md": content})
     res = check_hipaa_009(ctx)
-    assert res.status == PASS
-    assert any("Inventory file" in e for e in res.evidence)
+    assert res.status == WARN
+    assert res.evidence == ["file_index=1; line=2", "file_index=1; line=3", "file_index=1; line=4"]
 
 
 # --- AI-HIPAA-010 ---
@@ -69,7 +71,7 @@ def test_hipaa_010_warn_when_no_flowdown():
     assert "164.314(a)(2)" in res.frameworks.get("HIPAA", "")
 
 
-def test_hipaa_010_pass_with_flowdown_language():
+def test_hipaa_010_unverified_with_flowdown_language():
     content = (
         "# BAA Vendor Inventory\n"
         "BAA status: signed. Subcontractor flow-down status: confirmed.\n"
@@ -77,7 +79,8 @@ def test_hipaa_010_pass_with_flowdown_language():
     )
     ctx = make_ctx({"compliance/baa_vendor_inventory.md": content})
     res = check_hipaa_010(ctx)
-    assert res.status == PASS
+    assert res.status == WARN
+    assert "effectiveness not verified" in res.details
 
 
 # --- run_all ---
