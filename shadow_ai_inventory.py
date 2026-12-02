@@ -3,13 +3,15 @@
 Tier 1 capabilities inspired by Cyberhaven analysis:
   1. Endpoint-based shadow AI inventory (installed tools + running processes)
   2. AI tool categorization (Sanctioned / Shadow / Tolerated / Restricted)
-  3. GxP-specific AI risk scoring (data sensitivity, validation status,
-     regulatory impact, human oversight, change control)
+  3. Category-heuristic control scoring with optional unverified operator inputs
+     (data sensitivity, validation status, regulatory impact, human oversight,
+     change control). This does not measure endpoint GxP risk.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import platform
 import shutil
@@ -120,8 +122,8 @@ _PROC_SIGS: dict[str, tuple[str, str]] = {
 # ── Governance categories ───────────────────────────────────────────────────
 
 SANCTIONED = 'sanctioned'   # explicitly approved by the organization
-TOLERATED  = 'tolerated'    # not approved but low-risk
-SHADOW     = 'shadow'       # discovered without authorization
+TOLERATED  = 'tolerated'    # allowed but not formally approved
+SHADOW     = 'shadow'       # not matched to an explicit governance list
 RESTRICTED = 'restricted'   # explicitly prohibited by policy
 
 ALL_CATEGORIES = (SANCTIONED, TOLERATED, SHADOW, RESTRICTED)
@@ -161,7 +163,7 @@ def categorize_tool(tool_name: str, config: dict | None = None) -> str:
 # Dimensions: data_sensitivity, validation_status, regulatory_impact,
 #             human_oversight, change_control
 
-# Category-based default risk dimension scores
+# Historical category priors, not measurements of endpoint GxP controls.
 _CATEGORY_DEFAULTS: dict[str, dict[str, int]] = {
     'coding_assistant': {
         'data_sensitivity': 15,
@@ -207,14 +209,6 @@ _CATEGORY_DEFAULTS: dict[str, dict[str, int]] = {
     },
 }
 
-# Governance category risk adjustments (applied to the total)
-_GOV_RISK_ADJUST: dict[str, int] = {
-    SANCTIONED: -15,
-    TOLERATED:  -5,
-    SHADOW:     0,
-    RESTRICTED: +10,
-}
-
 _RISK_DIMENSIONS = (
     'data_sensitivity',
     'validation_status',
@@ -224,13 +218,21 @@ _RISK_DIMENSIONS = (
 )
 
 
-def score_gxp_risk(tool_category: str, governance_status: str,
-                   config: dict | None = None) -> tuple[int, dict[str, int]]:
-    """Compute a GxP-specific risk score (0-100, higher = riskier).
+def _risk_basis(tool_category: str, config: dict | None,
+                tool_name: str | None = None) -> tuple[dict[str, int], dict[str, int]]:
+    """Resolve priors and strictly validated operator inputs, without reading data.
 
-    Returns (total_score, dimension_dict).
+    gxp_risk_overrides maps dimension -> known category -> integer (0..20).
+    endpoint_ai_risk_contexts maps exact, case-sensitive full tool name to
+    {'dimension_scores': {dimension: integer (0..20)}}. Tool inputs take priority;
+    omitted dimensions retain category inputs or priors, never implicit zero.
+    Validate all entries, including tools/categories not currently discovered.
+    Error messages intentionally omit supplied keys/values and freeform text.
     """
-    config = config or {}
+    if config is None:
+        config = {}
+    if not isinstance(config, dict):
+        raise ValueError('Invalid endpoint risk configuration')
     base = dict(_CATEGORY_DEFAULTS.get(tool_category, {
         'data_sensitivity': 15,
         'validation_status': 20,
@@ -239,21 +241,49 @@ def score_gxp_risk(tool_category: str, governance_status: str,
         'change_control': 15,
     }))
 
-    # Apply config overrides if present
+    configured = {}
     overrides = config.get('gxp_risk_overrides', {})
-    if isinstance(overrides, dict):
-        for dim in _RISK_DIMENSIONS:
-            if dim in overrides and isinstance(overrides[dim], dict):
-                cat_key = tool_category
-                if cat_key in overrides[dim]:
-                    base[dim] = int(overrides[dim][cat_key])
+    if not isinstance(overrides, dict):
+        raise ValueError('Invalid category risk overrides')
+    for dim, categories in overrides.items():
+        if dim not in _RISK_DIMENSIONS or not isinstance(categories, dict):
+            raise ValueError('Invalid category risk overrides')
+        for category, value in categories.items():
+            if (not isinstance(category, str) or category not in _CATEGORY_DEFAULTS
+                    or type(value) is not int or not 0 <= value <= 20):
+                raise ValueError('Invalid category risk dimension score')
+            if category == tool_category:
+                configured[dim] = value
 
-    total = sum(base.values())
-    total += _GOV_RISK_ADJUST.get(governance_status, 0)
+    contexts = config.get('endpoint_ai_risk_contexts', {})
+    if not isinstance(contexts, dict):
+        raise ValueError('Invalid tool risk contexts')
+    for name, context in contexts.items():
+        if (not isinstance(name, str) or not name
+                or not isinstance(context, dict)
+                or set(context) != {'dimension_scores'}
+                or not isinstance(context['dimension_scores'], dict)):
+            raise ValueError('Invalid tool risk context')
+        for dim, value in context['dimension_scores'].items():
+            if dim not in _RISK_DIMENSIONS or type(value) is not int or not 0 <= value <= 20:
+                raise ValueError('Invalid tool risk dimension score')
+            if name == tool_name:
+                configured[dim] = value
+    base.update(configured)
+    return base, configured
 
-    # Clamp to 0-100
-    total = max(0, min(100, total))
-    return total, base
+
+def score_gxp_risk(tool_category: str, governance_status: str,
+                   config: dict | None = None, *,
+                   tool_name: str | None = None) -> tuple[int, dict[str, int]]:
+    """Return (sum of dimensions, dimensions) for category_baseline_v2.
+
+    The legacy public name/tuple is retained, but governance labels and process
+    activity are not evidence of control quality. This is a category heuristic
+    with optional unverified operator inputs, not measured endpoint GxP risk.
+    """
+    dims, _ = _risk_basis(tool_category, config, tool_name)
+    return sum(dims.values()), dims
 
 
 def risk_band(score: int) -> str:
@@ -469,9 +499,32 @@ def build_inventory_snapshot(config: dict | None = None) -> list[dict]:
 
     Returns a list of inventory entries, each containing:
       tool_name, tool_category, governance_status, install_path, source,
-      running, risk_score, risk_dimensions, risk_band
+      running, risk_score, risk_dimensions, risk_band, risk_provenance
+
+    risk_provenance is a closed metadata contract: model_version is
+    category_baseline_v2, basis is category_heuristic, source is category_baseline,
+    operator_configured or invalid_operator_configuration; confidence is
+    unverified, configured_dimensions is
+    a subset of the five dimension names with integer scores (0..20). No text
+    evidence is collected. Even fully configured scores are not verified.
+    Historical records without provenance have unknown model/basis; consumers
+    must not relabel them as v2. Storage, validation and UI wiring are separate.
+    Invalid risk configuration emits a fixed warning and uses original priors
+    for every entry, with empty configured_dimensions and explicit invalid
+    provenance. It must not suppress inventory collection or empty snapshots.
     """
-    config = config or {}
+    if config is None:
+        config = {}
+    risk_config = config
+    invalid_risk_config = False
+    try:
+        _risk_basis('', risk_config)
+    except ValueError:
+        invalid_risk_config = True
+        risk_config = {}
+        logging.getLogger(__name__).warning(
+            'Endpoint AI risk configuration invalid; using category priors '
+            '(invalid_operator_configuration)')
     installed = discover_installed_ai_tools()
     running   = discover_running_ai_processes()
     running_names = {t['tool_name'] for t in running}
@@ -502,8 +555,9 @@ def build_inventory_snapshot(config: dict | None = None) -> list[dict]:
 
     entries = []
     for tool in merged.values():
-        gov = categorize_tool(tool['tool_name'], config)
-        score, dims = score_gxp_risk(tool['tool_category'], gov, config)
+        gov = categorize_tool(tool['tool_name'], config if isinstance(config, dict) else {})
+        dims, configured = _risk_basis(tool['tool_category'], risk_config, tool['tool_name'])
+        score = sum(dims.values())
         entries.append({
             'tool_name': tool['tool_name'],
             'tool_category': tool['tool_category'],
@@ -514,6 +568,14 @@ def build_inventory_snapshot(config: dict | None = None) -> list[dict]:
             'risk_score': score,
             'risk_dimensions': dims,
             'risk_band': risk_band(score),
+            'risk_provenance': {
+                'model_version': 'category_baseline_v2',
+                'basis': 'category_heuristic',
+                'source': ('invalid_operator_configuration' if invalid_risk_config else
+                           'operator_configured' if configured else 'category_baseline'),
+                'confidence': 'unverified',
+                'configured_dimensions': configured,
+            },
         })
 
     entries.sort(key=lambda e: e['risk_score'], reverse=True)

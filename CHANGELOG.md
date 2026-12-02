@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.0.88 - 2026-12-02
+
+### Endpoint AI Score Presentation
+- Distinguish agent-reported category/configuration heuristics from an assessed endpoint risk. Expose unverified provenance rather than inventing evidence for historical scores.
+- Introduce category_baseline_v2 with no governance-label discount or running-process penalty. Support explicitly configured category/tool dimension inputs while labeling them unverified.
+- Preserve historical stored scores, bands, dimensions, tenant scope, governance policies, and the CSV contract during the additive provenance migration.
+- Reject missing score payloads instead of silently storing zero/LOW. Display stale or unavailable observations as Unknown rather than implying current execution.
+- Keep inventory reporting operational when score settings are invalid, using an explicitly marked category fallback and a fixed non-sensitive warning.
+- Local verification: 2,857 tests passed, Ruff and pip check passed; actual independent Claude Opus and DeepSeek reviews found no remaining blocking defect.
+
 ## 1.0.87 - 2026-12-01
 
 ### Release Safety
