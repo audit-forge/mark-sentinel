@@ -101,6 +101,8 @@ def test_summary_matches_effective_list_without_risk_or_pagination_changes(store
     assert summary['total'] == len(rows) == store.count_endpoint_ai_inventory(scope)
     assert summary['running'] == before['running']
     assert summary['by_risk_band'] == before['by_risk_band']
+    assert summary['by_risk_band'] == {
+        'CRITICAL': 0, 'HIGH': 0, 'MEDIUM': 0, 'LOW': 0, 'NotAssessed': len(rows)}
     assert summary['by_governance'] == {
         status: counts[status] for status in ('sanctioned', 'tolerated', 'shadow', 'restricted')}
     assert len(store.list_endpoint_ai_inventory(scope, limit=1)) == min(1, len(rows))
@@ -121,7 +123,8 @@ def test_full_snapshot_preserves_scoping_order_and_integer_pagination(store):
     rows = store.list_endpoint_ai_inventory('org-a', limit=None)
     assert len(rows) == 601
     assert all(row['client_org_id'] == 'org-a' for row in rows)
-    assert rows == sorted(rows, key=lambda row: (-row['risk_score'], -row['last_seen'], row['id']))
+    assert rows == sorted(rows, key=lambda row: (
+        -row['last_seen'], row['tool_name'], row['device_id'], row['id']))
     assert rows[0]['governance_status'] == 'restricted'
     assert rows[0]['reported_governance_status'] == 'shadow'
     assert store.list_endpoint_ai_inventory('org-a', limit=None, offset=500) == rows

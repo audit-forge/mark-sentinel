@@ -1,11 +1,18 @@
 # Endpoint AI Score Basis
 
-Endpoint AI scores are agent-reported category-based priors or operator-configured
-heuristics. They are not trusted control attestations, endpoint severity findings,
-HIPAA assessments, or evidence that PHI is safe. Every inventory row remains
-**Endpoint assessment: Not assessed**, including sanctioned tools. Organization
-approval changes governance only; it does not prove controls effective or
-recalculate score, band, or dimensions.
+Without substantiated endpoint assessment evidence, the primary risk state is
+**Not assessed** (`assessment_status: "NotAssessed"`), not a numeric score or a
+known risk band. This includes sanctioned tools. No verified endpoint assessment
+workflow is built; an agent field cannot assert an assessed state.
+
+The currently implemented producer still emits numeric, category-based priors or
+operator-configured heuristics for legacy input compatibility. These are retained
+as internal unverified priors and secondary reported context, not primary endpoint
+risk. They are not trusted control attestations, endpoint severity findings,
+HIPAA assessments, or evidence that PHI is safe. Governance approval, operator
+configuration, and reported running state do not establish assessment evidence.
+See [Endpoint AI Risk Contract](ENDPOINT_AI_RISK_CONTRACT.md) for the shared
+projection and intentional outbound compatibility change.
 
 ## Payload Contract
 
@@ -83,18 +90,28 @@ empty `configured_dimensions` object, without freeform error details.
 
 ## Storage And Presentation
 
-`endpoint_ai_inventory.risk_provenance_json` is nullable TEXT. An additive,
-idempotent migration leaves all existing fields untouched and provenance NULL.
-An incoming legacy update clears previous provenance rather than retaining stale
-metadata. Existing scores such as 80 can remain unchanged. No stored score,
-band, dimensions, or governance policy is rewritten by migration.
+The shared read projection sets primary `risk_score`, `risk_band`,
+`risk_dimensions_json`, and `risk_provenance_json` to Python `None` (JSON `null`)
+and sets `assessment_status` to `NotAssessed`. Historical or incoming reported
+values are available only as secondary `reported_risk_score`,
+`reported_risk_band`, `reported_risk_dimensions_json`, and
+`reported_risk_provenance_json`. Missing reported values remain missing; no model,
+basis, confidence, or proof is inferred from them, including stored zero scores.
 
-The UI always identifies provenance as **Agent-reported**. Missing, malformed,
+`endpoint_ai_inventory.risk_provenance_json` remains nullable TEXT. The existing
+additive provenance migration leaves preexisting score fields untouched and
+provenance NULL. An incoming legacy update clears previous provenance rather than
+retaining stale metadata. The NotAssessed projection is read-only: it does not
+rewrite stored scores, bands, dimensions, provenance, or governance, and requires
+no migration to zero or other replacement values. Existing scores such as 80 or
+explicit 0 can remain stored without becoming primary assessments.
+
+Primary UI risk presentation is **Not assessed**, with neutral styling. Any
+secondary provenance is identified as **Agent-reported**. Missing, malformed,
 inconsistent, or unsupported stored metadata renders as provenance unavailable;
-it never becomes an assessed or verified label. Missing or invalid scores render
-as Unknown, not zero or LOW. A reported critical score band is not verified
-endpoint severity. Labels are controlled text, escaped before rendering, with no
-raw provenance JSON embedded in the page.
+it never becomes an assessed or verified label. A reported critical score band
+is not verified endpoint severity. Labels are controlled text, escaped before
+rendering, with no raw provenance JSON embedded in the page.
 
 Recognized configured metadata is labeled **Agent-reported: Configured overrides
 asserted by agent (unverified)**, not independently attributed operator evidence.
@@ -110,22 +127,40 @@ age unavailable. Rendering never changes stored running flags or summary counts;
 the card still includes stale entries whose stored last report says running.
 
 Summary counts represent tool entries across the full selected scope, not
-distinct endpoints or just the displayed page. Tenant/client-org scoping,
-pagination, role checks, exact-name governance overrides, audit/reset behavior,
-and the existing 12-column CSV contract remain unchanged. The CSV download hint
-identifies its scores and bands as agent-reported heuristics.
+distinct endpoints or just the displayed page. With no verified assessments,
+known assessed bands (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`) each count zero and the
+`NotAssessed` bucket equals the scoped total. Zero known critical assessments is
+not evidence of an absence of critical risk. The primary summary card is neutral
+and communicates Not assessed, not a green or reassuring zero-critical result.
+Secondary `by_reported_risk_band` counts describe unverified stored heuristics,
+not assessed severity; empty or unrecognized reported bands are excluded.
+An inventory load failure is Unavailable rather than a fabricated zero count or
+successful empty state.
+
+Tenant/client-org scoping, role checks, exact-name governance overrides, and
+audit/reset behavior remain unchanged. Ordering is `last_seen DESC, tool_name ASC,
+device_id ASC, id ASC`, applied before pagination across the selected scope.
+Name/device tie-breaks avoid retaining score-sorted batch insertion order.
+Unassessed entries are not prioritized by legacy reported risk scores.
+
+CSV retains its 12 header names and order, but both `Risk Score` and `Risk Band`
+cells contain the string `NotAssessed`. This is an intentional outbound value/type
+compatibility change, not an unchanged CSV contract. Numeric consumers must be
+coordinated to accept nullable primary risk in JSON and the output string in CSV;
+they must not coerce either to zero or LOW. The integer input contract above is
+unchanged. Secondary reported values do not replace these primary export cells.
 
 ## Verification
 
-`tests/test_endpoint_risk_presentation.py` covers real HTTP legacy/v2 ingestion
-and scoped reads, rejection without mutation, old-agent metadata clearing,
-additive migration preservation, synthetic agent-model compatibility, safe row
-rendering, Unknown scores, legitimate explicit zero scores, freshness boundaries,
-read-only lookups, invalid-settings fallback, and page copy. Existing endpoint AI governance,
-summary, CSV, and role tests remain regression gates. These are local synthetic
-tests, not live deployment or endpoint control-assessment evidence.
+The NotAssessed contract requires verification of shared projection, scoped
+summaries, neutral presentation, CSV value/type changes, and recent-first ordering
+before pagination. Existing ingestion, provenance validation, migration
+preservation, freshness, governance, CSV security, and role tests remain relevant
+regression gates; older assertions expecting numeric primary output must change
+without relaxing integer input validation.
 
-Final local full-root verification passed 2,857 tests with zero failures, errors,
-or skips. Ruff and `pip check` passed. Actual Claude Opus and DeepSeek reviews
-found no remaining blocking defect after the missing-score and stale-observation
-fixes. This is static/local review evidence, not a production deployment claim.
+This documentation-only change does not establish that all integration paths or
+tests have been updated, that a verified assessment workflow exists, or that any
+deployment occurred. Version 88 remains the current stable version; this document
+makes no next-release commitment. Local synthetic tests and static review are not
+live endpoint control-assessment evidence.

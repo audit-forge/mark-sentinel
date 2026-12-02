@@ -75,6 +75,7 @@ from types import SimpleNamespace
 from urllib.parse import unquote, urlparse
 from arckon_version import INSTALLER_VERSION
 from admin.browser_security import browser_mutation_allowed, safe_return_url
+from connectors.endpoint_ai_risk import project_endpoint_ai_risk
 
 PORT = 7001
 
@@ -4398,10 +4399,11 @@ load();
                              'Running', 'Endpoint', 'Platform', 'Source', 'Install Path',
                              'First Seen', 'Last Seen'])
             for row in store.list_endpoint_ai_inventory(client_org_id=org, limit=None):
+                row = project_endpoint_ai_risk(row)
                 writer.writerow(map(safe_cell, [
                     row.get('tool_name', ''), row.get('tool_category', ''),
-                    row.get('governance_status', ''), row.get('risk_score', 0),
-                    row.get('risk_band', ''), 'yes' if row.get('running') else 'no',
+                    row.get('governance_status', ''), row['assessment_status'],
+                    row['assessment_status'], 'yes' if row.get('running') else 'no',
                     row.get('hostname', ''), row.get('platform', ''),
                     row.get('source', ''), row.get('install_path', ''),
                     fmt(row.get('first_seen')), fmt(row.get('last_seen')),
@@ -6663,7 +6665,7 @@ load();
         """GET /api/fleet/ai-inventory — return endpoint AI inventory for the dashboard.
 
         Supports pagination via ?limit=200&offset=0. Maximum limit is 500.
-        Raw records are restricted to customer_admin and super_admin roles.
+        Projected records are restricted to customer_admin and super_admin roles.
         """
         me = self._session_user()
         if not me or me.get('role') not in ('customer_admin', 'super_admin'):
@@ -6684,6 +6686,7 @@ load();
             rows = self._store().list_endpoint_ai_inventory(client_org_id=client_org,
                                                              limit=limit, offset=offset)
             total = self._store().count_endpoint_ai_inventory(client_org_id=client_org)
+            rows = [project_endpoint_ai_risk(row) for row in rows]
             self._json({'entries': rows, 'count': len(rows), 'total': total,
                         'limit': limit, 'offset': offset})
         except Exception as e:
@@ -6691,7 +6694,11 @@ load();
             self._json({'error': 'internal server error'}, 500)
 
     def _api_get_fleet_ai_inventory_summary(self):
-        """GET /api/fleet/ai-inventory/summary — return governance and risk-band counts."""
+        """Return scoped governance counts and NotAssessed primary risk counts.
+
+        by_risk_band assigns all entries to NotAssessed; reported band counts
+        are secondary, unverified context in by_reported_risk_band.
+        """
         me = self._session_user()
         if not me or me.get('role') not in ('customer_admin', 'super_admin'):
             self._json({'error': 'forbidden'}, 403)
@@ -6699,9 +6706,9 @@ load();
         try:
             summary = self._store().list_endpoint_ai_inventory_summary(client_org_id=self._scoped_client_org())
             self._json(summary)
-        except Exception as e:
-            log.error('Endpoint AI inventory summary error: %s', e)
-            self._json({'error': 'internal server error'}, 500)
+        except Exception:
+            log.warning('Endpoint AI inventory summary unavailable')
+            self._json({'error': 'internal server error'}, 503)
 
     # ── SIEM config API ───────────────────────────────────────────────────────
 
@@ -7080,6 +7087,7 @@ async function moveSelectedDevices(){
 
     def _serve_fleet(self):
         print('[SENTINEL] _serve_fleet: start', flush=True)
+        store = None
         try:
             store = self._store()
             org_scope = self._scoped_client_org()
@@ -7098,16 +7106,15 @@ async function moveSelectedDevices(){
                 client_org_id=org_scope, limit=50)
                 if user and user.get('role') in ('admin', 'customer_admin', 'super_admin') else [])
             print(f'[SENTINEL] _serve_fleet: got {len(devices)} devices, {len(shadow)} shadow, {len(mcp)} mcp, {len(ai_inventory)} endpoint AI tools', flush=True)
-        except Exception as _e:
-            print(f'[SENTINEL] _serve_fleet: store error: {_e}', flush=True)
-            log.error('_serve_fleet: store error: %s', _e, exc_info=True)
+        except Exception:
+            log.warning('_serve_fleet: inventory data unavailable')
             devices = []
             shadow  = []
             mcp     = []
             network_assets = []
             ai_inventory = []
             ai_governance_audit = []
-            ai_inventory_summary = {'total': 0, 'running': 0, 'by_governance': {}, 'by_risk_band': {}}
+            ai_inventory_summary = {'available': False, 'status': 'Unavailable'}
         try:
             user = self._session_user()
             deployment_token = ''
@@ -7632,19 +7639,19 @@ def _build_endpoint_ai_rows(entries: list[dict], ts_now: int,
         return '<tr><td colspan="9" class="empty" style="padding:20px;text-align:center;color:#9CA3AF">No endpoint AI tools discovered yet. Enroll agents to begin automatic inventory collection.</td></tr>'
     rows = []
     for e in entries:
+        e = project_endpoint_ai_risk(e)
         gov = e.get('governance_status', 'shadow')
         gov_color, gov_label = _GOV_COLORS.get(gov, ('#6B7280', gov.title()))
-        score = e.get('risk_score')
+        score = e.get('reported_risk_score')
         valid_score = type(score) is int and 0 <= score <= 100
-        band = e.get('risk_band')
+        band = e.get('reported_risk_band')
         expected = ('CRITICAL' if score >= 75 else 'HIGH' if score >= 50 else
                     'MEDIUM' if score >= 25 else 'LOW') if valid_score else None
         band = band if isinstance(band, str) and band == expected else 'Unknown'
-        band_color = _BAND_COLORS.get(band, '#6B7280')
         provenance_label = 'Agent-reported: provenance unavailable'
         try:
-            provenance = json.loads(e.get('risk_provenance_json') or 'null')
-            dims = json.loads(e.get('risk_dimensions_json') or 'null')
+            provenance = json.loads(e.get('reported_risk_provenance_json') or 'null')
+            dims = json.loads(e.get('reported_risk_dimensions_json') or 'null')
             if _Handler._valid_ai_risk_provenance(provenance, dims, score, band):
                 provenance_label = {
                     'category_baseline': 'Agent-reported: category-based prior',
@@ -7653,6 +7660,13 @@ def _build_endpoint_ai_rows(entries: list[dict], ts_now: int,
                 }[provenance['source']]
         except (ValueError, TypeError):
             pass
+        reported_context = (
+            '<details style="font-size:11px;color:#6B7280">'
+            '<summary>Unverified reported context (not an endpoint assessment)</summary>'
+            + _html.escape(provenance_label)
+            + (f'<div>Historical reported heuristic: {score} ({band}); unverified, not endpoint severity.</div>'
+               if valid_score else '')
+            + '</details>')
         running = e.get('running', 0)
         last_seen = e.get('last_seen')
         age = _age(last_seen)
@@ -7682,16 +7696,13 @@ def _build_endpoint_ai_rows(entries: list[dict], ts_now: int,
         rows.append(
             '<tr><td style="font-weight:600">{tool}<div style="font-size:11px;color:#6B7280">Endpoint assessment: Not assessed</div></td><td>{cat}</td>'
             '<td><span style="background:{gov_bg};color:#fff;border-radius:10px;padding:2px 10px;font-size:11px;font-weight:600">{gov_label}</span>{controls}</td>'
-            '<td><div style="display:flex;align-items:center;gap:6px">{meter}<span style="font-weight:600;color:{band_color}">{score}</span></div><div style="font-size:11px;color:#6B7280">{provenance}</div></td>'
-            '<td><span style="color:{band_color};font-weight:600">{band}</span><div style="font-size:11px;color:#6B7280">Reported score band, not verified endpoint severity</div></td>'
+            '<td><span style="color:#6B7280">Not Assessed</span>{reported_context}</td>'
+            '<td><span style="color:#6B7280">Not Assessed</span></td>'
             '<td>{running}</td><td title="{path}">{host}</td><td>{source}</td><td>{age}</td></tr>'.format(
                 tool=_html.escape(e.get('tool_name', '')),
                 cat=_html.escape(e.get('tool_category', '').replace('_', ' ').title()),
                 gov_bg=gov_color, gov_label=_html.escape(gov_label), controls=controls,
-                meter=(f'<div style="width:60px;height:8px;background:#F3F4F6;border-radius:4px;overflow:hidden"><div style="width:{score}%;height:100%;background:{band_color}"></div></div>' if valid_score else ''),
-                band_color=band_color,
-                score=score if valid_score else 'Unknown', band=_html.escape(band),
-                provenance=_html.escape(provenance_label),
+                reported_context=reported_context,
                 running=running_html,
                 path=_html.escape(e.get('install_path', '')[:80], quote=True),
                 host=_html.escape(e.get('hostname', '')),
@@ -8126,18 +8137,22 @@ def _build_fleet_html(devices: list[dict], shadow: list[dict] | None = None,
 
     # Pre-compute endpoint AI inventory summary values for the f-string template
     # (can't use dict literals {} inside f-string expression fields)
-    _ai_total = ai_inventory_summary.get('total', 0)
-    _ai_running = ai_inventory_summary.get('running', 0)
+    _ai_unavailable = (ai_inventory_summary.get('available') is False
+                       or ai_inventory_summary.get('status') == 'Unavailable')
+    _ai_total = 'Unavailable' if _ai_unavailable else ai_inventory_summary.get('total', 0)
+    _ai_running = 'Unavailable' if _ai_unavailable else ai_inventory_summary.get('running', 0)
     _ai_gov = ai_inventory_summary.get('by_governance', {})
-    _ai_bands = ai_inventory_summary.get('by_risk_band', {})
-    _ai_sanctioned = _ai_gov.get('sanctioned', 0)
-    _ai_tolerated = _ai_gov.get('tolerated', 0)
-    _ai_shadow = _ai_gov.get('shadow', 0)
-    _ai_restricted = _ai_gov.get('restricted', 0)
-    _ai_critical = _ai_bands.get('CRITICAL', 0)
-    _ai_high = _ai_bands.get('HIGH', 0)
-    _ai_medium = _ai_bands.get('MEDIUM', 0)
-    _ai_low = _ai_bands.get('LOW', 0)
+    _ai_sanctioned = 'Unavailable' if _ai_unavailable else _ai_gov.get('sanctioned', 0)
+    _ai_tolerated = 'Unavailable' if _ai_unavailable else _ai_gov.get('tolerated', 0)
+    _ai_shadow = 'Unavailable' if _ai_unavailable else _ai_gov.get('shadow', 0)
+    _ai_restricted = 'Unavailable' if _ai_unavailable else _ai_gov.get('restricted', 0)
+    _ai_banner = ('<p role="status" style="color:#6B7280">Endpoint AI inventory Unavailable. '
+                  'Counts and observations could not be loaded; this is not an empty inventory '
+                  'or evidence of safety.</p>' if _ai_unavailable else '')
+    _ai_rows = ('<tr><td colspan="9" style="color:#6B7280">Unavailable: endpoint AI observations '
+                'could not be loaded.</td></tr>' if _ai_unavailable else
+                _build_endpoint_ai_rows(ai_inventory, ts_now,
+                                        current_user_role in ('admin', 'customer_admin', 'super_admin')))
 
     def _age(ts: int | None) -> str:
         if not ts:
@@ -8610,13 +8625,14 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
   <div id="endpoint-ai-section" style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:8px">
     <div>
       <div class="sec-hdr" style="margin:0;padding:0;display:flex;align-items:center;gap:10px">Endpoint AI Inventory
-    <a href="/api/fleet/ai-inventory/csv" download onclick="this.search=window.location.search" title="Scores and bands are agent-reported heuristics, not endpoint assessments" style="font-size:12px;color:#16A34A;text-decoration:none;border:1px solid #238636;border-radius:4px;padding:3px 10px;font-weight:400;margin-left:auto">&#8659; Export CSV</a>
+    <a href="/api/fleet/ai-inventory/csv" download onclick="this.search=window.location.search" title="Endpoint score and severity export as NotAssessed until substantiated assessment evidence is available" style="font-size:12px;color:#16A34A;text-decoration:none;border:1px solid #238636;border-radius:4px;padding:3px 10px;font-weight:400;margin-left:auto">&#8659; Export CSV</a>
   </div>
       <div style="font-size:12px;color:#6B7280;margin-top:4px">Agent-reported inventory and category-based priors or operator-configured heuristics, not trusted control attestations. Endpoint assessment: Not assessed. Counts represent tool entries, not distinct endpoints, across the full selected scope.</div>
-      <div style="font-size:12px;color:#6B7280;margin-top:4px">Existing scores such as 80 can remain unchanged; legacy provenance may be unavailable. Approval does not prove PHI is safe or controls are effective.</div>
+      <div style="font-size:12px;color:#6B7280;margin-top:4px">No substantiated endpoint assessment evidence is available. Historical reported heuristics are unverified context only; legacy provenance may be unavailable. Approval does not prove PHI is safe or controls are effective.</div>
     </div>
   </div>
 
+  {_ai_banner}
   <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-bottom:18px">
     <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:13px 15px"><div style="font-size:23px;font-weight:700;color:#111827">{_ai_total}</div><div style="font-size:11px;color:#6B7280;text-transform:uppercase;letter-spacing:.06em;margin-top:3px">Total Tools</div></div>
     <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:13px 15px"><div style="font-size:23px;font-weight:700;color:#16A34A">{_ai_sanctioned}</div><div style="font-size:11px;color:#6B7280;text-transform:uppercase;letter-spacing:.06em;margin-top:3px">Sanctioned</div></div>
@@ -8627,20 +8643,17 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
   </div>
 
   <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin-bottom:18px">
-    <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:10px 14px"><div style="font-size:18px;font-weight:700;color:#991B1B">{_ai_critical}</div><div style="font-size:11px;color:#6B7280;text-transform:uppercase;letter-spacing:.06em">Reported critical score band</div></div>
-    <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:10px 14px"><div style="font-size:18px;font-weight:700;color:#DC2626">{_ai_high}</div><div style="font-size:11px;color:#6B7280;text-transform:uppercase;letter-spacing:.06em">Reported high score band</div></div>
-    <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:10px 14px"><div style="font-size:18px;font-weight:700;color:#F59E0B">{_ai_medium}</div><div style="font-size:11px;color:#6B7280;text-transform:uppercase;letter-spacing:.06em">Reported medium score band</div></div>
-    <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:10px 14px"><div style="font-size:18px;font-weight:700;color:#16A34A">{_ai_low}</div><div style="font-size:11px;color:#6B7280;text-transform:uppercase;letter-spacing:.06em">Reported low score band</div></div>
+    <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:10px 14px"><div style="font-size:18px;font-weight:700;color:#6B7280">{'Not Assessed' if _ai_unavailable else _ai_total}</div><div style="font-size:11px;color:#6B7280;letter-spacing:.06em">{'Endpoint assessment' if _ai_unavailable else 'Not Assessed'}</div></div>
   </div>
 
-    <div class="sec-hdr" style="margin-bottom:8px">Discovered Tools <span style="font-size:11px;font-weight:500;color:#9CA3AF">Sorted by reported heuristic score (highest first)</span></div>
+    <div class="sec-hdr" style="margin-bottom:8px">Discovered Tools <span style="font-size:11px;font-weight:500;color:#9CA3AF">Sorted by latest reported observation</span></div>
   <div style="overflow-x:auto">
     <table class="dev-table" style="min-width:900px">
-      <thead><tr><th>Tool</th><th>Category</th><th>Governance</th><th>Reported heuristic score</th><th>Reported score band</th><th>Last reported running</th><th>Endpoint</th><th>Source</th><th>Last Seen</th></tr></thead>
-      <tbody>{_build_endpoint_ai_rows(ai_inventory, ts_now, current_user_role in ('admin', 'customer_admin', 'super_admin'))}</tbody>
+      <thead><tr><th>Tool</th><th>Category</th><th>Governance</th><th>Endpoint score</th><th>Endpoint severity</th><th>Last reported running</th><th>Endpoint</th><th>Source</th><th>Last Seen</th></tr></thead>
+      <tbody>{_ai_rows}</tbody>
     </table>
   </div>
-  <p style="font-size:12px;color:#6B7280">Governance policies apply to the exact tool name across this client organization. Restricted is a classification, not an execution block. Risk scores remain agent-reported.</p>
+  <p style="font-size:12px;color:#6B7280">Governance policies apply to the exact tool name across this client organization. Restricted is a classification, not an execution block. Unverified reported values only in collapsed context; no endpoint assessment.</p>
   <p style="font-size:12px;color:#6B7280">Running counts reflect stored last reports, including stale entries, not real-time activity. Row freshness uses server time: reports older than 900 seconds show Unknown (stale); missing, invalid, or future report times show Unknown.</p>
   {governance_audit_html}
    </div>

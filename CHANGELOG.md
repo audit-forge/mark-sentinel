@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.0.89 - 2026-12-02
+
+### Unassessed Endpoint Risk
+- Show Not Assessed as the primary endpoint score and severity for every currently supported inventory source; unverified category/configuration heuristics cannot substantiate an endpoint assessment.
+- Return nullable primary risk fields and explicit assessment_status in inventory reads. Retain historical heuristics only in clearly named secondary reported_risk fields and collapsed UI context.
+- Replace primary severity cards with a neutral full-scope Not Assessed count; unknown does not mean low risk or an absence of critical risk.
+- Preserve CSV header order but emit NotAssessed in both risk cells. This intentionally changes outbound JSON/CSV value types; input agent payloads remain numeric and historical storage is unchanged.
+- Order by latest observation with tool/device tie-breaks rather than reported risk or score-sorted insertion order. Distinguish unavailable inventory from successful empty results.
+
 ## 1.0.88 - 2026-12-02
 
 ### Endpoint AI Score Presentation

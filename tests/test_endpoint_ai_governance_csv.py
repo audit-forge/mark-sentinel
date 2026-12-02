@@ -89,7 +89,7 @@ def test_scoped_snapshot_exports_all_rows_and_only_documented_columns(export):
 @pytest.mark.parametrize('value', ['=1+1', ' +SUM(A1)', '\n-1', '  @cmd',
                                   '\tplain', ' \rplain', '\t=1', '\r=1'])
 @pytest.mark.parametrize('field,index', [('tool_name', 0), ('tool_category', 1),
-    ('governance_status', 2), ('risk_score', 3), ('risk_band', 4), ('hostname', 6),
+    ('governance_status', 2), ('hostname', 6),
     ('platform', 7), ('source', 8), ('install_path', 9)])
 def test_formula_cells_are_prefixed_without_changing_original_text(export, value, field, index):
     export._store.return_value.list_endpoint_ai_inventory.return_value = [{field: value}]
@@ -105,7 +105,7 @@ def test_csv_quoting_unicode_numbers_and_dates(export):
     export._api_ai_inventory_csv()
     row = records(export)[1]
     assert row[0] == text
-    assert row[3] == '81'
+    assert row[3:5] == ['NotAssessed', 'NotAssessed']
     assert row[5] == 'yes'
     assert row[9:] == ['/normal/path', '2024-01-01 00:00 UTC', '']
 

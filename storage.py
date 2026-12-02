@@ -16,6 +16,8 @@ import os
 import re
 from pathlib import Path
 
+from connectors.endpoint_ai_risk import NOT_ASSESSED, unassessed_risk_counts
+
 
 _DB_NAME_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,128}\.(db|sqlite3?)")
 
@@ -1523,7 +1525,7 @@ class AgentStore:
         elif client_org_id is not None:
             query += ' WHERE d.client_org_id = ?'
             params.append(client_org_id)
-        query += ' ORDER BY e.risk_score DESC, e.last_seen DESC, e.id ASC'
+        query += ' ORDER BY e.last_seen DESC, e.tool_name ASC, e.device_id ASC, e.id ASC'
         if limit is not None:
             query += ' LIMIT ? OFFSET ?'
             params.extend([max(1, min(limit, 500)), max(0, offset)])
@@ -1544,10 +1546,11 @@ class AgentStore:
             return conn.execute(query, params).fetchone()[0]
 
     def list_endpoint_ai_inventory_summary(self, client_org_id: str | None = None) -> dict:
-        """Return summary counts by governance status and risk band.
+        """Return governance and unassessed risk counts, plus reported band context.
 
         Uses SQL aggregation to avoid loading all rows into memory and to
-        ensure a consistent snapshot under the lock.
+        ensure a consistent snapshot under the lock. Stored agent heuristics
+        are not server-owned assessments, regardless of reported provenance.
         """
         where = ""
         params: tuple = ()
@@ -1583,7 +1586,9 @@ class AgentStore:
                     'shadow': row['shadow'] or 0,
                     'restricted': row['restricted'] or 0,
                 },
-                'by_risk_band': {
+                'assessment_status': NOT_ASSESSED,
+                'by_risk_band': unassessed_risk_counts(row['total'] or 0),
+                'by_reported_risk_band': {
                     'CRITICAL': row['critical'] or 0,
                     'HIGH': row['high'] or 0,
                     'MEDIUM': row['medium'] or 0,

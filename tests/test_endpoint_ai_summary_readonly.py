@@ -63,7 +63,7 @@ def test_summary_error_returns_one_json_response_without_ingestion(summary_endpo
 
     h._api_get_fleet_ai_inventory_summary()
 
-    h._json.assert_called_once_with({'error': 'internal server error'}, 500)
+    h._json.assert_called_once_with({'error': 'internal server error'}, 503)
     h._store.assert_called_once_with()
     if failure == 'store':
         assert store.mock_calls == []
@@ -77,7 +77,7 @@ def test_scope_error_fails_closed_without_query_or_ingestion(summary_endpoint):
 
     h._api_get_fleet_ai_inventory_summary()
 
-    h._json.assert_called_once_with({'error': 'internal server error'}, 500)
+    h._json.assert_called_once_with({'error': 'internal server error'}, 503)
     h._scoped_client_org.assert_called_once_with()
     assert store.mock_calls == []
 
