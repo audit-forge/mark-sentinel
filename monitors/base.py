@@ -12,8 +12,11 @@ FedRAMP SI-4: system monitoring — detects AI access to protected resources.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
 import os
+import secrets
+import stat
 import time
 from collections import deque
 from threading import Lock
@@ -51,6 +54,44 @@ _AI_PROCESS_NAMES = frozenset({
 # Actions we monitor — mapped from platform-specific event types to these
 # canonical actions for consistent storage and alerting.
 _VALID_ACTIONS = frozenset({'read', 'write', 'open', 'rename', 'unlink', 'login'})
+
+# Deliberately closed vocabulary: an arbitrary suffix can contain a name.
+_PATH_EXTENSIONS = frozenset({'.txt', '.pdf', '.dcm', '.csv', '.json', '.xml',
+                              '.doc', '.docx', '.xls', '.xlsx', '.pem', '.key'})
+_PROCESS_PATH_KEY: tuple[int, bytes] | None = None
+_PATH_KEY_LOCK = Lock()
+
+
+def _path_key() -> bytes:
+    """Use a random process-local secret unless a stable local key is explicit.
+
+    The default needs no provisioning or filesystem writes on any platform.
+    Identifiers change on process restart (or fork), limiting correlation.
+    ARCKON_ACCESS_PATH_KEY_FILE opts into stable identifiers and must name an
+    owner-only regular file. Invalid explicit configuration never falls back.
+    Explicit files require POSIX checks; Windows ACL validation is not yet
+    implemented. Neither mode reuses server keys or tokens or uploads keys.
+    """
+    global _PROCESS_PATH_KEY
+    path = os.environ.get('ARCKON_ACCESS_PATH_KEY_FILE')
+    if path is None:
+        with _PATH_KEY_LOCK:
+            pid = os.getpid()
+            if _PROCESS_PATH_KEY is None or _PROCESS_PATH_KEY[0] != pid:
+                _PROCESS_PATH_KEY = (pid, secrets.token_bytes(32))
+            return _PROCESS_PATH_KEY[1]
+    if not path or os.name != 'posix':
+        raise ValueError('Protected local access-path key required')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) & 0o077 or info.st_nlink != 1):
+            raise ValueError('Unsafe local access-path key')
+        key = stream.read(33)
+    if len(key) != 32:
+        raise ValueError('Local access-path key must be 32 random bytes')
+    return key
 
 
 def is_ai_process(process_name: str) -> bool:
@@ -107,28 +148,25 @@ def path_matches_protected(path: str, protected_paths: list[dict]) -> dict | Non
 
 
 def redact_path(path: str) -> dict:
-    """Hash a file path so no PHI-bearing components are transmitted to the server.
+    """Pseudonymize paths with endpoint-local HMAC, not de-identification.
 
-    HIPAA concern: full paths like /patients/john_doe/mri_results.dcm flow into
-    Arckon telemetry and could make Arckon a Business Associate. We send a
-    SHA-256 of the canonical path instead, plus a small set of PHI-free
-    metadata fields that preserve security-analysis value:
-      path:        SHA-256 hex of the canonical path (sent in place of the raw path)
-      path_ext:    file extension, e.g. '.dcm' — safe, no PHI
-      path_depth:  number of components in the canonical path
-      parent_hash: SHA-256 hex of the parent directory — supports grouping
-                   accesses by directory without exposing patient names
+    Directory grouping and depth still disclose structure. By default IDs
+    are stable only within this process, not across agent restarts. An explicit
+    protected local key permits restart-stable IDs; key loss/rotation changes
+    them. Neither mode makes this telemetry de-identified.
     """
+    key = _path_key()
     canon = canonicalize_path(path)
     ext = os.path.splitext(canon)[1].lower()
+    ext = ext if ext in _PATH_EXTENSIONS else 'unknown'
     parts = [p for p in canon.split(os.sep) if p]
-    depth = len(parts)
+    depth = min(len(parts), 1024)
     parent = os.path.dirname(canon)
     return {
-        'path': hashlib.sha256(canon.encode('utf-8')).hexdigest(),
+        'path': hmac.new(key, b'arckon-access-path-v1\0' + canon.encode('utf-8'), hashlib.sha256).hexdigest(),
         'path_ext': ext,
         'path_depth': depth,
-        'parent_hash': hashlib.sha256(parent.encode('utf-8')).hexdigest(),
+        'parent_hash': hmac.new(key, b'arckon-access-parent-v1\0' + parent.encode('utf-8'), hashlib.sha256).hexdigest(),
     }
 
 
@@ -137,10 +175,9 @@ def format_event(ts: int, device_id: str, hostname: str, platform: str,
                  source: str) -> dict:
     """Format a collector event into the server's expected schema.
 
-    No file contents are ever included — only metadata (FedRAMP MP-3). The
-    file path is SHA-256 hashed before transmission so PHI (e.g. patient
-    names embedded in directory names) never reaches the server. This keeps
-    Arckon out of Business Associate status under HIPAA.
+    No file contents or raw paths are included. This is pseudonymization,
+    not de-identification: host/process/device fields may identify people.
+    This does not determine HIPAA or Business Associate status.
     """
     if action not in _VALID_ACTIONS:
         action = 'open'  # safe default for unknown action types
@@ -235,10 +272,14 @@ class AccessCollector:
         """Format and queue an event if it passes the filter."""
         if not self._should_report(process, path, action):
             return
-        event = format_event(
-            ts=ts, device_id=self.device_id, hostname=self.hostname,
-            platform=self.platform, process=process, pid=pid,
-            path=canonicalize_path(path), action=action, source=source)
+        try:
+            event = format_event(
+                ts=ts, device_id=self.device_id, hostname=self.hostname,
+                platform=self.platform, process=process, pid=pid,
+                path=canonicalize_path(path), action=action, source=source)
+        except (OSError, ValueError):
+            log.warning('Access event suppressed: local privacy key unavailable or unsafe')
+            return
         self.queue.push(event)
 
     def start(self) -> None:

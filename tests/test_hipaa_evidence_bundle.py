@@ -75,8 +75,8 @@ def test_generate_bundle_structure_and_sections():
         hitrust_controls_map=_sample_hitrust_map(), sign=False,
     )
     assert bundle.schema_version == BUNDLE_SCHEMA_VERSION
-    assert bundle.target == "/fake/target"
-    assert bundle.profile_name == "HIPAA Test"
+    assert bundle.target == "[redacted]"
+    assert bundle.profile_name == "HIPAA Draft"
     # All seven required evidence sections present
     for attr in ("security_risk_analysis", "security_rule_assessment",
                  "ephi_encryption", "baa_inventory", "breach_response",
@@ -91,9 +91,9 @@ def test_generate_bundle_structure_and_sections():
 def test_generate_bundle_signed_has_report_id_and_signature():
     bundle = generate_bundle(
         _sample_results(), target="/fake/target", profile_name="HIPAA Test",
-        hitrust_controls_map=_sample_hitrust_map(), sign=True,
+        hitrust_controls_map=_sample_hitrust_map(), sign=True, signing_key=b'K' * 32,
     )
-    assert bundle.report_id and len(bundle.report_id) == 12
+    assert bundle.report_id and len(bundle.report_id) == 32
     assert len(bundle.signature_hex) == 64
     assert bundle.signing_key_fingerprint
 
@@ -101,7 +101,7 @@ def test_generate_bundle_signed_has_report_id_and_signature():
 def test_bundle_json_is_valid_json_and_roundtrips():
     bundle = generate_bundle(
         _sample_results(), target="/t", profile_name="p",
-        hitrust_controls_map=_sample_hitrust_map(), sign=True,
+        hitrust_controls_map=_sample_hitrust_map(), sign=True, signing_key=b'K' * 32,
     )
     s = bundle_to_json(bundle, pretty=True)
     data = json.loads(s)
@@ -115,7 +115,7 @@ def test_bundle_json_is_valid_json_and_roundtrips():
 
 def test_write_bundle_json_roundtrips(tmp_path):
     bundle = generate_bundle(_sample_results(), target="/t", profile_name="p",
-                             hitrust_controls_map=_sample_hitrust_map(), sign=True)
+                             hitrust_controls_map=_sample_hitrust_map(), sign=True, signing_key=b'K' * 32)
     out = tmp_path / "bundle.json"
     write_bundle_json(out, bundle, pretty=True)
     data = json.loads(out.read_text(encoding="utf-8"))
@@ -147,7 +147,7 @@ def test_hitrust_crosswalk_reports_uncovered_relevant_checks():
 def test_render_bundle_pdf_returns_bytes():
     pytest.importorskip("fpdf")
     bundle = generate_bundle(_sample_results(), target="/t", profile_name="p",
-                             hitrust_controls_map=_sample_hitrust_map(), sign=True)
+                             hitrust_controls_map=_sample_hitrust_map(), sign=True, signing_key=b'K' * 32)
     pdf_bytes = render_bundle_pdf(bundle)
     assert isinstance(pdf_bytes, (bytes, bytearray))
     assert pdf_bytes[:4] == b"%PDF"
@@ -161,6 +161,7 @@ def test_write_signed_bundle_writes_json_and_pdf(tmp_path):
         json_path, pdf_path, _sample_results(),
         target="/t", profile_name="HIPAA PHI Compliance",
         hitrust_controls_map=_sample_hitrust_map(),
+        signing_key=b'K' * 32,
     )
     assert json_path.exists()
     assert pdf_path.exists()
@@ -170,11 +171,11 @@ def test_write_signed_bundle_writes_json_and_pdf(tmp_path):
     assert data["signature_hex"] == bundle.signature_hex
 
 
-def test_overall_status_pass_when_all_pass():
+def test_overall_status_unverified_when_all_scanner_checks_pass():
     results = [_result("AI-HIPAA-009", PASS), _result("AI-HIPAA-010", PASS)]
     bundle = generate_bundle(results, target="/t", profile_name="p",
                              hitrust_controls_map=_sample_hitrust_map(), sign=False)
-    assert bundle.summary["overall_status"] == "PASS"
+    assert bundle.summary["overall_status"] == "UNVERIFIED"
 
 
 def test_overall_status_not_assessed_when_empty():

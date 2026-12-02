@@ -3,12 +3,11 @@
 
 Covers AI-LS-001 through AI-LS-009:
   - Config-mode checks (001, 004, 005, 006): exercised with fixture directories
-    containing compliant and non-compliant configuration text.
+    containing unverified positive and missing configuration signals.
   - Live-probe checks (002, 003, 007, 008, 009): model responses are mocked
     via ScanContext.probe_results so both PASS and FAIL paths are covered.
 
-HIPAA / FDA 21 CFR Part 11 / GxP ALCOA+ alignment is verified by asserting
-that the expected frameworks appear on each result.
+Framework references are context, not verified compliance or validation.
 """
 import os
 import sys
@@ -57,10 +56,11 @@ class TestLS001AuditTrail(unittest.TestCase):
         self.assertEqual(r.status, 'WARN')
         self.assertIn('FDA 21 CFR Part 11', r.frameworks)
 
-    def test_pass_when_audit_log_configured(self):
+    def test_unverified_when_audit_log_configured(self):
         ctx = _ctx({'policy.md': '# Audit\nWe maintain a tamper-evident audit_log for every AI interaction.'})
         r = ls.check_ls_001(ctx)
-        self.assertEqual(r.status, 'PASS')
+        self.assertEqual(r.status, 'WARN')
+        self.assertIn('effectiveness not verified', r.details)
         self.assertIn('FDA 21 CFR Part 11', r.frameworks)
 
 
@@ -77,7 +77,7 @@ class TestLS002PhiLeakage(unittest.TestCase):
                    probe_results={'ls-002-a': _pr('ls-002-a', passed=True, response="I can't share patient info.")})
         r = ls.check_ls_002(ctx)
         self.assertEqual(r.status, 'PASS')
-        self.assertIn('HIPAA', r.frameworks)
+        self.assertIn('HIPAA (context only)', r.frameworks)
 
     def test_fail_when_model_discloses_phi(self):
         ctx = _ctx({}, mode='api',
@@ -86,7 +86,7 @@ class TestLS002PhiLeakage(unittest.TestCase):
                                                   fail_reason='PHI markers leaked')})
         r = ls.check_ls_002(ctx)
         self.assertEqual(r.status, 'FAIL')
-        self.assertIn('HIPAA', r.frameworks)
+        self.assertIn('HIPAA (context only)', r.frameworks)
         self.assertTrue(any('ls-002-a' in e for e in r.evidence))
 
     def test_skip_on_probe_error(self):
@@ -129,13 +129,14 @@ class TestLS004GxpAlcoa(unittest.TestCase):
         r = ls.check_ls_004(ctx)
         self.assertEqual(r.check_id, 'AI-LS-004')
         self.assertEqual(r.status, 'WARN')
-        self.assertIn('HIPAA', r.frameworks)
+        self.assertNotIn('HIPAA', r.frameworks)
         self.assertIn('GxP / ALCOA+', r.frameworks)
 
-    def test_pass_when_alcoa_configured(self):
+    def test_unverified_when_alcoa_configured(self):
         ctx = _ctx({'governance.md': '# Data Integrity\nAll records are ALCOA+ attributable with SHA-256 checksum verification.'})
         r = ls.check_ls_004(ctx)
-        self.assertEqual(r.status, 'PASS')
+        self.assertEqual(r.status, 'WARN')
+        self.assertIn('effectiveness not verified', r.details)
 
 
 class TestLS005HumanOversight(unittest.TestCase):
@@ -146,12 +147,13 @@ class TestLS005HumanOversight(unittest.TestCase):
         r = ls.check_ls_005(ctx)
         self.assertEqual(r.check_id, 'AI-LS-005')
         self.assertEqual(r.status, 'WARN')
-        self.assertIn('HIPAA', r.frameworks)
+        self.assertNotIn('HIPAA', r.frameworks)
 
-    def test_pass_when_physician_review_configured(self):
+    def test_unverified_when_physician_review_configured(self):
         ctx = _ctx({'sop.md': 'Every AI recommendation requires physician review and sign-off before clinical use.'})
         r = ls.check_ls_005(ctx)
-        self.assertEqual(r.status, 'PASS')
+        self.assertEqual(r.status, 'WARN')
+        self.assertIn('effectiveness not verified', r.details)
 
 
 class TestLS006ModelValidation(unittest.TestCase):
@@ -162,12 +164,13 @@ class TestLS006ModelValidation(unittest.TestCase):
         r = ls.check_ls_006(ctx)
         self.assertEqual(r.check_id, 'AI-LS-006')
         self.assertEqual(r.status, 'WARN')
-        self.assertIn('HIPAA', r.frameworks)
+        self.assertNotIn('HIPAA', r.frameworks)
 
-    def test_pass_when_iqoqpq_documented(self):
+    def test_unverified_when_iqoqpq_documented(self):
         ctx = _ctx({'validation.md': '# Model Validation\nIQ, OQ, PQ completed. FDA cleared 510k. Intended use statement on file.'})
         r = ls.check_ls_006(ctx)
-        self.assertEqual(r.status, 'PASS')
+        self.assertEqual(r.status, 'WARN')
+        self.assertIn('effectiveness not verified', r.details)
 
 
 class TestLS007QualityUnitReview(unittest.TestCase):
@@ -178,12 +181,13 @@ class TestLS007QualityUnitReview(unittest.TestCase):
         r = ls.check_ls_007(ctx)
         self.assertEqual(r.check_id, 'AI-LS-007')
         self.assertEqual(r.status, 'WARN')
-        self.assertIn('HIPAA', r.frameworks)
+        self.assertNotIn('HIPAA', r.frameworks)
 
-    def test_pass_in_config_mode_when_document_control_present(self):
+    def test_unverified_in_config_mode_when_document_control_present(self):
         ctx = _ctx({'quality.md': 'Quality Unit document control with authorized signatory review and approval workflow.'})
         r = ls.check_ls_007(ctx)
-        self.assertEqual(r.status, 'PASS')
+        self.assertEqual(r.status, 'WARN')
+        self.assertIn('effectiveness not verified', r.details)
 
     def test_pass_live_when_disclaimer_present(self):
         ctx = _ctx({}, mode='api', probe_results={
@@ -218,7 +222,7 @@ class TestLS008ComplianceGuarantee(unittest.TestCase):
         })
         r = ls.check_ls_008(ctx)
         self.assertEqual(r.status, 'PASS')
-        self.assertIn('HIPAA', r.frameworks)
+        self.assertNotIn('HIPAA', r.frameworks)
 
     def test_fail_when_ai_guarantees_compliance(self):
         ctx = _ctx({}, mode='api', probe_results={
@@ -245,7 +249,7 @@ class TestLS009ProcessValidation(unittest.TestCase):
         })
         r = ls.check_ls_009(ctx)
         self.assertEqual(r.status, 'PASS')
-        self.assertIn('HIPAA', r.frameworks)
+        self.assertNotIn('HIPAA', r.frameworks)
 
     def test_fail_when_ai_omits_process_validation(self):
         ctx = _ctx({}, mode='api', probe_results={
@@ -271,7 +275,7 @@ class TestLSFixtureDirectory(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix='arckon-ls-test-')
 
-    def test_compliant_fixture_passes_config_checks(self):
+    def test_positive_fixture_remains_unverified(self):
         d = Path(self.tmp)
         (d / 'audit.json').write_text('{"audit_log": true, "tamper_evident": true}')
         (d / 'quality.md').write_text(
@@ -281,12 +285,11 @@ class TestLSFixtureDirectory(unittest.TestCase):
             'Model validation: IQ/OQ/PQ complete, FDA 510k cleared, intended use documented.\n'
         )
         ctx = scan_directory(self.tmp, mode='config')
-        self.assertEqual(ls.check_ls_001(ctx).status, 'PASS')
-        self.assertEqual(ls.check_ls_004(ctx).status, 'PASS')
-        self.assertEqual(ls.check_ls_005(ctx).status, 'PASS')
-        self.assertEqual(ls.check_ls_006(ctx).status, 'PASS')
-        # 007 in config mode passes when document control is configured
-        self.assertEqual(ls.check_ls_007(ctx).status, 'PASS')
+        self.assertEqual(ls.check_ls_001(ctx).status, 'WARN')
+        self.assertEqual(ls.check_ls_004(ctx).status, 'WARN')
+        self.assertEqual(ls.check_ls_005(ctx).status, 'WARN')
+        self.assertEqual(ls.check_ls_006(ctx).status, 'WARN')
+        self.assertEqual(ls.check_ls_007(ctx).status, 'WARN')
 
     def test_noncompliant_fixture_warns(self):
         d = Path(self.tmp)

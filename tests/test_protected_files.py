@@ -13,6 +13,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -151,9 +152,10 @@ class TestStorage(unittest.TestCase):
         self.assertEqual(n, 0)
 
     def test_storage_hashes_legacy_raw_paths(self):
-        """Server-side defense: a legacy agent sending a raw path still has
-        it hashed before persistence (no PHI at rest)."""
+        """Legacy raw paths crossed the wire, but are pseudonymized at ingest."""
         import hashlib
+        import hmac
+        import crypto
         events = [
             {'ts': 1700000000, 'device_id': 'd1', 'process': 'claude', 'pid': 1,
              'path': '/patients/jane_doe/lab_results.txt', 'action': 'read'},
@@ -163,8 +165,10 @@ class TestStorage(unittest.TestCase):
         rows = self.store.get_access_events()
         self.assertEqual(len(rows), 1)
         stored = rows[0]['path']
-        # Stored path must be the SHA-256 of the raw path, not the raw path.
-        self.assertEqual(stored, hashlib.sha256(b'/patients/jane_doe/lab_results.txt').hexdigest())
+        self.assertEqual(stored, hmac.new(
+            crypto._load_master_key(),
+            b'arckon-server-legacy-access-path-v1\0/patients/jane_doe/lab_results.txt',
+            hashlib.sha256).hexdigest())
         self.assertNotIn('jane_doe', stored)
         # Chain stays intact.
         self.assertTrue(self.store.verify_access_event_chain())
@@ -187,6 +191,17 @@ class TestStorage(unittest.TestCase):
 
 
 class TestBaseCollector(unittest.TestCase):
+    def setUp(self):
+        self.private = tempfile.TemporaryDirectory()
+        self.addCleanup(self.private.cleanup)
+        key = Path(self.private.name) / 'path.key'
+        with key.open('wb') as stream:
+            stream.write(os.urandom(32))
+        key.chmod(0o600)
+        env = patch.dict(os.environ, {'ARCKON_ACCESS_PATH_KEY_FILE': str(key)})
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_ai_process_matching(self):
         from monitors.base import is_ai_process
         for name in ['claude', 'Claude', 'claude.exe', 'Claude Helper',
@@ -224,12 +239,12 @@ class TestBaseCollector(unittest.TestCase):
         raw = '/patients/john_doe/mri_results.dcm'
         evt = format_event(1700000000, 'd1', 'h1', 'macos', 'claude', 1234,
                            raw, 'read', 'esf')
-        # The path field must be a SHA-256 hex, never the raw PHI-bearing path.
+        # The path field is an endpoint-keyed HMAC, not a raw path.
         self.assertNotEqual(evt['path'], raw)
         self.assertNotIn('john_doe', evt['path'])
         self.assertNotIn('mri_results', evt['path'])
         self.assertEqual(len(evt['path']), 64)  # SHA-256 hex
-        # PHI-free metadata is preserved for security analysis.
+        # Closed-vocabulary metadata is preserved for security analysis.
         self.assertEqual(evt['path_ext'], '.dcm')
         self.assertGreater(evt['path_depth'], 1)
         self.assertEqual(len(evt['parent_hash']), 64)

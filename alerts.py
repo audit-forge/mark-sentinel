@@ -494,11 +494,18 @@ def fire_access_alert(device_id: str, hostname: str, process: str,
 
     Called by the server after ingesting access events from an agent. Uses
     the same dedup cooldown and multi-channel dispatch as other alerts.
+    The path must be the committed pseudonymous identifier, never a request
+    path. This is not de-identification: host/process fields may identify
+    people, and historical raw paths remain a separate retention limitation.
 
     FedRAMP SI-4: system monitoring detects AI access to protected resources.
     Dedup key is (device, path, process) so repeated access by the same AI
     process to the same file only alerts once per 24h.
     """
+    import re
+    if not isinstance(path, str) or not re.fullmatch(r'[0-9a-f]{64}', path):
+        log.error('Access alert suppressed: sanitized path identifier required')
+        return
     triggers = {**_DEFAULT_TRIGGERS, **alert_cfg.get('triggers', {})}
     if not triggers.get('ai_accessed_protected_file', True):
         return
@@ -509,9 +516,9 @@ def fire_access_alert(device_id: str, hostname: str, process: str,
                 log.info('access alert suppressed (24h cooldown): %s %s %s on %s',
                          process, action, path, hostname)
                 return
-        except Exception as e:
-            log.error('alert dedup check error: %s', e)
-    title = f'AI process {process!r} {action} protected file {path} on {hostname}'
+        except Exception:
+            log.error('Access alert dedup check failed')
+    title = f'AI process {process!r} {action} protected file identifier {path} on {hostname}'
     fired = _dispatch(alert_cfg, {
         'event':    'ai_accessed_protected_file',
         'severity': 'CRITICAL',
@@ -529,15 +536,15 @@ def fire_access_alert(device_id: str, hostname: str, process: str,
                 event_type='ai_accessed_protected_file',
                 severity='CRITICAL',
                 device=hostname,
-                service=process,
+                service=dedup_key,
                 host=hostname,
                 check_id='PROTECTED-FILE-ACCESS',
                 title=title,
                 source=platform,
                 channels=', '.join(fired),
             )
-        except Exception as e:
-            log.error('alert event log error: %s', e)
+        except Exception:
+            log.error('Access alert history write failed')
 
 
 def fire_cloud_asset_alert(event: dict, alert_cfg: dict, store=None) -> None:

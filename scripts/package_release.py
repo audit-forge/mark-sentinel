@@ -81,6 +81,9 @@ def _build_nuitka_binary(
         '--standalone',
         '--onefile',
         '--follow-imports',
+        # Only compiled endpoints use limited regex screening. Server installs
+        # retain full requirements; detector reports disclose fallback coverage.
+        '--nofollow-import-to=presidio_analyzer,spacy',
         # These packages are imported by the compiled agent/audit binaries at
         # runtime. Include them explicitly so onefile releases work outside
         # the source checkout.

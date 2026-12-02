@@ -1,4 +1,7 @@
 {
+  "_meta": {
+    "description": "Local healthcare planning topics only; not a normative crosswalk, verified regulatory coverage, compliance determination, certification or assurance of OCR readiness. Static evidence does not verify effectiveness."
+  },
   "AI-DEPLOY-001": ["Admin", "HITECH"],
   "AI-DEPLOY-002": ["Admin", "HITECH"],
   "AI-DEPLOY-003": ["Admin", "Technical"],
@@ -64,6 +67,10 @@
   "AI-HIPAA-008":  ["Privacy", "HIPAA"],
   "AI-HIPAA-009":  ["Admin", "HIPAA"],
   "AI-HIPAA-010":  ["Admin", "HIPAA"],
+  "AI-HIPAA-011":  ["Admin", "HIPAA"],
+  "AI-HIPAA-012":  ["Admin", "HIPAA"],
+  "AI-HIPAA-013":  ["Privacy", "HIPAA"],
+  "AI-HIPAA-014":  ["Privacy", "HIPAA"],
   "AI-HIPAA-RA":   ["Admin", "HIPAA"],
   "AI-DEID-001":   ["Privacy", "HIPAA"],
   "AI-DEID-002":   ["Privacy", "HIPAA"]

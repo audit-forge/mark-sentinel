@@ -153,12 +153,15 @@ def unpack_catalog(archive, destination, release_version):
 
     Parsing headers directly rejects PAX/GNU metadata, sparse files, links and
     directories too. Payloads, padding and the trailer have hard byte bounds.
+    gzip.open accepts concatenated gzip members; the bound applies to their
+    combined decompressed contents, not to the number of gzip members.
     """
     files = catalog_files(release_version)
     destination.mkdir(mode=0o755)
     for platform in PLATFORMS:
         (destination / platform).mkdir(mode=0o755)
     seen = set()
+    offset = 0
     with gzip.open(archive, 'rb') as stream:
         for _ in files:
             header = stream.read(512)
@@ -177,8 +180,10 @@ def unpack_catalog(archive, destination, release_version):
                     remaining -= len(chunk)
             padding = (-member.size) % 512
             require(stream.read(padding) == b'\x00' * padding)
-        trailer = stream.read(10241)
-        require(1024 <= len(trailer) <= 10240 and not trailer.strip(b'\x00'))
+            offset += 512 + member.size + padding
+        trailer_size = 1024 + (-(offset + 1024) % tarfile.RECORDSIZE)
+        # Reading past the expected trailer also validates gzip footers at EOF.
+        require(stream.read(trailer_size + 1) == b'\x00' * trailer_size)
     verify_catalog(destination, release_version)
 
 
@@ -477,9 +482,6 @@ def main(argv=None):
         else:
             poll(args)
     except Exception:
-        if os.environ.get('ARCKON_DEBUG_DEPLOY'):
-            import traceback
-            traceback.print_exc()
         print('Deployment promotion failed; check trusted configuration, metadata, and host readiness.', file=sys.stderr)
         return 1
     return 0

@@ -19,6 +19,14 @@ from pathlib import Path
 
 _DB_NAME_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,128}\.(db|sqlite3?)")
 
+
+class AccessEventPrivacyError(RuntimeError):
+    """Access-event pseudonymization is unavailable; contains no path details."""
+
+    def __init__(self):
+        super().__init__('Access-event privacy protection unavailable')
+
+
 # Top-level directories directly under the filesystem root where an application
 # database must never live. An absolute path whose first component names one of
 # these is rejected even when it carries no ".." segment, because such a path
@@ -389,9 +397,9 @@ class AgentStore:
                     ON protected_paths(device_id);
 
                 -- AU-2: access_events form a tamper-evident SHA-256 hash chain.
-                -- HIPAA: the `path` column stores a SHA-256 hash of the file path,
-                -- never the raw path, so PHI (patient names in directory components)
-                -- is not retained server-side and Arckon is not a Business Associate.
+                -- New access paths are pseudonymized before persistence. Historical
+                -- records are preserved for chain verification and may contain raw
+                -- paths; this does not establish de-identification or HIPAA status.
                 CREATE TABLE IF NOT EXISTS access_events (
                     id          INTEGER PRIMARY KEY AUTOINCREMENT,
                     ts          INTEGER NOT NULL,
@@ -688,9 +696,26 @@ class AgentStore:
                 conn.execute("ALTER TABLE network_assets ADD COLUMN port INTEGER NOT NULL DEFAULT 0")
             if 'service' not in network_cols:
                 conn.execute("ALTER TABLE network_assets ADD COLUMN service TEXT NOT NULL DEFAULT ''")
-            # access_events: HIPAA path-redaction migration. New columns hold
-            # PHI-free metadata; the `path` column is expected to hold a hash.
+            # Preserve historical payloads/hashes, including retained raw paths.
+            # This migration neither deletes nor de-identifies customer history.
             ae_cols = {r[1] for r in conn.execute("PRAGMA table_info(access_events)")}
+            if 'hash_version' not in ae_cols:
+                # Candidate schema used metadata in hashes; production did not.
+                version = 2 if 'path_ext' in ae_cols else 1
+                conn.execute(f"ALTER TABLE access_events ADD COLUMN hash_version INTEGER NOT NULL DEFAULT {version}")
+                if version == 2:
+                    # A candidate DB may already contain untouched production
+                    # rows. Identify those by their original encoding, not by
+                    # the presence of newer columns. Never repair a bad hash.
+                    import crypto
+                    for row in conn.execute("SELECT * FROM access_events").fetchall():
+                        d = dict(row)
+                        legacy = {k: d[k] for k in (
+                            'ts', 'device_id', 'hostname', 'platform', 'process',
+                            'pid', 'path', 'action', 'source')}
+                        if ((d['path_ext'], d['path_depth'], d['parent_hash']) == ('', 0, '')
+                                and crypto.compute_event_hash(d['prev_hash'], legacy) == d['event_hash']):
+                            conn.execute("UPDATE access_events SET hash_version=1 WHERE id=?", (d['id'],))
             if 'path_ext' not in ae_cols:
                 conn.execute("ALTER TABLE access_events ADD COLUMN path_ext TEXT NOT NULL DEFAULT ''")
             if 'path_depth' not in ae_cols:
@@ -1997,27 +2022,35 @@ class AgentStore:
             out.append(d)
         return out
 
-    def ingest_access_events(self, events: list[dict]) -> int:
+    def ingest_access_events(self, events: list[dict],
+                              accepted_events: list[dict] | None = None) -> int:
         """Ingest a batch of access events from an agent. Each event is
         appended to the tamper-evident hash chain (AU-2). Returns the count
         stored.
 
         Events are validated: required fields must be present, and the hash
         chain is continued from the last stored event_hash.
+        If supplied, accepted_events receives only sanitized payloads after
+        successful insert and transaction commit, never rejected/rolled-back
+        events. Callers must not dispatch alerts from the original request.
 
-        HIPAA: the `path` field must already be a SHA-256 hash from a
-        redacting agent (monitors.base.redact_path). As a defensive measure,
-        any legacy raw path that reaches the server is hashed in-place before
-        storage so no PHI is ever persisted.
+        New agents send endpoint-keyed pseudonyms. Legacy raw paths have
+        already crossed the wire; sanitize them before storage with a separate
+        server-keyed identifier. Existing raw history remains unchanged.
+        Pseudonymization is not de-identification; host/process fields can
+        still identify people and this does not determine legal status.
         """
         import crypto
         import hashlib as _hashlib
+        import hmac
         import re as _re
+        from monitors.base import _PATH_EXTENSIONS
         if not events:
             return 0
         required = {'ts', 'device_id', 'process', 'path', 'action'}
         _hex64 = _re.compile(r'^[0-9a-f]{64}$')
         stored = 0
+        accepted = []
         with self._lock, self._conn() as conn:
             # Get the last event_hash to continue the chain
             last = conn.execute(
@@ -2025,43 +2058,71 @@ class AgentStore:
             ).fetchone()
             prev_hash = last['event_hash'] if last else ''
             for evt in events:
-                if not required.issubset(evt):
+                if not isinstance(evt, dict) or not required.issubset(evt):
                     continue
-                raw_path = str(evt['path'])
+                raw_path = evt['path']
+                ext = evt.get('path_ext', 'unknown')
+                depth = evt.get('path_depth', 0)
+                parent = evt.get('parent_hash', '')
+                if (not isinstance(raw_path, str) or not raw_path
+                        or not isinstance(ext, str) or ext not in _PATH_EXTENSIONS | {'unknown', ''}
+                        or type(depth) is not int or not 0 <= depth <= 1024
+                        or not isinstance(parent, str)
+                        or (parent != '' and not _hex64.fullmatch(parent))):
+                    continue
+                try:
+                    ts = int(evt['ts'])
+                    pid = int(evt.get('pid', 0))
+                except (TypeError, ValueError, OverflowError):
+                    continue
                 # Defensive: hash any raw path a legacy agent sent in the clear.
-                if not _hex64.match(raw_path):
-                    stored_path = _hashlib.sha256(raw_path.encode('utf-8')).hexdigest()
+                if not _hex64.fullmatch(raw_path):
+                    try:
+                        key = crypto._load_master_key()
+                    except (OSError, ValueError, TypeError):
+                        raise AccessEventPrivacyError() from None
+                    stored_path = hmac.new(
+                        key,
+                        b'arckon-server-legacy-access-path-v1\0' + raw_path.encode('utf-8'),
+                        _hashlib.sha256).hexdigest()
                 else:
                     stored_path = raw_path
                 data = {
-                    'ts': int(evt['ts']),
+                    'hash_version': 3,
+                    'ts': ts,
                     'device_id': str(evt['device_id']),
                     'hostname': str(evt.get('hostname', '')),
                     'platform': str(evt.get('platform', '')),
                     'process': str(evt['process']),
-                    'pid': int(evt.get('pid', 0)),
+                    'pid': pid,
                     'path': stored_path,
-                    'path_ext': str(evt.get('path_ext', '')),
-                    'path_depth': int(evt.get('path_depth', 0)),
-                    'parent_hash': str(evt.get('parent_hash', '')),
+                    'path_ext': ext,
+                    'path_depth': depth,
+                    'parent_hash': parent,
                     'action': str(evt['action']),
                     'source': str(evt.get('source', '')),
                 }
                 event_hash = crypto.compute_event_hash(prev_hash, data)
-                conn.execute(
+                inserted = conn.execute(
                     """INSERT INTO access_events
                            (ts, device_id, hostname, platform, process, pid,
                             path, path_ext, path_depth, parent_hash,
-                            action, source, prev_hash, event_hash)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            action, source, prev_hash, event_hash, hash_version)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (data['ts'], data['device_id'], data['hostname'],
                      data['platform'], data['process'], data['pid'],
                      data['path'], data['path_ext'], data['path_depth'],
                      data['parent_hash'],
                      data['action'], data['source'],
-                     prev_hash, event_hash))
+                     prev_hash, event_hash, data['hash_version']))
+                if inserted.rowcount != 1:
+                    continue
                 prev_hash = event_hash
                 stored += 1
+                if accepted_events is not None:
+                    accepted.append(data)
+        if accepted_events is not None:
+            accepted_events.extend(accepted)
         return stored
 
     def get_access_events(self, limit: int = 300,
@@ -2110,6 +2171,9 @@ class AgentStore:
         prev = ''
         for r in rows:
             d = dict(r)
+            version = d['hash_version']
+            if version not in (1, 2, 3) or d['prev_hash'] != prev:
+                return False
             data = {
                 'ts': d['ts'],
                 'device_id': d['device_id'],
@@ -2124,6 +2188,14 @@ class AgentStore:
                 'action': d['action'],
                 'source': d.get('source', ''),
             }
+            if version == 1:
+                # These fields were absent, and must remain migration defaults.
+                if (d['path_ext'], d['path_depth'], d['parent_hash']) != ('', 0, ''):
+                    return False
+                for key in ('path_ext', 'path_depth', 'parent_hash'):
+                    del data[key]
+            elif version == 3:
+                data['hash_version'] = version
             expected = crypto.compute_event_hash(prev, data)
             if d.get('event_hash') != expected:
                 return False

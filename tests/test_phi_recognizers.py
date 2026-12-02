@@ -30,7 +30,8 @@ def test_icd10_invalid_codes():
 def test_icd10_detected_in_text():
     hits = find_phi_in_text("Patient diagnosed with E11.9 and J45.901 today.")
     icd = [h for h in hits if h['entity'] == ENTITY_ICD10]
-    texts = {h['text'] for h in icd}
+    text = "Patient diagnosed with E11.9 and J45.901 today."
+    texts = {text[h['start']:h['end']] for h in icd}
     assert "E11.9" in texts
     assert "J45.901" in texts
 
@@ -61,7 +62,7 @@ def test_cpt_valid_edge_codes():
 def test_cpt_detected_with_context():
     hits = find_phi_in_text("CPT code 99213 was billed for the office visit.")
     cpt = [h for h in hits if h['entity'] == ENTITY_CPT]
-    assert any(h['text'] == "99213" for h in cpt)
+    assert any("CPT code 99213 was billed for the office visit."[h['start']:h['end']] == "99213" for h in cpt)
 
 
 def test_cpt_not_detected_without_context():
@@ -92,7 +93,7 @@ def test_npi_luhn_wrong_length():
 def test_npi_detected_with_context():
     hits = find_phi_in_text("Rendering NPI: 1245319599 for the claim.")
     npi = [h for h in hits if h['entity'] == ENTITY_NPI]
-    assert any(h['text'] == "1245319599" for h in npi)
+    assert any("Rendering NPI: 1245319599 for the claim."[h['start']:h['end']] == "1245319599" for h in npi)
 
 
 def test_npi_not_detected_without_context():
@@ -107,13 +108,13 @@ def test_npi_not_detected_without_context():
 def test_mrn_detected_default_pattern():
     hits = find_phi_in_text("MRN: 12345678 for the patient.")
     mrn = [h for h in hits if h['entity'] == ENTITY_MRN]
-    assert any(h['text'] == "12345678" for h in mrn)
+    assert any("MRN: 12345678 for the patient."[h['start']:h['end']] == "12345678" for h in mrn)
 
 
 def test_mrn_custom_pattern():
     hits = find_phi_in_text("Record #A-1001-XYZ", mrn_pattern=r'\bRecord\s*#\s*([A-Z0-9-]+)\b')
     mrn = [h for h in hits if h['entity'] == ENTITY_MRN]
-    assert any(h['text'] == "A-1001-XYZ" for h in mrn)
+    assert any("Record #A-1001-XYZ"[h['start']:h['end']] == "A-1001-XYZ" for h in mrn)
 
 
 # --- Health plan beneficiary ID ---
@@ -121,7 +122,7 @@ def test_mrn_custom_pattern():
 def test_health_plan_detected():
     hits = find_phi_in_text("Member ID: A123456789 on file.")
     hp = [h for h in hits if h['entity'] == ENTITY_HEALTH_PLAN]
-    assert any(h['text'] == "A123456789" for h in hp)
+    assert any("Member ID: A123456789 on file."[h['start']:h['end']] == "A123456789" for h in hp)
 
 
 # --- Aggregation ---
@@ -159,7 +160,8 @@ def test_scan_files_for_phi():
         "README.md": "No identifiers here.",
     }
     evidence = scan_files_for_phi(files)
-    assert any("patient.json" in e for e in evidence)
+    assert any("file 1" in e for e in evidence)
+    assert all("patient.json" not in e and "12345678" not in e for e in evidence)
     assert any("MEDICAL_RECORD" in e or "ICD10_CODE" in e for e in evidence)
 
 
