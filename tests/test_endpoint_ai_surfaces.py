@@ -74,6 +74,10 @@ class TestRawJsonEndpointsRoleGated:
             def count_endpoint_ai_inventory(self, client_org_id=None):
                 return 0
 
+            def get_endpoint_technical_assessments(self, *, inventory_ids=None,
+                                                   client_org_id=None, now=None):
+                return {}
+
         h = _HandlerStub(role)
         handler = server._Handler.__new__(server._Handler)
         handler._session_user = h._session_user

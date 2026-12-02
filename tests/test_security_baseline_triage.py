@@ -421,8 +421,8 @@ def test_inventory_receipts_table_records_accepted_push(tmp_path):
     store.record_inventory_receipt('dev1', 0, delivery_status='ok', empty_snapshot=True)
     rows = store.list_inventory_receipts('dev1')
     assert len(rows) == 2
-    assert rows[0]['tool_count'] == 1 and rows[0]['empty_snapshot'] == 0
-    assert rows[1]['tool_count'] == 0 and rows[1]['empty_snapshot'] == 1
+    assert rows[0]['tool_count'] == 0 and rows[0]['empty_snapshot'] == 1
+    assert rows[1]['tool_count'] == 1 and rows[1]['empty_snapshot'] == 0
     assert rows[0]['device_id'] == 'dev1'
     assert rows[0]['delivery_status'] == 'ok'
 
@@ -469,6 +469,9 @@ def test_ai_inventory_accept_empty_snapshot_receipt(dashboard):
 def test_inventory_cycle_returns_false_when_delivery_fails(monkeypatch):
     import agent
     import shadow_ai_inventory as inventory
+    from connectors import endpoint_technical_evidence
+    monkeypatch.setattr(endpoint_technical_evidence, 'collect_endpoint_technical_evidence',
+                        lambda *args, **kwargs: {})
     monkeypatch.setattr(agent, '_device_id', lambda: 'dev-fail')
     monkeypatch.setenv('SENTINEL_HOSTNAME', 'host-fail')
     monkeypatch.setattr(agent, '_report_ai_inventory', lambda *a, **k: False)
@@ -490,6 +493,9 @@ def test_inventory_cycle_returns_false_when_empty_delivery_fails(monkeypatch):
 def test_inventory_cycle_returns_true_when_delivery_succeeds(monkeypatch):
     import agent
     import shadow_ai_inventory as inventory
+    from connectors import endpoint_technical_evidence
+    monkeypatch.setattr(endpoint_technical_evidence, 'collect_endpoint_technical_evidence',
+                        lambda *args, **kwargs: {})
     monkeypatch.setattr(agent, '_device_id', lambda: 'dev-ok')
     monkeypatch.setenv('SENTINEL_HOSTNAME', 'host-ok')
     monkeypatch.setattr(agent, '_report_ai_inventory', lambda *a, **k: True)

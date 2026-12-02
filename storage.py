@@ -9,11 +9,13 @@ or SQLite compiled with SQLCipher. The AgentStore interface is the same
 in both cases — swap _conn() and _init_db() only.
 """
 import json
+import hashlib
 import sqlite3
 import threading
 import time
 import os
 import re
+from contextlib import closing
 from pathlib import Path
 
 from connectors.endpoint_ai_risk import NOT_ASSESSED, unassessed_risk_counts
@@ -523,6 +525,32 @@ class AgentStore:
                 CREATE INDEX IF NOT EXISTS idx_inventory_receipts_device
                     ON inventory_receipts(device_id, received_at DESC);
 
+                CREATE TABLE IF NOT EXISTS endpoint_ai_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id TEXT NOT NULL,
+                    received_at INTEGER NOT NULL,
+                    payload_digest TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_endpoint_ai_snapshots_device
+                    ON endpoint_ai_snapshots(device_id, id DESC);
+                CREATE TABLE IF NOT EXISTS endpoint_ai_technical_assessments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    inventory_id INTEGER NOT NULL REFERENCES endpoint_ai_inventory(id) ON DELETE CASCADE,
+                    snapshot_id INTEGER NOT NULL REFERENCES endpoint_ai_snapshots(id) ON DELETE CASCADE,
+                    client_org_id TEXT,
+                    model_version TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN
+                        ('NotAssessed', 'Partial', 'FindingsObserved', 'NoFindingsObserved', 'Stale')),
+                    score INTEGER CHECK (score IS NULL OR score BETWEEN 0 AND 100),
+                    coverage INTEGER NOT NULL CHECK (coverage BETWEEN 0 AND 3),
+                    observed_at INTEGER,
+                    evidence_json TEXT NOT NULL,
+                    assessment_json TEXT NOT NULL,
+                    UNIQUE(inventory_id, snapshot_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_endpoint_ai_technical_inventory
+                    ON endpoint_ai_technical_assessments(inventory_id, id DESC);
+
                 CREATE TABLE IF NOT EXISTS endpoint_ai_governance_overrides (
                     client_org_id TEXT NOT NULL,
                     tool_name TEXT NOT NULL,
@@ -650,6 +678,15 @@ class AgentStore:
             ai_cols = {r[1] for r in conn.execute("PRAGMA table_info(endpoint_ai_inventory)")}
             if 'risk_provenance_json' not in ai_cols:
                 conn.execute("ALTER TABLE endpoint_ai_inventory ADD COLUMN risk_provenance_json TEXT")
+            if 'last_snapshot_id' not in ai_cols:
+                conn.execute("""ALTER TABLE endpoint_ai_inventory ADD COLUMN last_snapshot_id
+                    INTEGER REFERENCES endpoint_ai_snapshots(id) ON DELETE SET NULL""")
+            if 'present_in_snapshot' not in ai_cols:
+                conn.execute("ALTER TABLE endpoint_ai_inventory ADD COLUMN present_in_snapshot INTEGER DEFAULT 0")
+            if 'technical_observed_at' not in ai_cols:
+                conn.execute("ALTER TABLE endpoint_ai_inventory ADD COLUMN technical_observed_at INTEGER")
+            if 'technical_expires_at' not in ai_cols:
+                conn.execute("ALTER TABLE endpoint_ai_inventory ADD COLUMN technical_expires_at INTEGER")
 
             cols = {r[1] for r in conn.execute("PRAGMA table_info(devices)")}
             if 'ip_address' not in cols:
@@ -660,6 +697,14 @@ class AgentStore:
                 # migration can't fail against existing data.
                 conn.execute("ALTER TABLE devices ADD COLUMN client_org_id TEXT DEFAULT NULL")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_devices_client_org ON devices(client_org_id)")
+            conn.execute("""CREATE TRIGGER IF NOT EXISTS endpoint_ai_scope_invalidation
+                AFTER UPDATE OF client_org_id ON devices
+                WHEN OLD.client_org_id IS NOT NEW.client_org_id
+                BEGIN
+                    UPDATE endpoint_ai_inventory
+                    SET last_snapshot_id=NULL, present_in_snapshot=0
+                    WHERE device_id=NEW.device_id;
+                END""")
             # protected_cloud_assets: add ai_only column for existing tables
             pca_cols = {r[1] for r in conn.execute("PRAGMA table_info(protected_cloud_assets)")}
             if 'ai_only' not in pca_cols:
@@ -1296,6 +1341,7 @@ class AgentStore:
             conn.execute("DELETE FROM commands WHERE device_id = ?", (device_id,))
             conn.execute("DELETE FROM network_assets WHERE reporter_device_id = ?", (device_id,))
             conn.execute("DELETE FROM endpoint_ai_inventory WHERE device_id = ?", (device_id,))
+            conn.execute("DELETE FROM endpoint_ai_snapshots WHERE device_id = ?", (device_id,))
             conn.execute("DELETE FROM devices WHERE device_id = ?", (device_id,))
             return cur.rowcount > 0
 
@@ -1350,17 +1396,44 @@ class AgentStore:
     # ── Endpoint AI inventory (shadow AI discovery + GxP risk scoring) ──────
 
     def upsert_endpoint_ai_inventory(self, device_id: str, hostname: str,
-                                     entries: list[dict]) -> None:
+                                     entries: list[dict], *, record_snapshot: bool = False) -> int | None:
         """Upsert a batch of endpoint AI inventory entries for a device.
 
         Each entry must contain: tool_name, tool_category, governance_status,
         install_path, source, running, risk_score, risk_band, risk_dimensions.
-        Tools no longer present in the snapshot are marked running=0 but retained
-        for historical audit trail.
+        Canonical calls atomically append bounded operational snapshot history,
+        receipts and assessments and return a server-owned snapshot ID. Legacy
+        calls return None and invalidate current technical claims.
+        Only incoming tools on registered devices earn assessment revisions;
+        absent tools are invalidated by membership without cloning history.
         """
         now = int(time.time())
         with self._lock, self._conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            snapshot_id = None
+            if record_snapshot:
+                names = [entry['tool_name'] for entry in entries]
+                if len(set(names)) != len(names):
+                    raise ValueError('duplicate tool_name in canonical snapshot')
+                from connectors.endpoint_technical_assessment import (
+                    MODEL_VERSION, evaluate_technical_evidence,
+                    empty_technical_assessment, validate_technical_evidence,
+                    present_technical_assessment,
+                )
+                digest = hashlib.sha256(json.dumps(
+                    sorted(entries, key=lambda e: e['tool_name']), sort_keys=True,
+                    separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+                snapshot_id = conn.execute("""INSERT INTO endpoint_ai_snapshots
+                    (device_id, received_at, payload_digest) VALUES (?, ?, ?)""",
+                    (device_id, now, digest)).lastrowid
+                device = conn.execute('SELECT client_org_id FROM devices WHERE device_id=?',
+                                      (device_id,)).fetchone()
+                org = device['client_org_id'] if device else None
+            conn.execute("""UPDATE endpoint_ai_inventory
+                SET last_snapshot_id=?, present_in_snapshot=0 WHERE device_id=?""",
+                (snapshot_id, device_id))
             seen_names = set()
+            evidence_by_name = {}
             for e in entries:
                 tool_name = e['tool_name']
                 seen_names.add(tool_name)
@@ -1390,6 +1463,11 @@ class AgentStore:
                      1 if e.get('running') else 0,
                       e['risk_score'], e.get('risk_band', ''),
                      dims_json, provenance_json, now, now))
+                conn.execute("""UPDATE endpoint_ai_inventory
+                    SET last_snapshot_id=?, present_in_snapshot=?
+                    WHERE device_id=? AND tool_name=?""",
+                    (snapshot_id, int(record_snapshot), device_id, tool_name))
+                evidence_by_name[tool_name] = e.get('technical_evidence')
             # Mark tools not in this snapshot as not running
             if seen_names:
                 placeholders = ','.join('?' * len(seen_names))
@@ -1400,6 +1478,163 @@ class AgentStore:
                 conn.execute(
                     "UPDATE endpoint_ai_inventory SET running=0 WHERE device_id=?",
                     (device_id,))
+            if record_snapshot and device is not None and seen_names:
+                for row in conn.execute(f"""SELECT id, tool_name, technical_observed_at,
+                        technical_expires_at FROM endpoint_ai_inventory
+                        WHERE device_id=? AND tool_name IN ({placeholders})""",
+                                        (device_id, *seen_names)):
+                    evidence = evidence_by_name.get(row['tool_name'])
+                    # Only validated, bounded observations cross the persistence boundary.
+                    if evidence is not None:
+                        evidence = validate_technical_evidence(evidence)
+                    observed_at = evidence.get('observed_at') if evidence else None
+                    reason = None
+                    if evidence is None:
+                        reason = 'evidence_missing'
+                    elif (row['technical_observed_at'] is not None
+                          and observed_at < row['technical_observed_at']):
+                        reason = 'observation_out_of_order'
+                    if reason is not None:
+                        assessment = empty_technical_assessment(reason=reason)
+                        assessment['reason'] = reason
+                    else:
+                        assessment = evaluate_technical_evidence(evidence, received_at=now, now=now)
+                        # Even a tolerated future clock offset must not extend a
+                        # replay's original expiry. Keep this across history pruning.
+                        if (observed_at == row['technical_observed_at']
+                                and row['technical_expires_at'] is not None
+                                and assessment.get('expires_at') is not None):
+                            assessment['expires_at'] = min(
+                                assessment['expires_at'], row['technical_expires_at'])
+                            assessment = present_technical_assessment(assessment, now=now)
+                        if (assessment.get('observed_at') is not None
+                                and assessment['status'] != 'Stale'
+                                and (observed_at != row['technical_observed_at']
+                                     or assessment['expires_at'] != row['technical_expires_at'])):
+                            conn.execute("""UPDATE endpoint_ai_inventory
+                                SET technical_observed_at=?, technical_expires_at=? WHERE id=?""",
+                                (observed_at, assessment['expires_at'], row['id']))
+                    conn.execute("""INSERT INTO endpoint_ai_technical_assessments
+                        (inventory_id, snapshot_id, client_org_id, model_version,
+                         status, score, coverage, observed_at, evidence_json, assessment_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (row['id'], snapshot_id, org, MODEL_VERSION, assessment['status'],
+                         assessment['score'], assessment['coverage']['evaluated'], observed_at,
+                         json.dumps(evidence, separators=(',', ':')),
+                         json.dumps(assessment, separators=(',', ':'))))
+            if record_snapshot:
+                conn.execute("""INSERT INTO inventory_receipts
+                    (device_id, received_at, tool_count, delivery_status, empty_snapshot)
+                    VALUES (?, ?, ?, 'ok', ?)""", (device_id, now, len(entries), int(not entries)))
+                # Operational history only, pruned on ingestion, never on reads.
+                conn.execute("""DELETE FROM endpoint_ai_snapshots WHERE device_id=? AND id NOT IN
+                    (SELECT id FROM endpoint_ai_snapshots WHERE device_id=? ORDER BY id DESC LIMIT 100)""",
+                    (device_id, device_id))
+            return snapshot_id
+
+    def get_endpoint_technical_assessments(self, *, inventory_ids=None,
+                                          client_org_id=None, now=None) -> dict:
+        """Present one stored current revision per scoped row; never evaluate or write."""
+        return dict(self._iter_endpoint_technical_assessments(
+            inventory_ids=inventory_ids, client_org_id=client_org_id, now=now))
+
+    def _iter_endpoint_technical_assessments(self, *, inventory_ids=None,
+                                            client_org_id=None, now=None):
+        """Stream validated public rows; callers must fully consume the iterator."""
+        from connectors.endpoint_technical_assessment import (
+            empty_technical_assessment, present_technical_assessment,
+        )
+        ids = None if inventory_ids is None else sorted({
+            value for value in inventory_ids
+            if type(value) is int and 0 < value <= 9223372036854775807})
+        if ids == []:
+            return
+        query = """SELECT e.id, e.last_snapshot_id, e.present_in_snapshot,
+                   d.client_org_id AS current_org, a.client_org_id AS assessed_org,
+                   a.snapshot_id, a.id AS assessment_id, a.assessment_json,
+                   s.received_at AS snapshot_received_at
+            FROM endpoint_ai_inventory e JOIN devices d ON d.device_id=e.device_id
+            LEFT JOIN endpoint_ai_technical_assessments a ON a.id=(
+                SELECT MAX(r.id) FROM endpoint_ai_technical_assessments r WHERE r.inventory_id=e.id)
+            LEFT JOIN endpoint_ai_snapshots s ON s.id=a.snapshot_id AND s.device_id=e.device_id
+            WHERE 1=1"""
+        params = []
+        if client_org_id == '':
+            query += " AND COALESCE(d.client_org_id, '')=''"
+        elif client_org_id is not None:
+            query += ' AND d.client_org_id=?'
+            params.append(client_org_id)
+        now = int(time.time()) if now is None else now
+        chunks = (None,) if ids is None else (ids[i:i + 500] for i in range(0, len(ids), 500))
+        # A private WAL reader pins one snapshot across chunks without blocking
+        # ingestion on the store mutex while presenting or yielding each row.
+        with closing(self._conn()) as conn, conn:
+            conn.execute('PRAGMA query_only=ON')
+            conn.execute('BEGIN')
+            for chunk in chunks:
+                filtered_query = query
+                filtered_params = params
+                if chunk is not None:
+                    filtered_query += ' AND e.id IN (' + ','.join('?' for _ in chunk) + ')'
+                    filtered_params = [*params, *chunk]
+                for row in conn.execute(filtered_query, filtered_params):
+                    if row['snapshot_id'] is not None and row['current_org'] != row['assessed_org']:
+                        public = empty_technical_assessment(reason='scope_mismatch')
+                        public['reason'] = 'scope_mismatch'
+                    elif row['present_in_snapshot'] != 1:
+                        public = empty_technical_assessment(reason='not_present')
+                        public['reason'] = 'not_in_snapshot'
+                    elif row['assessment_json'] is None or row['last_snapshot_id'] is None:
+                        public = empty_technical_assessment(reason='snapshot_mismatch')
+                        public['reason'] = 'snapshot_unavailable'
+                    else:
+                        try:
+                            stored = json.loads(row['assessment_json'])
+                        except (ValueError, TypeError, RecursionError):
+                            stored = {}
+                        if type(stored) is not dict:
+                            stored = {}
+                        public = present_technical_assessment(
+                            stored, now=now,
+                            scope_matches=row['current_org'] == row['assessed_org'],
+                            snapshot_matches=row['last_snapshot_id'] == row['snapshot_id'],
+                            present=bool(row['present_in_snapshot']))
+                        if row['last_snapshot_id'] != row['snapshot_id']:
+                            public['reason'] = 'snapshot_mismatch'
+                        elif (public['status'] == 'NotAssessed' and stored.get('reason') in (
+                                'unknown_device', 'evidence_missing', 'observation_out_of_order')
+                                and not any(r['code'] == 'invalid_evidence' for r in public['results'])):
+                            public['reason'] = stored['reason']
+                        # Trace the actual server rows, never JSON-supplied provenance.
+                        public.pop('evidence_reference', None)
+                        if (row['last_snapshot_id'] == row['snapshot_id']
+                                and all(type(row[key]) is int and 1 <= row[key] <= 9223372036854775807
+                                        for key in ('snapshot_id', 'assessment_id'))
+                                and type(row['snapshot_received_at']) is int
+                                and 0 <= row['snapshot_received_at'] <= 253402300799):
+                            public['evidence_reference'] = {
+                                'snapshot_id': row['snapshot_id'],
+                                'assessment_id': row['assessment_id'],
+                                'received_at': row['snapshot_received_at'],
+                            }
+                    yield row['id'], public
+
+    def get_endpoint_technical_assessment_summary(self, client_org_id=None, now=None) -> dict:
+        """Full-scope technical namespace, separate from overall-risk summaries."""
+        summary = {'total': 0, 'by_status': dict.fromkeys(
+            ('NotAssessed', 'Partial', 'FindingsObserved', 'NoFindingsObserved', 'Stale'), 0),
+            'by_score_band': dict.fromkeys(('HIGH', 'MODERATE', 'LOW', 'NO_FINDINGS'), 0),
+            'coverage': {'evaluated': 0, 'total': 0}}
+        for _, assessment in self._iter_endpoint_technical_assessments(client_org_id=client_org_id, now=now):
+            summary['total'] += 1
+            summary['by_status'][assessment['status']] += 1
+            band = assessment.get('band')
+            if band in summary['by_score_band']:
+                summary['by_score_band'][band] += 1
+            coverage = assessment.get('coverage', {})
+            summary['coverage']['evaluated'] += coverage.get('evaluated', 0)
+            summary['coverage']['total'] += coverage['total']
+        return summary
 
     def record_inventory_receipt(self, device_id: str, tool_count: int,
                                  delivery_status: str = 'ok',
@@ -1437,7 +1672,7 @@ class AgentStore:
             rows = conn.execute(
                 """SELECT device_id, received_at, tool_count, delivery_status, empty_snapshot
                    FROM inventory_receipts WHERE device_id = ?
-                   ORDER BY received_at DESC LIMIT ?""",
+                   ORDER BY received_at DESC, id DESC LIMIT ?""",
                 (device_id, limit)).fetchall()
         return [dict(r) for r in rows]
 

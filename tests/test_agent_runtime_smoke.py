@@ -11,7 +11,8 @@ from scripts import smoke_test_agent_session_runtime as smoke
 
 @pytest.mark.parametrize('platform', ['linux', 'darwin', 'win32'])
 @pytest.mark.parametrize('failure', [None, '--verify-endpoint-inventory-runtime',
-                                   '--verify-ai-session-runtime'])
+                                   '--verify-ai-session-runtime',
+                                   '--verify-endpoint-technical-runtime'])
 def test_extracted_runtime_checks_are_isolated(tmp_path, monkeypatch, platform, failure):
     artifact = tmp_path / 'release.tar.gz'
     binary = 'agent.exe' if platform == 'win32' else 'agent'
@@ -24,6 +25,7 @@ def test_extracted_runtime_checks_are_isolated(tmp_path, monkeypatch, platform, 
     monkeypatch.setattr(sys, 'platform', platform)
     monkeypatch.setenv('PYTHONPATH', str(tmp_path / 'mutable-checkout'))
     monkeypatch.setenv('PYTHONHOME', str(tmp_path / 'mutable-python'))
+    monkeypatch.setenv('HOME', str(tmp_path / 'developer-home'))
     calls = []
 
     def run(command, **kwargs):
@@ -35,6 +37,7 @@ def test_extracted_runtime_checks_are_isolated(tmp_path, monkeypatch, platform, 
         assert Path(kwargs['cwd']) != Path.cwd()
         assert 'PYTHONPATH' not in kwargs['env']
         assert 'PYTHONHOME' not in kwargs['env']
+        assert 'HOME' not in kwargs['env']
         assert kwargs['timeout'] == 30
         return subprocess.CompletedProcess(command, int(command[1] == failure), 'fixture error')
 
@@ -44,8 +47,9 @@ def test_extracted_runtime_checks_are_isolated(tmp_path, monkeypatch, platform, 
             smoke.main()
     else:
         assert smoke.main() == 0
-    assert calls == (['--verify-ai-session-runtime'] if failure == '--verify-ai-session-runtime'
-                     else ['--verify-ai-session-runtime', '--verify-endpoint-inventory-runtime'])
+    flags = ['--verify-ai-session-runtime', '--verify-endpoint-inventory-runtime',
+             '--verify-endpoint-technical-runtime']
+    assert calls == (flags[:flags.index(failure) + 1] if failure else flags)
 
 
 def test_runtime_smoke_rejects_missing_agent(tmp_path, monkeypatch):
