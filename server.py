@@ -6456,7 +6456,7 @@ load();
         Agent-bearer auth is already verified by the caller. Payload:
         {device_id, hostname, platform, entries: [{tool_name, tool_category,
          governance_status, install_path, source, running, risk_score,
-         risk_band, risk_dimensions}]}
+         risk_band, risk_dimensions, risk_provenance (optional)}]}
 
         Security: all agent-supplied fields are validated server-side. The
         agent is treated as untrusted — governance_status, risk_score, and
@@ -6527,6 +6527,35 @@ load();
         'source': 50, 'tool_category': 50, 'risk_band': 20,
     }
 
+    @staticmethod
+    def _valid_ai_risk_provenance(provenance, dims, score, band) -> bool:
+        """Check the closed agent-reported heuristic contract, not control evidence."""
+        if not isinstance(provenance, dict) or set(provenance) != {
+                'model_version', 'basis', 'source', 'confidence', 'configured_dimensions'}:
+            return False
+        if (provenance['model_version'] != 'category_baseline_v2'
+                or provenance['basis'] != 'category_heuristic'
+                or provenance['confidence'] != 'unverified'
+                or not isinstance(provenance['source'], str)
+                or provenance['source'] not in ('category_baseline', 'operator_configured',
+                                                'invalid_operator_configuration')):
+            return False
+        configured = provenance['configured_dimensions']
+        if not isinstance(configured, dict) or not set(configured) <= _Handler._AI_INV_VALID_DIMS:
+            return False
+        if bool(configured) != (provenance['source'] == 'operator_configured'):
+            return False
+        if (not isinstance(dims, dict) or set(dims) != _Handler._AI_INV_VALID_DIMS
+                or any(type(v) is not int or not 0 <= v <= 20 for v in dims.values())):
+            return False
+        if any(type(v) is not int or not 0 <= v <= 20 or dims[k] != v
+               for k, v in configured.items()):
+            return False
+        if type(score) is not int or score != sum(dims.values()):
+            return False
+        expected = 'CRITICAL' if score >= 75 else 'HIGH' if score >= 50 else 'MEDIUM' if score >= 25 else 'LOW'
+        return isinstance(band, str) and band == expected
+
     def _validate_ai_inventory_entries(self, entries: list) -> list[dict] | None:
         """Validate and sanitize agent-supplied inventory entries.
 
@@ -6545,7 +6574,7 @@ load();
             gov = e.get('governance_status', 'shadow')
             if not isinstance(gov, str) or gov not in self._AI_INV_VALID_GOVS:
                 return None
-            risk_score = e.get('risk_score', 0)
+            risk_score = e.get('risk_score')
             if type(risk_score) is not int or risk_score < 0 or risk_score > 100:
                 return None
             band = e.get('risk_band', '')
@@ -6580,6 +6609,10 @@ load();
                 'risk_dimensions': dims,
             }
             clean.append(sanitized)
+            if 'risk_provenance' in e:
+                if not self._valid_ai_risk_provenance(e['risk_provenance'], dims, risk_score, band):
+                    return None
+                sanitized['risk_provenance'] = e['risk_provenance']
         return clean
 
     def _api_set_endpoint_ai_governance(self):
@@ -7585,8 +7618,8 @@ def _build_endpoint_ai_rows(entries: list[dict], ts_now: int,
                             can_manage_governance: bool = False) -> str:
     import html as _html
     def _age(ts):
-        if not ts:
-            return 'never'
+        if type(ts) is not int or not 0 < ts <= ts_now:
+            return 'Unknown'
         secs = ts_now - ts
         if secs < 120:
             return f'{secs}s ago'
@@ -7601,11 +7634,35 @@ def _build_endpoint_ai_rows(entries: list[dict], ts_now: int,
     for e in entries:
         gov = e.get('governance_status', 'shadow')
         gov_color, gov_label = _GOV_COLORS.get(gov, ('#6B7280', gov.title()))
-        band = e.get('risk_band', '')
+        score = e.get('risk_score')
+        valid_score = type(score) is int and 0 <= score <= 100
+        band = e.get('risk_band')
+        expected = ('CRITICAL' if score >= 75 else 'HIGH' if score >= 50 else
+                    'MEDIUM' if score >= 25 else 'LOW') if valid_score else None
+        band = band if isinstance(band, str) and band == expected else 'Unknown'
         band_color = _BAND_COLORS.get(band, '#6B7280')
-        score = e.get('risk_score', 0)
+        provenance_label = 'Agent-reported: provenance unavailable'
+        try:
+            provenance = json.loads(e.get('risk_provenance_json') or 'null')
+            dims = json.loads(e.get('risk_dimensions_json') or 'null')
+            if _Handler._valid_ai_risk_provenance(provenance, dims, score, band):
+                provenance_label = {
+                    'category_baseline': 'Agent-reported: category-based prior',
+                    'operator_configured': 'Agent-reported: Configured overrides asserted by agent (unverified)',
+                    'invalid_operator_configuration': 'Agent-reported: invalid score settings; category fallback',
+                }[provenance['source']]
+        except (ValueError, TypeError):
+            pass
         running = e.get('running', 0)
-        running_html = '<span style="color:#16A34A;font-weight:600">Yes</span>' if running else '<span style="color:#9CA3AF">No</span>'
+        last_seen = e.get('last_seen')
+        age = _age(last_seen)
+        if age == 'Unknown':
+            running_label = 'Unknown (report age unavailable)'
+        elif ts_now - last_seen > 900:
+            running_label = f'Unknown (stale; last report {age})'
+        else:
+            running_label = f'{"Yes" if running else "No"} (reported {age})'
+        running_html = '<span style="color:#6B7280">' + _html.escape(running_label) + '</span>'
         controls = ''
         if can_manage_governance and type(e.get('id')) is int:
             selected = e.get('governance_override') or ''
@@ -7623,21 +7680,23 @@ def _build_endpoint_ai_rows(entries: list[dict], ts_now: int,
         if e.get('governance_override'):
             controls += '<div style="font-size:11px;color:#6B7280">Organization policy</div>'
         rows.append(
-            '<tr><td style="font-weight:600">{tool}</td><td>{cat}</td>'
+            '<tr><td style="font-weight:600">{tool}<div style="font-size:11px;color:#6B7280">Endpoint assessment: Not assessed</div></td><td>{cat}</td>'
             '<td><span style="background:{gov_bg};color:#fff;border-radius:10px;padding:2px 10px;font-size:11px;font-weight:600">{gov_label}</span>{controls}</td>'
-            '<td><div style="display:flex;align-items:center;gap:6px"><div style="width:60px;height:8px;background:#F3F4F6;border-radius:4px;overflow:hidden"><div style="width:{pct}%;height:100%;background:{band_color}"></div></div><span style="font-weight:600;color:{band_color}">{score}</span></div></td>'
-            '<td><span style="color:{band_color};font-weight:600">{band}</span></td>'
+            '<td><div style="display:flex;align-items:center;gap:6px">{meter}<span style="font-weight:600;color:{band_color}">{score}</span></div><div style="font-size:11px;color:#6B7280">{provenance}</div></td>'
+            '<td><span style="color:{band_color};font-weight:600">{band}</span><div style="font-size:11px;color:#6B7280">Reported score band, not verified endpoint severity</div></td>'
             '<td>{running}</td><td title="{path}">{host}</td><td>{source}</td><td>{age}</td></tr>'.format(
                 tool=_html.escape(e.get('tool_name', '')),
                 cat=_html.escape(e.get('tool_category', '').replace('_', ' ').title()),
                 gov_bg=gov_color, gov_label=_html.escape(gov_label), controls=controls,
-                pct=min(100, max(0, score)), band_color=band_color,
-                score=score, band=_html.escape(band),
+                meter=(f'<div style="width:60px;height:8px;background:#F3F4F6;border-radius:4px;overflow:hidden"><div style="width:{score}%;height:100%;background:{band_color}"></div></div>' if valid_score else ''),
+                band_color=band_color,
+                score=score if valid_score else 'Unknown', band=_html.escape(band),
+                provenance=_html.escape(provenance_label),
                 running=running_html,
                 path=_html.escape(e.get('install_path', '')[:80], quote=True),
                 host=_html.escape(e.get('hostname', '')),
                 source=_html.escape(e.get('source', '').replace('_', ' ').title()),
-                age=_age(e.get('last_seen', 0)),
+                age=age,
             )
         )
     return ''.join(rows)
@@ -8551,9 +8610,10 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
   <div id="endpoint-ai-section" style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:8px">
     <div>
       <div class="sec-hdr" style="margin:0;padding:0;display:flex;align-items:center;gap:10px">Endpoint AI Inventory
-    <a href="/api/fleet/ai-inventory/csv" download onclick="this.search=window.location.search" style="font-size:12px;color:#16A34A;text-decoration:none;border:1px solid #238636;border-radius:4px;padding:3px 10px;font-weight:400;margin-left:auto">&#8659; Export CSV</a>
+    <a href="/api/fleet/ai-inventory/csv" download onclick="this.search=window.location.search" title="Scores and bands are agent-reported heuristics, not endpoint assessments" style="font-size:12px;color:#16A34A;text-decoration:none;border:1px solid #238636;border-radius:4px;padding:3px 10px;font-weight:400;margin-left:auto">&#8659; Export CSV</a>
   </div>
-      <div style="font-size:12px;color:#6B7280;margin-top:4px">AI tools discovered on enrolled endpoints with governance categorization and GxP risk scoring</div>
+      <div style="font-size:12px;color:#6B7280;margin-top:4px">Agent-reported inventory and category-based priors or operator-configured heuristics, not trusted control attestations. Endpoint assessment: Not assessed. Counts represent tool entries, not distinct endpoints, across the full selected scope.</div>
+      <div style="font-size:12px;color:#6B7280;margin-top:4px">Existing scores such as 80 can remain unchanged; legacy provenance may be unavailable. Approval does not prove PHI is safe or controls are effective.</div>
     </div>
   </div>
 
@@ -8563,24 +8623,25 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
     <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:13px 15px"><div style="font-size:23px;font-weight:700;color:#F59E0B">{_ai_tolerated}</div><div style="font-size:11px;color:#6B7280;text-transform:uppercase;letter-spacing:.06em;margin-top:3px">Tolerated</div></div>
     <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:13px 15px"><div style="font-size:23px;font-weight:700;color:#DC2626">{_ai_shadow}</div><div style="font-size:11px;color:#6B7280;text-transform:uppercase;letter-spacing:.06em;margin-top:3px">Shadow</div></div>
     <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:13px 15px"><div style="font-size:23px;font-weight:700;color:#991B1B">{_ai_restricted}</div><div style="font-size:11px;color:#6B7280;text-transform:uppercase;letter-spacing:.06em;margin-top:3px">Restricted</div></div>
-    <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:13px 15px"><div style="font-size:23px;font-weight:700;color:#4F46E5">{_ai_running}</div><div style="font-size:11px;color:#6B7280;text-transform:uppercase;letter-spacing:.06em;margin-top:3px">Currently Running</div></div>
+    <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:13px 15px"><div style="font-size:23px;font-weight:700;color:#4F46E5">{_ai_running}</div><div style="font-size:11px;color:#6B7280;text-transform:uppercase;letter-spacing:.06em;margin-top:3px">Entries last reported running</div></div>
   </div>
 
   <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin-bottom:18px">
-    <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:10px 14px"><div style="font-size:18px;font-weight:700;color:#991B1B">{_ai_critical}</div><div style="font-size:11px;color:#6B7280;text-transform:uppercase;letter-spacing:.06em">Critical Risk</div></div>
-    <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:10px 14px"><div style="font-size:18px;font-weight:700;color:#DC2626">{_ai_high}</div><div style="font-size:11px;color:#6B7280;text-transform:uppercase;letter-spacing:.06em">High Risk</div></div>
-    <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:10px 14px"><div style="font-size:18px;font-weight:700;color:#F59E0B">{_ai_medium}</div><div style="font-size:11px;color:#6B7280;text-transform:uppercase;letter-spacing:.06em">Medium Risk</div></div>
-    <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:10px 14px"><div style="font-size:18px;font-weight:700;color:#16A34A">{_ai_low}</div><div style="font-size:11px;color:#6B7280;text-transform:uppercase;letter-spacing:.06em">Low Risk</div></div>
+    <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:10px 14px"><div style="font-size:18px;font-weight:700;color:#991B1B">{_ai_critical}</div><div style="font-size:11px;color:#6B7280;text-transform:uppercase;letter-spacing:.06em">Reported critical score band</div></div>
+    <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:10px 14px"><div style="font-size:18px;font-weight:700;color:#DC2626">{_ai_high}</div><div style="font-size:11px;color:#6B7280;text-transform:uppercase;letter-spacing:.06em">Reported high score band</div></div>
+    <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:10px 14px"><div style="font-size:18px;font-weight:700;color:#F59E0B">{_ai_medium}</div><div style="font-size:11px;color:#6B7280;text-transform:uppercase;letter-spacing:.06em">Reported medium score band</div></div>
+    <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:10px 14px"><div style="font-size:18px;font-weight:700;color:#16A34A">{_ai_low}</div><div style="font-size:11px;color:#6B7280;text-transform:uppercase;letter-spacing:.06em">Reported low score band</div></div>
   </div>
 
-  <div class="sec-hdr" style="margin-bottom:8px">Discovered Tools <span style="font-size:11px;font-weight:500;color:#9CA3AF">Sorted by risk score (highest first)</span></div>
+    <div class="sec-hdr" style="margin-bottom:8px">Discovered Tools <span style="font-size:11px;font-weight:500;color:#9CA3AF">Sorted by reported heuristic score (highest first)</span></div>
   <div style="overflow-x:auto">
     <table class="dev-table" style="min-width:900px">
-      <thead><tr><th>Tool</th><th>Category</th><th>Governance</th><th>Risk Score</th><th>Risk Band</th><th>Running</th><th>Endpoint</th><th>Source</th><th>Last Seen</th></tr></thead>
+      <thead><tr><th>Tool</th><th>Category</th><th>Governance</th><th>Reported heuristic score</th><th>Reported score band</th><th>Last reported running</th><th>Endpoint</th><th>Source</th><th>Last Seen</th></tr></thead>
       <tbody>{_build_endpoint_ai_rows(ai_inventory, ts_now, current_user_role in ('admin', 'customer_admin', 'super_admin'))}</tbody>
     </table>
   </div>
   <p style="font-size:12px;color:#6B7280">Governance policies apply to the exact tool name across this client organization. Restricted is a classification, not an execution block. Risk scores remain agent-reported.</p>
+  <p style="font-size:12px;color:#6B7280">Running counts reflect stored last reports, including stale entries, not real-time activity. Row freshness uses server time: reports older than 900 seconds show Unknown (stale); missing, invalid, or future report times show Unknown.</p>
   {governance_audit_html}
    </div>
 

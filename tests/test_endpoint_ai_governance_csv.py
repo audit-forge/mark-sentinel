@@ -116,7 +116,8 @@ def test_effective_governance_exported_from_real_store(export, tmp_path):
     add_tool(store, device='b1', org='org-b')
     add_tool(store, device='u1', org='', name='Unassigned tool')
     store.upsert_endpoint_ai_inventory('a1', 'a1', [
-        {'tool_name': f'Tool {i}', 'governance_status': 'tolerated'}
+        {'tool_name': f'Tool {i}', 'governance_status': 'tolerated',
+         'risk_score': 0, 'risk_band': 'LOW'}
         for i in range(600)])
     store.set_endpoint_ai_governance(row['id'], 'restricted', changed_by='operator',
                                     actor_role='admin', client_org_id='org-a')

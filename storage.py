@@ -500,6 +500,7 @@ class AgentStore:
                     risk_score          INTEGER NOT NULL DEFAULT 0,
                     risk_band           TEXT NOT NULL DEFAULT '',
                     risk_dimensions_json TEXT NOT NULL DEFAULT '{}',
+                    risk_provenance_json TEXT,
                     first_seen          INTEGER NOT NULL,
                     last_seen           INTEGER NOT NULL,
                     UNIQUE(device_id, tool_name)
@@ -644,6 +645,10 @@ class AgentStore:
 
             """)
             # Migrations
+            ai_cols = {r[1] for r in conn.execute("PRAGMA table_info(endpoint_ai_inventory)")}
+            if 'risk_provenance_json' not in ai_cols:
+                conn.execute("ALTER TABLE endpoint_ai_inventory ADD COLUMN risk_provenance_json TEXT")
+
             cols = {r[1] for r in conn.execute("PRAGMA table_info(devices)")}
             if 'ip_address' not in cols:
                 conn.execute("ALTER TABLE devices ADD COLUMN ip_address TEXT NOT NULL DEFAULT ''")
@@ -1358,11 +1363,13 @@ class AgentStore:
                 tool_name = e['tool_name']
                 seen_names.add(tool_name)
                 dims_json = json.dumps(e.get('risk_dimensions', {}))
+                provenance_json = (json.dumps(e['risk_provenance'])
+                                   if 'risk_provenance' in e else None)
                 conn.execute("""INSERT INTO endpoint_ai_inventory
                     (device_id, hostname, tool_name, tool_category, governance_status,
                      install_path, source, running, risk_score, risk_band,
-                     risk_dimensions_json, first_seen, last_seen)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     risk_dimensions_json, risk_provenance_json, first_seen, last_seen)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(device_id, tool_name) DO UPDATE SET
                         hostname=excluded.hostname,
                         tool_category=excluded.tool_category,
@@ -1373,13 +1380,14 @@ class AgentStore:
                         risk_score=excluded.risk_score,
                         risk_band=excluded.risk_band,
                         risk_dimensions_json=excluded.risk_dimensions_json,
+                        risk_provenance_json=excluded.risk_provenance_json,
                         last_seen=excluded.last_seen""",
                     (device_id, hostname, tool_name,
                      e.get('tool_category', ''), e.get('governance_status', 'shadow'),
                      e.get('install_path', ''), e.get('source', ''),
                      1 if e.get('running') else 0,
-                     e.get('risk_score', 0), e.get('risk_band', ''),
-                     dims_json, now, now))
+                      e['risk_score'], e.get('risk_band', ''),
+                     dims_json, provenance_json, now, now))
             # Mark tools not in this snapshot as not running
             if seen_names:
                 placeholders = ','.join('?' * len(seen_names))
@@ -1501,7 +1509,7 @@ class AgentStore:
                           e.governance_status AS reported_governance_status,
                           o.governance_status AS governance_override,
                           e.install_path, e.source, e.running,
-                          e.risk_score, e.risk_band, e.risk_dimensions_json,
+                          e.risk_score, e.risk_band, e.risk_dimensions_json, e.risk_provenance_json,
                           e.first_seen, e.last_seen,
                           d.client_org_id, d.platform
                    FROM endpoint_ai_inventory e

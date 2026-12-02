@@ -68,23 +68,33 @@ class TestRiskScoring:
         assert dims['change_control'] == 20
         assert score == 80
 
-    def test_sanctioned_reduces_risk(self):
+    def test_sanctioned_does_not_prove_controls(self):
         shadow_score, _ = score_gxp_risk('coding_assistant', SHADOW)
         sanctioned_score, _ = score_gxp_risk('coding_assistant', SANCTIONED)
-        assert sanctioned_score < shadow_score
-        assert sanctioned_score == 65
+        assert sanctioned_score == shadow_score == 80
 
-    def test_restricted_increases_risk(self):
+    def test_restricted_is_separate_from_control_score(self):
         shadow_score, _ = score_gxp_risk('coding_assistant', SHADOW)
         restricted_score, _ = score_gxp_risk('coding_assistant', RESTRICTED)
-        assert restricted_score > shadow_score
-        assert restricted_score == 90
+        assert restricted_score == shadow_score == 80
 
-    def test_score_clamped_to_100(self):
-        score, _ = score_gxp_risk('saas_ai', RESTRICTED)
-        assert score <= 100
+    def test_original_category_priors_are_preserved(self):
+        scores = {
+            category: score_gxp_risk(category, SHADOW)[0]
+            for category in ('coding_assistant', 'local_llm', 'saas_ai',
+                             'image_gen', 'transcription', 'mcp')
+        }
+        assert scores == {'coding_assistant': 80, 'local_llm': 80,
+                          'saas_ai': 80, 'image_gen': 75, 'transcription': 80, 'mcp': 85}
 
-    def test_score_clamped_to_0(self):
+    def test_all_max_dimensions_total_100(self):
+        score, dims = score_gxp_risk('saas_ai', RESTRICTED, {
+            'gxp_risk_overrides': {dim: {'saas_ai': 20} for dim in (
+                'data_sensitivity', 'validation_status', 'regulatory_impact',
+                'human_oversight', 'change_control')}})
+        assert score == sum(dims.values()) == 100
+
+    def test_explicit_zero_dimensions_total_0(self):
         score, _ = score_gxp_risk('coding_assistant', SANCTIONED, {
             'gxp_risk_overrides': {
                 'data_sensitivity': {'coding_assistant': 0},

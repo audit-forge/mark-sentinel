@@ -1612,8 +1612,8 @@ def run_endpoint_inventory_cycle(config: dict) -> bool:
     """Discover installed and running AI tools, categorize, score, and report.
 
     Tier 1 capability: endpoint-based shadow AI inventory with governance
-    categorization (Sanctioned / Shadow / Tolerated / Restricted) and GxP-specific
-    risk scoring across five dimensions.
+    categorization (Sanctioned / Shadow / Tolerated / Restricted) and heuristic
+    control scoring across five dimensions, not measured endpoint GxP risk.
     """
     device_id = _device_id()
     hostname  = os.environ.get('SENTINEL_HOSTNAME', '').strip() or socket.gethostname()
@@ -2053,10 +2053,15 @@ def main() -> None:
                 entries = inventory.build_inventory_snapshot(
                     {'sanctioned_ai_tools': ['Runtime Fixture']})
                 expected = dict(tool, running=True, governance_status='sanctioned',
-                                risk_score=65, risk_band='HIGH', risk_dimensions={
+                                risk_score=80, risk_band='CRITICAL', risk_dimensions={
                                     'data_sensitivity': 15, 'validation_status': 20,
                                     'regulatory_impact': 15, 'human_oversight': 10,
-                                    'change_control': 20})
+                                    'change_control': 20}, risk_provenance={
+                                    'model_version': 'category_baseline_v2',
+                                    'basis': 'category_heuristic',
+                                    'source': 'category_baseline',
+                                    'confidence': 'unverified',
+                                    'configured_dimensions': {}})
                 if entries != [expected]:
                     raise RuntimeError('unexpected inventory fixture snapshot')
                 inventory.discover_installed_ai_tools = lambda: []
