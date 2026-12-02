@@ -210,14 +210,14 @@ class TestStorageEndpointAIInventory:
                 'risk_dimensions': {'data_sensitivity': 15},
             },
         ]
-        store.upsert_endpoint_ai_inventory('dev1', 'host1', entries)
+        store.upsert_endpoint_ai_inventory('dev1', 'host1', entries[::-1])
         rows = store.list_endpoint_ai_inventory()
         assert len(rows) == 2
-        # Sorted by risk_score DESC
-        assert rows[0]['tool_name'] == 'Ollama'
-        assert rows[0]['risk_score'] == 80
-        assert rows[1]['tool_name'] == 'Claude Code'
-        assert rows[1]['risk_score'] == 65
+        # Names break timestamp ties, not score-sorted insertion IDs.
+        assert rows[0]['tool_name'] == 'Claude Code'
+        assert rows[0]['risk_score'] == 65
+        assert rows[1]['tool_name'] == 'Ollama'
+        assert rows[1]['risk_score'] == 80
 
     def test_upsert_updates_existing(self, tmp_path):
         store = self._store(tmp_path)
@@ -285,8 +285,10 @@ class TestStorageEndpointAIInventory:
         assert summary['by_governance']['sanctioned'] == 1
         assert summary['by_governance']['shadow'] == 1
         assert summary['by_governance']['restricted'] == 1
-        assert summary['by_risk_band']['CRITICAL'] == 2
-        assert summary['by_risk_band']['HIGH'] == 1
+        assert summary['by_risk_band'] == {
+            'CRITICAL': 0, 'HIGH': 0, 'MEDIUM': 0, 'LOW': 0, 'NotAssessed': 3}
+        assert summary['by_reported_risk_band']['CRITICAL'] == 2
+        assert summary['by_reported_risk_band']['HIGH'] == 1
 
     def test_delete_device_cascades(self, tmp_path):
         store = self._store(tmp_path)

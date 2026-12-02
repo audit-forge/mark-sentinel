@@ -55,19 +55,19 @@ def test_http_roundtrip_rejection_scope_and_legacy_clear(dashboard, monkeypatch)
     legacy = entry()
     del legacy['risk_provenance']
     assert post(legacy).status == 200
-    assert get(org_a)[0]['risk_provenance_json'] is None
+    assert get(org_a)[0]['reported_risk_provenance_json'] is None
     baseline = entry()
     assert post(baseline).status == 200
     assert post(baseline, 'device-b').status == 200
     row, = get(org_a)
     assert row['device_id'] == 'device-a'
-    assert json.loads(row['risk_provenance_json']) == baseline['risk_provenance']
+    assert json.loads(row['reported_risk_provenance_json']) == baseline['risk_provenance']
     assert get(org_b)[0]['device_id'] == 'device-b'
 
     fallback = entry()
     fallback['risk_provenance']['source'] = 'invalid_operator_configuration'
     assert post(fallback).status == 200
-    assert json.loads(get(org_a)[0]['risk_provenance_json']) == fallback['risk_provenance']
+    assert json.loads(get(org_a)[0]['reported_risk_provenance_json']) == fallback['risk_provenance']
     for changes in ({'configured_dimensions': {'change_control': 20}},
                     {'confidence': 'verified'}, {'error': '<script>private</script>'}):
         bad = copy.deepcopy(fallback)
@@ -81,8 +81,9 @@ def test_http_roundtrip_rejection_scope_and_legacy_clear(dashboard, monkeypatch)
         source='operator_configured', configured_dimensions={'validation_status': 0})
     assert post(configured).status == 200
     row, = get(org_a)
-    assert json.loads(row['risk_provenance_json']) == configured['risk_provenance']
-    assert row['risk_score'] == 60 and row['risk_band'] == 'HIGH'
+    assert json.loads(row['reported_risk_provenance_json']) == configured['risk_provenance']
+    assert row['risk_score'] is None and row['risk_band'] is None
+    assert row['reported_risk_score'] == 60 and row['reported_risk_band'] == 'HIGH'
 
     invalid = [None, [], 'verified', {},
                dict(baseline['risk_provenance'], confidence='verified'),
@@ -112,9 +113,9 @@ def test_http_roundtrip_rejection_scope_and_legacy_clear(dashboard, monkeypatch)
     assert post(legacy).status == 200
     updated, = get(org_a)
     assert updated['id'] == row['id']
-    assert updated['risk_provenance_json'] is None
-    assert updated['risk_score'] == 80
-    assert json.loads(get(org_b)[0]['risk_provenance_json']) == baseline['risk_provenance']
+    assert updated['reported_risk_provenance_json'] is None
+    assert updated['risk_score'] is None and updated['reported_risk_score'] == 80
+    assert json.loads(get(org_b)[0]['reported_risk_provenance_json']) == baseline['risk_provenance']
 
 
 def test_http_legacy_requires_explicit_integer_score_and_valid_band(dashboard):
@@ -139,7 +140,8 @@ def test_http_legacy_requires_explicit_integer_score_and_valid_band(dashboard):
     assert row['risk_score'] == 0 and row['risk_band'] == 'LOW'
     assert row['risk_provenance_json'] is None
     rendered = server._build_endpoint_ai_rows([row], int(time.time()))
-    assert '>0</span>' in rendered and '>LOW</span>' in rendered
+    assert rendered.count('>Not Assessed</span>') == 2
+    assert 'Historical reported heuristic: 0 (LOW)' in rendered
     assert 'Agent-reported: provenance unavailable' in rendered
 
 
@@ -166,7 +168,7 @@ def test_migration_is_additive_idempotent_and_preserves_every_legacy_field(tmp_p
 def test_invalid_scores_are_unknown_not_zero_or_low(score):
     row = dict(tool_name='<script>tool</script>', risk_score=score, risk_band='LOW')
     rendered = server._build_endpoint_ai_rows([row], 1)
-    assert rendered.count('Unknown') >= 2
+    assert rendered.count('>Not Assessed</span>') == 2
     assert 'LOW' not in rendered and 'width:0%' not in rendered
     assert '>0</span>' not in rendered
     assert '<script>tool</script>' not in rendered
@@ -177,7 +179,7 @@ def test_invalid_scores_are_unknown_not_zero_or_low(score):
 
 def test_absent_score_is_unknown():
     rendered = server._build_endpoint_ai_rows([{'tool_name': 'Legacy'}], 1)
-    assert rendered.count('Unknown') >= 2
+    assert rendered.count('>Not Assessed</span>') == 2
     assert '>0</span>' not in rendered and 'LOW' not in rendered
 
 
@@ -190,7 +192,8 @@ def test_unavailable_metadata_is_not_assessment_or_raw_json(provenance):
     rendered = server._build_endpoint_ai_rows([row], 1)
     assert 'Agent-reported: provenance unavailable' in rendered
     assert 'Endpoint assessment: Not assessed' in rendered
-    assert '>80</span>' in rendered and 'CRITICAL' in rendered
+    assert '>80</span>' not in rendered
+    assert 'Historical reported heuristic: 80 (CRITICAL)' in rendered
     assert '"model_version"' not in rendered and '<script>evil</script>' not in rendered
     assert 'confidence' not in rendered
 
@@ -275,11 +278,11 @@ def test_lookup_freshness_is_read_only_and_uses_server_wallclock(tmp_path, monke
 def test_page_copy_and_csv_hint_preserve_contract():
     page = server._build_fleet_html([])
     endpoint = page.split('id="page-endpoint-ai"', 1)[1].split('id="page-etmf"', 1)[0]
-    for text in ('Reported heuristic score', 'Reported critical score band',
+    for text in ('Endpoint score', 'Endpoint severity',
                  'Endpoint assessment: Not assessed', 'not distinct endpoints',
-                 'Existing scores such as 80 can remain unchanged',
+                 'No substantiated endpoint assessment evidence is available',
                  'Approval does not prove PHI is safe', 'not trusted control attestations',
-                 'Scores and bands are agent-reported heuristics, not endpoint assessments'):
+                 'Endpoint score and severity export as NotAssessed'):
         assert text in endpoint
     assert 'Critical Risk' not in endpoint
     assert 'Currently Running' not in endpoint
