@@ -75,7 +75,9 @@ docker run -d \
   --restart always \
   --label "sentinel.customer=${CUSTOMER_ID}" \
    --read-only \
-   --tmpfs /tmp \
+   --tmpfs /tmp:rw,noexec,nosuid,nodev \
+   --tmpfs /run/arckon-runtime:rw,exec,nosuid,nodev,mode=0700,uid=999,gid=999,size=512m \
+   -e TMPDIR=/run/arckon-runtime \
    --memory 2g --memory-swap 2g \
    --cpus 1.0 \
    -e "SENTINEL_AGENT_TOKEN_FILE=/app/data/agent_token.txt" \
