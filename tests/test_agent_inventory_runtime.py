@@ -61,8 +61,10 @@ def test_inventory_verifier_fails_closed(monkeypatch, failure):
 
 
 @pytest.mark.parametrize('failure', ['import', 'builder', None])
-@pytest.mark.parametrize('entries', [[], [{'tool_name': 'fixture'}]])
+@pytest.mark.parametrize('entries', [[], [{'tool_name': 'Claude Code'}]])
 def test_inventory_cycle_errors_do_not_report_empty_success(monkeypatch, failure, entries):
+    monkeypatch.setattr('connectors.endpoint_technical_evidence.collect_endpoint_technical_evidence',
+                        Mock(return_value={}))
     monkeypatch.setattr(agent, '_device_id', lambda: 'fixture-device')
     monkeypatch.setenv('SENTINEL_HOSTNAME', 'fixture-host')
     report = Mock(return_value=True)

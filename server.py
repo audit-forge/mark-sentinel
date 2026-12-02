@@ -6480,6 +6480,9 @@ load();
         if not isinstance(body, dict):
             self._send(400, b'Invalid JSON body', 'text/plain')
             return
+        if 'technical_assessment' in body:
+            self._send(400, b'Invalid reserved assessment field', 'text/plain')
+            return
         device_id = body.get('device_id')
         hostname  = body.get('hostname')
         if not isinstance(device_id, str) or not isinstance(hostname, str):
@@ -6506,17 +6509,12 @@ load();
         try:
             cust = self._get_agent_customer()
             store = _get_store(cust['id']) if cust else self._store()
-            store.upsert_endpoint_ai_inventory(device_id, hostname, validated)
-            try:
-                store.record_inventory_receipt(
-                    device_id, len(validated),
-                    delivery_status='ok', empty_snapshot=not validated)
-            except Exception as receipt_err:
-                log.warning('inventory_receipts write failed: %s', receipt_err)
+            store.upsert_endpoint_ai_inventory(device_id, hostname, validated,
+                                               record_snapshot=True)
             self._json({'ok': True, 'count': len(validated)})
-        except Exception as e:
-            log.error('Endpoint AI inventory ingest error: %s', e)
-            self._json({'ok': False, 'error': 'internal server error'}, 500)
+        except Exception as error:
+            log.warning('Endpoint AI inventory ingest unavailable (%s)', type(error).__name__)
+            self._json({'ok': False, 'error': 'internal server error'}, 503)
 
     _AI_INV_VALID_GOVS = frozenset(('sanctioned', 'tolerated', 'shadow', 'restricted'))
     _AI_INV_VALID_BANDS = frozenset(('CRITICAL', 'HIGH', 'MEDIUM', 'LOW'))
@@ -6567,12 +6565,19 @@ load();
         non-boolean running, oversized strings, unexpected risk dimensions.
         """
         clean = []
+        seen_names = set()
         for e in entries:
             if not isinstance(e, dict):
+                return None
+            if 'technical_assessment' in e:
                 return None
             tool_name = e.get('tool_name', '')
             if not isinstance(tool_name, str) or not tool_name.strip() or len(tool_name) > 255:
                 return None
+            tool_name = tool_name.strip()
+            if tool_name in seen_names:
+                return None
+            seen_names.add(tool_name)
             gov = e.get('governance_status', 'shadow')
             if not isinstance(gov, str) or gov not in self._AI_INV_VALID_GOVS:
                 return None
@@ -6600,7 +6605,7 @@ load();
                         return None
             # Length-limit string fields
             sanitized = {
-                'tool_name': tool_name.strip()[:255],
+                'tool_name': tool_name,
                 'tool_category': str(e.get('tool_category', ''))[:50],
                 'governance_status': gov,
                 'install_path': str(e.get('install_path', ''))[:1024],
@@ -6611,6 +6616,12 @@ load();
                 'risk_dimensions': dims,
             }
             clean.append(sanitized)
+            if 'technical_evidence' in e:
+                from connectors.endpoint_technical_assessment import validate_technical_evidence
+                try:
+                    sanitized['technical_evidence'] = validate_technical_evidence(e['technical_evidence'])
+                except ValueError:
+                    return None
             if 'risk_provenance' in e:
                 if not self._valid_ai_risk_provenance(e['risk_provenance'], dims, risk_score, band):
                     return None
@@ -6683,15 +6694,20 @@ load();
         offset = max(0, min(offset, 10_000_000))
         try:
             client_org = self._scoped_client_org()
-            rows = self._store().list_endpoint_ai_inventory(client_org_id=client_org,
-                                                             limit=limit, offset=offset)
-            total = self._store().count_endpoint_ai_inventory(client_org_id=client_org)
-            rows = [project_endpoint_ai_risk(row) for row in rows]
+            store = self._store()
+            rows = store.list_endpoint_ai_inventory(client_org_id=client_org,
+                                                     limit=limit, offset=offset)
+            total = store.count_endpoint_ai_inventory(client_org_id=client_org)
+            ts_now = int(time.time())
+            assessments = store.get_endpoint_technical_assessments(
+                inventory_ids=[row['id'] for row in rows], client_org_id=client_org, now=ts_now)
+            rows = [project_endpoint_ai_risk(row, technical_assessment=assessments.get(row['id']),
+                                             ts_now=ts_now) for row in rows]
             self._json({'entries': rows, 'count': len(rows), 'total': total,
                         'limit': limit, 'offset': offset})
-        except Exception as e:
-            log.error('Endpoint AI inventory query error: %s', e)
-            self._json({'error': 'internal server error'}, 500)
+        except Exception:
+            log.warning('Endpoint AI inventory query unavailable')
+            self._json({'error': 'internal server error'}, 503)
 
     def _api_get_fleet_ai_inventory_summary(self):
         """Return scoped governance counts and NotAssessed primary risk counts.
@@ -6704,7 +6720,11 @@ load();
             self._json({'error': 'forbidden'}, 403)
             return
         try:
-            summary = self._store().list_endpoint_ai_inventory_summary(client_org_id=self._scoped_client_org())
+            scope = self._scoped_client_org()
+            store = self._store()
+            summary = dict(store.list_endpoint_ai_inventory_summary(client_org_id=scope))
+            summary['technical_assessment'] = store.get_endpoint_technical_assessment_summary(
+                client_org_id=scope)
             self._json(summary)
         except Exception:
             log.warning('Endpoint AI inventory summary unavailable')
@@ -7088,6 +7108,8 @@ async function moveSelectedDevices(){
     def _serve_fleet(self):
         print('[SENTINEL] _serve_fleet: start', flush=True)
         store = None
+        ai_technical_assessments = None
+        ai_technical_unavailable = False
         try:
             store = self._store()
             org_scope = self._scoped_client_org()
@@ -7115,6 +7137,14 @@ async function moveSelectedDevices(){
             ai_inventory = []
             ai_governance_audit = []
             ai_inventory_summary = {'available': False, 'status': 'Unavailable'}
+        if store is not None and ai_inventory_summary.get('available') is not False:
+            try:
+                ai_technical_assessments = store.get_endpoint_technical_assessments(
+                    inventory_ids=[row['id'] for row in ai_inventory],
+                    client_org_id=org_scope, now=int(time.time()))
+            except Exception:
+                log.warning('Endpoint technical assessments unavailable')
+                ai_technical_unavailable = True
         try:
             user = self._session_user()
             deployment_token = ''
@@ -7149,6 +7179,8 @@ async function moveSelectedDevices(){
                 ai_inventory=ai_inventory,
                 ai_inventory_summary=ai_inventory_summary,
                 ai_governance_audit=ai_governance_audit,
+                ai_technical_assessments=ai_technical_assessments,
+                ai_technical_unavailable=ai_technical_unavailable,
             ).encode('utf-8')
             print(f'[SENTINEL] _serve_fleet: body built {len(body)} bytes', flush=True)
         except Exception as _e:
@@ -7622,8 +7654,41 @@ _BAND_COLORS = {
 
 
 def _build_endpoint_ai_rows(entries: list[dict], ts_now: int,
-                            can_manage_governance: bool = False) -> str:
+                            can_manage_governance: bool = False,
+                            technical_assessments: dict | None = None,
+                            technical_unavailable: bool = False) -> str:
     import html as _html
+    check_labels = {
+        'listener_binding': 'Listener binding',
+        'credential_permissions': 'Credential permissions',
+        'command_approval': 'Command approval',
+    }
+    result_labels = {
+        'wildcard_binding': 'Wildcard TCP binding observed',
+        'non_loopback_binding': 'Non-loopback interface binding observed',
+        'loopback_only': 'Only loopback bindings observed within collection scope',
+        'other_readable_credentials': 'Credential metadata indicates access by other local users',
+        'owner_only_credentials': 'Credential metadata indicates owner-only access',
+        'broad_command_execution': 'Broad command execution permitted by observed policy',
+        'approval_required': 'Command approval required by observed policy',
+        'command_denied': 'Command execution denied by observed policy',
+        'evidence_missing': 'No technical evidence available',
+        'invalid_evidence': 'Technical evidence is invalid',
+        'future_observation': 'Observation time is invalid or in the future',
+        'observation_out_of_order': 'Waiting for an observation newer than the accepted evidence',
+        'stale': 'Observation expired',
+        'scope_mismatch': 'Assessment does not match current organization scope',
+        'snapshot_mismatch': 'Assessment does not match current inventory snapshot',
+        'not_present': 'Tool absent from current snapshot',
+        'not_observed': 'Not observed',
+        'access_denied': 'Collection access denied',
+        'unsupported': 'Collection unsupported',
+        'invalid_configuration': 'Configuration could not be interpreted',
+        'collection_failed': 'Collection failed',
+        'ambiguous_identity': 'Process identity is ambiguous',
+        'incomplete': 'Collection incomplete',
+        'insufficient_context': 'Insufficient collection context',
+    }
     def _age(ts):
         if type(ts) is not int or not 0 < ts <= ts_now:
             return 'Unknown'
@@ -7636,10 +7701,52 @@ def _build_endpoint_ai_rows(entries: list[dict], ts_now: int,
             return f'{secs // 3600}h ago'
         return f'{secs // 86400}d ago'
     if not entries:
-        return '<tr><td colspan="9" class="empty" style="padding:20px;text-align:center;color:#9CA3AF">No endpoint AI tools discovered yet. Enroll agents to begin automatic inventory collection.</td></tr>'
+        return '<tr><td colspan="10" class="empty" style="padding:20px;text-align:center;color:#9CA3AF">No endpoint AI tools discovered yet. Enroll agents to begin automatic inventory collection.</td></tr>'
     rows = []
     for e in entries:
-        e = project_endpoint_ai_risk(e)
+        e = project_endpoint_ai_risk(
+            e, technical_assessment=(technical_assessments or {}).get(e.get('id')), ts_now=ts_now)
+        technical = e['technical_assessment']
+        if technical_unavailable:
+            technical_html = '<span style="color:#6B7280">Unavailable</span>'
+        else:
+            details = ''.join(
+                '<div>' + _html.escape(check_labels.get(result['check_id'], result['check_id'])
+                                      + ': ' + result['status'] + ' - '
+                                      + result_labels.get(result['code'], result['code'])) + '</div>'
+                for result in technical['results'])
+            reference = technical.get('evidence_reference')
+            if (type(reference) is dict
+                    and all(type(reference.get(key)) is int
+                            and 1 <= reference[key] <= 2**63 - 1
+                            for key in ('snapshot_id', 'assessment_id'))
+                    and type(reference.get('received_at')) is int
+                    and 1 <= reference['received_at'] <= min(ts_now + 60, 253402300799)
+                    and technical['status'] in ('FindingsObserved', 'NoFindingsObserved', 'Partial', 'Stale')):
+                accepted = datetime.fromtimestamp(reference['received_at'], timezone.utc).strftime('%H:%M UTC')
+                details += (f"<div>Server record: snapshot #{reference['snapshot_id']} / "
+                            f"assessment #{reference['assessment_id']}; accepted {accepted}</div>")
+            expiry = technical['expires_at']
+            expiry_label = (datetime.fromtimestamp(expiry, timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+                            if type(expiry) is int and 0 <= expiry <= 253402300799 else 'Unknown')
+            technical_html = (
+                '<div>Technical findings only</div>'
+                '<div>Automated &middot; agent-reported, not independently attested</div>'
+                '<div>' + technical['status']
+                + (f"; {technical['score']} points ({technical['band']})"
+                   if technical['score'] is not None else '; no current score')
+                + '</div>'
+                + ('<div>No adverse findings in the three observed checks; not an overall safety result</div>'
+                   if technical['status'] == 'NoFindingsObserved' else '')
+                + f"<div>Coverage: {technical['coverage']['evaluated']}/3 scoped checks</div>"
+                + '<div>Last observation: ' + _age(technical['observed_at'])
+                + '; assessed: ' + _age(technical['assessed_at'])
+                + '; expires: ' + expiry_label + '</div>'
+                + '<details><summary>Technical findings and limitations</summary>'
+                + '<div>' + technical['model_version'] + '; automated, not human-reviewed.</div>'
+                + details + ''.join('<div>' + _html.escape(text) + '</div>'
+                                    for text in technical['limitations']) + '</details>')
+        technical_html = '<div style="color:#6B7280">' + technical_html + '</div>'
         gov = e.get('governance_status', 'shadow')
         gov_color, gov_label = _GOV_COLORS.get(gov, ('#6B7280', gov.title()))
         score = e.get('reported_risk_score')
@@ -7698,11 +7805,12 @@ def _build_endpoint_ai_rows(entries: list[dict], ts_now: int,
             '<td><span style="background:{gov_bg};color:#fff;border-radius:10px;padding:2px 10px;font-size:11px;font-weight:600">{gov_label}</span>{controls}</td>'
             '<td><span style="color:#6B7280">Not Assessed</span>{reported_context}</td>'
             '<td><span style="color:#6B7280">Not Assessed</span></td>'
-            '<td>{running}</td><td title="{path}">{host}</td><td>{source}</td><td>{age}</td></tr>'.format(
+            '<td>{technical}</td><td>{running}</td><td title="{path}">{host}</td><td>{source}</td><td>{age}</td></tr>'.format(
                 tool=_html.escape(e.get('tool_name', '')),
                 cat=_html.escape(e.get('tool_category', '').replace('_', ' ').title()),
                 gov_bg=gov_color, gov_label=_html.escape(gov_label), controls=controls,
                 reported_context=reported_context,
+                technical=technical_html,
                 running=running_html,
                 path=_html.escape(e.get('install_path', '')[:80], quote=True),
                 host=_html.escape(e.get('hostname', '')),
@@ -8106,7 +8214,10 @@ def _build_fleet_html(devices: list[dict], shadow: list[dict] | None = None,
                        store=None,
                        ai_inventory: list[dict] | None = None,
                        ai_inventory_summary: dict | None = None,
-                       ai_governance_audit: list[dict] | None = None) -> str:
+                       ai_governance_audit: list[dict] | None = None,
+                       ai_technical_assessments: dict | None = None,
+                       ai_technical_unavailable: bool = False,
+                       client_org_id: str | None = None) -> str:
     shadow = shadow or []
     mcp    = mcp    or []
     network_assets = network_assets or []
@@ -8149,10 +8260,13 @@ def _build_fleet_html(devices: list[dict], shadow: list[dict] | None = None,
     _ai_banner = ('<p role="status" style="color:#6B7280">Endpoint AI inventory Unavailable. '
                   'Counts and observations could not be loaded; this is not an empty inventory '
                   'or evidence of safety.</p>' if _ai_unavailable else '')
-    _ai_rows = ('<tr><td colspan="9" style="color:#6B7280">Unavailable: endpoint AI observations '
+    if ai_technical_unavailable:
+        _ai_banner += '<p role="status">Technical assessment Unavailable. Inventory remains available; no current technical score can be shown.</p>'
+    _ai_rows = ('<tr><td colspan="10" style="color:#6B7280">Unavailable: endpoint AI observations '
                 'could not be loaded.</td></tr>' if _ai_unavailable else
                 _build_endpoint_ai_rows(ai_inventory, ts_now,
-                                        current_user_role in ('admin', 'customer_admin', 'super_admin')))
+                                        current_user_role in ('admin', 'customer_admin', 'super_admin'),
+                                        ai_technical_assessments, ai_technical_unavailable))
 
     def _age(ts: int | None) -> str:
         if not ts:
@@ -8625,10 +8739,10 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
   <div id="endpoint-ai-section" style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:8px">
     <div>
       <div class="sec-hdr" style="margin:0;padding:0;display:flex;align-items:center;gap:10px">Endpoint AI Inventory
-    <a href="/api/fleet/ai-inventory/csv" download onclick="this.search=window.location.search" title="Endpoint score and severity export as NotAssessed until substantiated assessment evidence is available" style="font-size:12px;color:#16A34A;text-decoration:none;border:1px solid #238636;border-radius:4px;padding:3px 10px;font-weight:400;margin-left:auto">&#8659; Export CSV</a>
+    <a href="/api/fleet/ai-inventory/csv" download onclick="this.search=window.location.search" title="Endpoint score and severity export as NotAssessed; technical findings are not exported" style="font-size:12px;color:#16A34A;text-decoration:none;border:1px solid #238636;border-radius:4px;padding:3px 10px;font-weight:400;margin-left:auto">&#8659; Export CSV</a>
   </div>
       <div style="font-size:12px;color:#6B7280;margin-top:4px">Agent-reported inventory and category-based priors or operator-configured heuristics, not trusted control attestations. Endpoint assessment: Not assessed. Counts represent tool entries, not distinct endpoints, across the full selected scope.</div>
-      <div style="font-size:12px;color:#6B7280;margin-top:4px">No substantiated endpoint assessment evidence is available. Historical reported heuristics are unverified context only; legacy provenance may be unavailable. Approval does not prove PHI is safe or controls are effective.</div>
+      <div style="font-size:12px;color:#6B7280;margin-top:4px">No substantiated endpoint assessment evidence is available for overall risk. Separate automated technical findings cover only three scoped checks, not overall health. NoFindingsObserved does not mean the endpoint is healthy. Historical reported heuristics are unverified context only; legacy provenance may be unavailable. Approval does not prove PHI is safe or controls are effective.</div>
     </div>
   </div>
 
@@ -8649,7 +8763,7 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
     <div class="sec-hdr" style="margin-bottom:8px">Discovered Tools <span style="font-size:11px;font-weight:500;color:#9CA3AF">Sorted by latest reported observation</span></div>
   <div style="overflow-x:auto">
     <table class="dev-table" style="min-width:900px">
-      <thead><tr><th>Tool</th><th>Category</th><th>Governance</th><th>Endpoint score</th><th>Endpoint severity</th><th>Last reported running</th><th>Endpoint</th><th>Source</th><th>Last Seen</th></tr></thead>
+      <thead><tr><th>Tool</th><th>Category</th><th>Governance</th><th>Endpoint score</th><th>Endpoint severity</th><th>Technical assessment</th><th>Last reported running</th><th>Endpoint</th><th>Source</th><th>Last Seen</th></tr></thead>
       <tbody>{_ai_rows}</tbody>
     </table>
   </div>

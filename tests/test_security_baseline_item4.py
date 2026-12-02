@@ -223,7 +223,12 @@ def test_storage_sinks_do_not_interpolate_user_input_into_sql():
         window = _window(source, lineno, before=0, after=25)
         # f-strings are only allowed when the interpolated tokens are structural
         # (placeholder sequences / fixed clauses), not user values.
-        assert '{ph}' in window or '{org_clause}' in window, (lineno, window)
+        if '{placeholders}' in window:
+            assert 'WHERE device_id=? AND tool_name IN ({placeholders})' in window
+            assert '(device_id, *seen_names)' in window
+            assert "placeholders = ','.join('?' * len(seen_names))" in source
+        else:
+            assert '{ph}' in window or '{org_clause}' in window, (lineno, window)
 
 
 # ── AI-SUPPLY-004 ────────────────────────────────────────────────────────────

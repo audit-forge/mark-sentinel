@@ -56,7 +56,7 @@ def test_http_inventory_contract_never_trusts_reported_risk(dashboard, inventory
         'count': 1, 'total': 1, 'limit': 200, 'offset': 0}
     row, = payload['entries']
     assert row['assessment_status'] == 'NotAssessed'
-    assert set(row) == set(before) | {'reported_' + key for key in RISK_FIELDS} | {'assessment_status'}
+    assert set(row) == set(before) | {'reported_' + key for key in RISK_FIELDS} | {'assessment_status', 'technical_assessment'}
     for key in RISK_FIELDS:
         assert row[key] is None
         assert row['reported_' + key] == before[key]

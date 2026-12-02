@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.0.90 - 2026-12-02
+
+### Automatic Endpoint Technical Assessment
+- Collect bounded, read-only listener binding, credential permission metadata, and supported command-approval observations during the normal agent inventory cycle.
+- Evaluate versioned technical finding rules on the server, with explicit coverage, unknown checks, 15-minute expiry, and agent-reported source limitations. Preserve primary overall risk as NotAssessed.
+- Persist snapshots and assessments atomically with tenant/org isolation, replay protection, bounded history, and additive migration. Expose separate technical findings in API and UI without changing the CSV contract.
+- Gate signed Linux, macOS, and Windows artifacts with a synthetic technical runtime self-test. Native Windows collection remains unsupported; macOS ACL protection remains unknown.
+- Local verification: 3,558 tests passed, Ruff and dependency consistency passed; independent Claude Opus and DeepSeek reviews found no remaining blockers.
+
 ## 1.0.89 - 2026-12-02
 
 ### Unassessed Endpoint Risk

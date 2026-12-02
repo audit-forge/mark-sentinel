@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify packaged AI session and endpoint inventory runtimes outside the checkout."""
+"""Verify packaged session, inventory and technical runtimes outside the checkout."""
 from __future__ import annotations
 
 import argparse
@@ -26,9 +26,10 @@ def main() -> int:
             raise RuntimeError(f'packaged agent not found: {agent}')
 
         env = os.environ.copy()
-        for name in ('PYTHONPATH', 'PYTHONHOME'):
+        for name in ('PYTHONPATH', 'PYTHONHOME', 'HOME'):
             env.pop(name, None)
-        for flag in ('--verify-ai-session-runtime', '--verify-endpoint-inventory-runtime'):
+        for flag in ('--verify-ai-session-runtime', '--verify-endpoint-inventory-runtime',
+                     '--verify-endpoint-technical-runtime'):
             result = subprocess.run(
                 [str(agent), flag],
                 cwd=root,

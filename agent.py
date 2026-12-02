@@ -1625,6 +1625,21 @@ def run_endpoint_inventory_cycle(config: dict) -> bool:
         log.warning('Endpoint AI inventory scan error (non-fatal): %s', e)
         return False
 
+    try:
+        from connectors.endpoint_technical_evidence import collect_endpoint_technical_evidence
+        from connectors.endpoint_technical_assessment import validate_technical_evidence
+        observations = collect_endpoint_technical_evidence(entries, observed_at=int(time.time()))
+        supported = ('Ollama', 'OpenCode', 'Claude Code', 'OpenAI Codex', 'llama.cpp')
+        if type(observations) is not dict:
+            raise ValueError('Invalid technical evidence')
+        evidence = {name: validate_technical_evidence(value)
+                    for name, value in observations.items() if name in supported}
+        entries = [dict(entry, technical_evidence=evidence[entry['tool_name']])
+                   if entry.get('tool_name') in evidence else entry for entry in entries]
+    except Exception:
+        # Optional diagnostics must not block inventory; missing facts stay unknown.
+        log.warning('Endpoint technical evidence unavailable (non-fatal)')
+
     if not entries:
         log.info('Endpoint AI inventory: no AI tools detected')
         # Still report an empty snapshot so the server marks tools as not running.
@@ -2033,11 +2048,102 @@ def main() -> None:
                     help=argparse.SUPPRESS)
     ap.add_argument('--verify-endpoint-inventory-runtime', action='store_true',
                     help=argparse.SUPPRESS)
+    ap.add_argument('--verify-endpoint-technical-runtime', action='store_true',
+                    help=argparse.SUPPRESS)
     ap.add_argument('--install-service',   action='store_true',
                     help='Install as a background launchd service (macOS) or systemd unit (Linux)')
     ap.add_argument('--uninstall-service', action='store_true',
                     help='Remove the installed background service')
     args = ap.parse_args()
+
+    if args.verify_endpoint_technical_runtime:
+        patches = []
+
+        def replace(obj, name, value):
+            patches.append((obj, name, getattr(obj, name)))
+            setattr(obj, name, value)
+
+        try:
+            from types import SimpleNamespace
+            from connectors import endpoint_technical_evidence as collector
+            from connectors import endpoint_technical_assessment as engine
+            observed_at = 1000
+            executable = 'opencode.exe' if os.name == 'nt' else 'opencode'
+            process = SimpleNamespace(
+                pid=7, info={'name': 'opencode'},
+                as_dict=lambda **kw: {'pid': 7, 'name': executable,
+                                     'exe': '/fixture/' + executable, 'create_time': 900,
+                                     'uids': (1000, 1000, 1000)},
+                net_connections=lambda **kw: [SimpleNamespace(
+                    status=collector.psutil.CONN_LISTEN, laddr=('0.0.0.0', 1234))])
+            replace(collector, '_current_context', lambda: (1000, '/fixture'))
+            replace(collector, '_owner_home', lambda uid: '/fixture')
+            replace(collector.psutil, 'process_iter', lambda **kw: [process])
+            replace(collector.psutil, 'Process', lambda pid: process)
+
+            def missing_file(*args, **kwargs):
+                raise FileNotFoundError
+
+            replace(collector, '_open_metadata', missing_file)
+            entry = {'tool_name': 'OpenCode', 'risk_score': 80, 'risk_band': 'CRITICAL'}
+            facts = collector.collect_endpoint_technical_evidence([entry], observed_at=observed_at)
+            partial = engine.evaluate_technical_evidence(
+                facts['OpenCode'], received_at=observed_at, now=observed_at)
+            if partial['score'] != 40 or partial['coverage']['evaluated'] != 1:
+                raise RuntimeError('unexpected partial technical fixture')
+            replace(collector, '_credentials', lambda *args: {
+                'collection_status': 'observed', 'files_checked': 1,
+                'owner_only': True, 'other_readable': False,
+                'acl_evaluated': True, 'context_matches': True})
+            replace(collector, '_command', lambda *args: {
+                'collection_status': 'observed', 'policy': 'approval_required',
+                'configuration_scope': 'user_known_locations', 'complete': True})
+            facts = collector.collect_endpoint_technical_evidence([entry], observed_at=observed_at)
+            validated = engine.validate_technical_evidence(facts['OpenCode'])
+            full = engine.evaluate_technical_evidence(
+                validated, received_at=observed_at, now=observed_at)
+            stale = engine.evaluate_technical_evidence(
+                validated, received_at=observed_at, now=observed_at + engine.TTL_SECONDS)
+            if (full['score'] != 40 or full['coverage']['evaluated'] != 3
+                    or stale['status'] != 'Stale' or stale['score'] is not None):
+                raise RuntimeError('unexpected full technical fixture')
+            try:
+                engine.validate_technical_evidence(dict(validated, evidence='forbidden'))
+            except ValueError:
+                pass
+            else:
+                raise RuntimeError('unbounded technical fixture accepted')
+            payloads = []
+
+            class Response:
+                status = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            def capture(request, **kwargs):
+                payloads.append(json.loads(request.data))
+                return Response()
+
+            replace(sys.modules[__name__], '_urlopen', capture)
+            replace(platform, 'platform', lambda: 'runtime-fixture')
+            reported = dict(entry, technical_evidence=validated)
+            if not _report_ai_inventory([reported], {'server': 'https://fixture.invalid',
+                                                    'token': 'fixture'}, 'fixture', 'fixture'):
+                raise RuntimeError('technical fixture delivery failed')
+            if payloads != [{'device_id': 'fixture', 'hostname': 'fixture',
+                             'platform': 'runtime-fixture', 'entries': [reported]}]:
+                raise RuntimeError('unexpected technical report shape')
+        except Exception:
+            log.error('Endpoint technical runtime check failed')
+            sys.exit(1)
+        finally:
+            for obj, name, original in reversed(patches):
+                setattr(obj, name, original)
+        return
 
     if args.verify_endpoint_inventory_runtime:
         try:

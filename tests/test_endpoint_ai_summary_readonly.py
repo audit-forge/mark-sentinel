@@ -13,6 +13,8 @@ def summary_endpoint(monkeypatch):
     store = Mock()
     store.list_endpoint_ai_inventory_summary.return_value = {
         'total': 2, 'by_governance': {'shadow': 2}, 'by_risk_band': {'HIGH': 2}}
+    store.get_endpoint_technical_assessment_summary.return_value = {
+        'total': 2, 'by_status': {'NotAssessed': 2}}
     agent_store = Mock()
     get_agent_store = Mock(return_value=agent_store)
     monkeypatch.setattr(server, '_get_store', get_agent_store)
@@ -46,11 +48,14 @@ def test_summary_success_returns_one_json_response_without_ingestion(summary_end
 
     h._api_get_fleet_ai_inventory_summary()
 
-    h._json.assert_called_once_with(store.list_endpoint_ai_inventory_summary.return_value)
+    h._json.assert_called_once_with({
+        **store.list_endpoint_ai_inventory_summary.return_value,
+        'technical_assessment': store.get_endpoint_technical_assessment_summary.return_value})
     h._store.assert_called_once_with()
     h._scoped_client_org.assert_called_once_with()
     store.list_endpoint_ai_inventory_summary.assert_called_once_with(client_org_id=scope)
-    assert len(store.mock_calls) == 1
+    store.get_endpoint_technical_assessment_summary.assert_called_once_with(client_org_id=scope)
+    assert len(store.mock_calls) == 2
 
 
 @pytest.mark.parametrize('failure', ['store', 'query'])
