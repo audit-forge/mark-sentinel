@@ -140,9 +140,9 @@ def test_http_legacy_requires_explicit_integer_score_and_valid_band(dashboard):
     assert row['risk_score'] == 0 and row['risk_band'] == 'LOW'
     assert row['risk_provenance_json'] is None
     rendered = server._build_endpoint_ai_rows([row], int(time.time()))
-    assert rendered.count('>Not Assessed</span>') == 2
-    assert 'Historical reported heuristic: 0 (LOW)' in rendered
-    assert 'Agent-reported: provenance unavailable' in rendered
+    assert 'Not checked &middot; 0 of 3 checked' in rendered
+    assert 'Historical reported heuristic:' not in rendered
+    assert 'LOW' not in rendered and 'provenance unavailable' not in rendered
 
 
 def test_migration_is_additive_idempotent_and_preserves_every_legacy_field(tmp_path):
@@ -167,19 +167,21 @@ def test_migration_is_additive_idempotent_and_preserves_every_legacy_field(tmp_p
 @pytest.mark.parametrize('score', [None, '80', True, -1, 101, '<img src=x onerror=alert(1)>'])
 def test_invalid_scores_are_unknown_not_zero_or_low(score):
     row = dict(tool_name='<script>tool</script>', risk_score=score, risk_band='LOW')
+    before = copy.deepcopy(row)
     rendered = server._build_endpoint_ai_rows([row], 1)
-    assert rendered.count('>Not Assessed</span>') == 2
+    assert 'Not checked &middot; 0 of 3 checked' in rendered
     assert 'LOW' not in rendered and 'width:0%' not in rendered
     assert '>0</span>' not in rendered
     assert '<script>tool</script>' not in rendered
     assert '&lt;script&gt;tool&lt;/script&gt;' in rendered
-    assert 'Endpoint assessment: Not assessed' in rendered
-    assert 'Agent-reported: provenance unavailable' in rendered
+    assert 'Endpoint assessment: Not assessed' not in rendered
+    assert 'Agent-reported:' not in rendered
+    assert row == before
 
 
 def test_absent_score_is_unknown():
     rendered = server._build_endpoint_ai_rows([{'tool_name': 'Legacy'}], 1)
-    assert rendered.count('>Not Assessed</span>') == 2
+    assert 'Not checked &middot; 0 of 3 checked' in rendered
     assert '>0</span>' not in rendered and 'LOW' not in rendered
 
 
@@ -189,13 +191,15 @@ def test_absent_score_is_unknown():
 def test_unavailable_metadata_is_not_assessment_or_raw_json(provenance):
     row = dict(entry(), risk_provenance_json=provenance,
                risk_dimensions_json=json.dumps(entry()['risk_dimensions']))
+    before = copy.deepcopy(row)
     rendered = server._build_endpoint_ai_rows([row], 1)
-    assert 'Agent-reported: provenance unavailable' in rendered
-    assert 'Endpoint assessment: Not assessed' in rendered
+    assert 'Agent-reported:' not in rendered
+    assert 'Endpoint assessment: Not assessed' not in rendered
     assert '>80</span>' not in rendered
-    assert 'Historical reported heuristic: 80 (CRITICAL)' in rendered
+    assert 'Historical reported heuristic:' not in rendered and 'CRITICAL' not in rendered
     assert '"model_version"' not in rendered and '<script>evil</script>' not in rendered
     assert 'confidence' not in rendered
+    assert row == before
 
 
 def test_agent_model_and_row_labels_match_closed_contract(monkeypatch):
@@ -203,30 +207,37 @@ def test_agent_model_and_row_labels_match_closed_contract(monkeypatch):
         'tool_name': 'Fixture Tool', 'tool_category': 'coding_assistant',
         'source': 'cli_tool', 'install_path': '/synthetic'}])
     monkeypatch.setattr(inventory, 'discover_running_ai_processes', lambda: [])
-    for config, label in [({}, 'category-based prior'), ({'endpoint_ai_risk_contexts': {
-            'Fixture Tool': {'dimension_scores': {'validation_status': 0}}}},
-            'Configured overrides asserted by agent (unverified)')]:
+    for config in ({}, {'endpoint_ai_risk_contexts': {
+            'Fixture Tool': {'dimension_scores': {'validation_status': 0}}}}):
         e, = inventory.build_inventory_snapshot(config)
         handler = server._Handler.__new__(server._Handler)
         assert handler._validate_ai_inventory_entries([e]) == [e]
         assert e['risk_provenance']['model_version'] == 'category_baseline_v2'
         assert e['risk_provenance']['confidence'] == 'unverified'
-        rendered = server._build_endpoint_ai_rows([dict(e,
+        row = dict(e,
             risk_provenance_json=json.dumps(e['risk_provenance']),
-            risk_dimensions_json=json.dumps(e['risk_dimensions']))], 1)
-        assert 'Agent-reported: ' + label in rendered
-        assert 'Endpoint assessment: Not assessed' in rendered
+            risk_dimensions_json=json.dumps(e['risk_dimensions']))
+        before = copy.deepcopy(row)
+        rendered = server._build_endpoint_ai_rows([row], 1)
+        assert 'Agent-reported:' not in rendered
+        assert 'Historical reported heuristic:' not in rendered
+        assert 'Endpoint assessment: Not assessed' not in rendered
+        assert 'Not checked &middot; 0 of 3 checked' in rendered
+        assert row == before
 
 
 def test_fallback_label_is_unverified_and_not_raw_error_metadata():
     e = entry()
     e['risk_provenance']['source'] = 'invalid_operator_configuration'
-    rendered = server._build_endpoint_ai_rows([dict(e,
+    row = dict(e,
         risk_provenance_json=json.dumps(e['risk_provenance']),
-        risk_dimensions_json=json.dumps(e['risk_dimensions']))], 1)
-    assert 'Agent-reported: invalid score settings; category fallback' in rendered
-    assert 'Endpoint assessment: Not assessed' in rendered
+        risk_dimensions_json=json.dumps(e['risk_dimensions']))
+    before = copy.deepcopy(row)
+    rendered = server._build_endpoint_ai_rows([row], 1)
+    assert 'invalid score settings' not in rendered and 'category fallback' not in rendered
+    assert 'Endpoint assessment: Not assessed' not in rendered
     assert '"source"' not in rendered
+    assert row == before
 
 
 @pytest.mark.parametrize('last_seen, expected', [
@@ -278,12 +289,20 @@ def test_lookup_freshness_is_read_only_and_uses_server_wallclock(tmp_path, monke
 def test_page_copy_and_csv_hint_preserve_contract():
     page = server._build_fleet_html([])
     endpoint = page.split('id="page-endpoint-ai"', 1)[1].split('id="page-etmf"', 1)[0]
-    for text in ('Endpoint score', 'Endpoint severity',
-                 'Endpoint assessment: Not assessed', 'not distinct endpoints',
-                 'No substantiated endpoint assessment evidence is available',
-                 'Approval does not prove PHI is safe', 'not trusted control attestations',
-                 'Endpoint score and severity export as NotAssessed'):
+    for text in ('Automated technical checks show observed issues and collection coverage. '
+                 'They do not represent an overall security or compliance assessment.',
+                 'not distinct endpoints', 'Governance approval does not establish that technical controls are effective.',
+                 'Governance policies apply to the exact tool name across this client organization.',
+                 'Restricted is a classification, not an execution block.',
+                 'Legacy inventory export; technical check results are not included.'):
         assert text in endpoint
+    for text in ('Endpoint score', 'Endpoint severity', 'Endpoint assessment: Not assessed',
+                 'Historical reported heuristic', 'category-based priors', '>Not Assessed</div>'):
+        assert text not in endpoint
+    header = endpoint.split('<thead>', 1)[1].split('</thead>', 1)[0]
+    assert header == '<tr>' + ''.join(f'<th>{label}</th>' for label in (
+        'Tool', 'Category', 'Governance', 'Technical Checks', 'Last reported running',
+        'Endpoint', 'Source', 'Last Seen')) + '</tr>'
     assert 'Critical Risk' not in endpoint
     assert 'Currently Running' not in endpoint
     assert 'Entries last reported running' in endpoint

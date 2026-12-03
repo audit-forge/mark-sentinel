@@ -67,9 +67,9 @@ def test_http_facts_compute_separate_findings_and_atomic_receipt(dashboard, tech
     assert summary['by_risk_band']['NotAssessed'] == 1
     assert summary['technical_assessment']['by_status']['FindingsObserved'] == 1
     page = dashboard.request('GET', '/?client_org=' + technical_scope, role='viewer').body.decode()
-    assert '40 points (MODERATE)' in page
-    assert 'Coverage: 3/3 scoped checks' in page
-    assert 'not human-reviewed' in page and 'unattested' in page
+    assert 'Issues found &middot; 3 of 3 checked &middot; Moderate severity' in page
+    assert '40 points' not in page and '(MODERATE)' not in page
+    assert 'Automated &middot; agent-reported, not independently attested' in page
     rows = list(csv.reader(io.StringIO(get(dashboard, technical_scope, '/csv', 'viewer').body.decode())))
     assert rows[0] == COLUMNS and len(rows[1]) == 12
     assert rows[1][3:5] == ['NotAssessed', 'NotAssessed']
@@ -167,7 +167,9 @@ def test_freshness_and_missing_evidence_reads_never_write(dashboard, technical_s
     assert row['technical_assessment']['score'] == (0 if state == 'clean' else None)
     assert row['assessment_status'] == 'NotAssessed'
     page = dashboard.request('GET', '/?client_org=' + technical_scope, role='viewer').body.decode()
-    assert expected in page
+    label = {'Stale': 'Results expired', 'Partial': 'Incomplete', 'NotAssessed': 'Not checked',
+             'NoFindingsObserved': 'No issues found in checked controls'}[expected]
+    assert label + ' &middot;' in page
     assert database_rows(dashboard.store) == before
 
 
@@ -185,7 +187,8 @@ def test_read_roles_and_client_scope_unchanged(dashboard, technical_scope, role)
         assert b'Secret' not in response.body
     page = dashboard.request('GET', '/?client_org=' + technical_scope, role=role)
     endpoint = page.body.split(b'id="page-endpoint-ai"', 1)[1].split(b'id="page-etmf"', 1)[0]
-    assert b'40 points' in endpoint and b'Secret' not in endpoint
+    assert b'Issues found &middot; 3 of 3 checked &middot; Moderate severity' in endpoint
+    assert b'40 points' not in endpoint and b'Secret' not in endpoint
 
 
 def test_org_change_hides_historical_assessment_until_new_snapshot(dashboard, technical_scope):
@@ -209,7 +212,7 @@ def test_lookup_failure_preserves_inventory_and_has_no_fake_score(dashboard, tec
     monkeypatch.setattr(server._Handler, '_store', lambda self: fake)
     page = dashboard.request('GET', '/?client_org=' + technical_scope, role='viewer').body.decode()
     endpoint = page.split('id="page-endpoint-ai"', 1)[1].split('id="page-etmf"', 1)[0]
-    assert 'Technical assessment Unavailable' in endpoint and '>Tool<' in endpoint
+    assert 'Technical checks unavailable' in endpoint and '>Tool<' in endpoint
     assert '40 points' not in endpoint and 'Coverage: 0/3' not in endpoint
     assert 'No endpoint AI tools discovered' not in endpoint and 'PRIVATE' not in endpoint
     fake.get_endpoint_technical_assessments.assert_called_once()
@@ -236,10 +239,13 @@ def test_projection_explicit_trust_sanitizes_and_never_promotes_agent_object():
     assert project_endpoint_ai_risk(raw, technical_assessment=trusted, ts_now=now + 901)[
         'technical_assessment']['status'] == 'Stale'
     trusted['results'][0]['metadata']['path'] = '<img src=x onerror=alert(1)>'
+    raw_before_render = copy.deepcopy(raw)
+    trusted_before_render = copy.deepcopy(trusted)
     rendered = server._build_endpoint_ai_rows([raw], now, technical_assessments={1: trusted})
     assert '<script>' not in rendered and '<img' not in rendered and '40 points' not in rendered
     assert '&lt;script&gt;tool&lt;/script&gt;' in rendered
     assert raw['tool_name'] == before['tool_name']
+    assert raw == raw_before_render and trusted == trusted_before_render
 
 
 def test_summary_uses_full_scope_not_inventory_page(dashboard, technical_scope):
@@ -269,7 +275,8 @@ def test_http_fetches_one_scoped_map_and_renderers_require_explicit_map(dashboar
         inventory_ids=[row['id'] for row in rows], client_org_id=technical_scope)
     page = server._build_fleet_html([], store=fake, ai_inventory=rows,
                                     ai_technical_assessments=assessments)
-    assert '40 points (MODERATE)' in page and '100 points' not in page
+    assert 'Issues found &middot; 3 of 3 checked &middot; Moderate severity' in page
+    assert '40 points' not in page and '100 points' not in page
     fake.get_endpoint_technical_assessments.assert_not_called()
     standalone = server._build_endpoint_ai_rows(rows, int(time.time()))
     assert '40 points' not in standalone and '100 points' not in standalone
@@ -286,15 +293,15 @@ def test_standalone_fleet_renderer_never_infers_technical_map_from_store(unavail
     store.get_endpoint_technical_assessments.assert_not_called()
     endpoint = page.split('id="page-endpoint-ai"', 1)[1].split('id="page-etmf"', 1)[0]
     assert '100 points' not in endpoint
-    assert endpoint.count('>Not Assessed</span>') == 2
+    assert '>Not Assessed</span>' not in endpoint
+    assert 'Endpoint assessment: Not assessed' not in endpoint
     if unavailable:
-        assert 'Technical assessment Unavailable' in endpoint
-        assert 'NotAssessed; no current score' not in endpoint
+        assert 'Technical checks unavailable' in endpoint
+        assert 'Not checked &middot;' not in endpoint
     else:
-        assert 'NotAssessed; no current score' in endpoint
-        assert 'Coverage: 0/3 scoped checks' in endpoint
+        assert 'Not checked &middot; 0 of 3 checked' in endpoint
         assert 'not independently attested' in endpoint
-        assert 'Technical assessment Unavailable' not in endpoint
+        assert 'Technical checks unavailable' not in endpoint
 
 
 @pytest.mark.parametrize('corruption', ['code', 'metadata', 'points', 'time'])
@@ -331,48 +338,90 @@ def test_technical_cell_visible_assurance_scoped_results_and_expiry(state):
     raw = {'id': 1, 'tool_name': 'Tool'}
     before = copy.deepcopy(assessment)
     rendered = server._build_endpoint_ai_rows([raw], render_now, technical_assessments={1: assessment})
-    cell = rendered.split('</td>')[5]
-    visible, details = cell.split('<details>', 1)
-    assert 'Technical findings only' in visible
-    assert 'Automated &middot; agent-reported, not independently attested' in visible
-    assert rendered.count('>Not Assessed</span>') == 2
+    cell = rendered.split('</td>')[3]
+    visible, details = cell.split('<details><summary>View Checks</summary>', 1)
+    assert 'Automated &middot; agent-reported, not independently attested' in details
+    assert 'not independently attested' not in visible
+    assert '>Not Assessed</span>' not in rendered
+    assert 'Endpoint assessment: Not assessed' not in rendered
+    for raw_label in ('NotAssessed', 'Partial', 'FindingsObserved', 'NoFindingsObserved',
+                      'Stale', 'MODERATE', 'NO_FINDINGS', 'HIGH', ' points'):
+        assert raw_label not in cell
     assert 'color:#16A34A' not in cell and 'color:#238636' not in cell
-    assert 'style="color:#6B7280"' in cell
+    assert 'healthy' not in visible.lower() and 'safe' not in visible.lower()
+    assert 'Last checked: ' in visible
     if state == 'unknown':
-        assert 'NotAssessed; no current score' in visible
-        assert 'Coverage: 0/3 scoped checks' in visible
-        assert 'Last observation: Unknown' in visible and 'expires: Unknown' in visible
+        assert 'Not checked &middot; 0 of 3 checked' in visible
+        assert '3 not checked' in visible
+        assert 'Last observation: Unknown' in details and 'expires: Unknown' in details
         assert 'No technical evidence available' in details
     else:
         expiry = now + 900
         assert 'expires: ' + datetime.fromtimestamp(expiry, timezone.utc).strftime(
-            '%Y-%m-%d %H:%M:%S UTC') in visible
+            '%Y-%m-%d %H:%M:%S UTC') in details
+        assert 'Last observation: 2026-12-02 18:00:00 UTC' in details
+        assert 'assessed: 2026-12-02 18:00:00 UTC' in details
+        assert 'rule' in details.lower() and 'model' in details.lower()
         assert str(expiry) not in cell
     if state == 'findings':
-        assert visible.index('not independently attested') < visible.index('40 points (MODERATE)')
-        assert 'Coverage: 3/3 scoped checks' in visible
-        assert 'Listener binding: fail - Wildcard TCP binding observed' in details
-        assert 'Credential permissions: pass - Credential metadata indicates owner-only access' in details
-        assert 'Command approval: pass - Command approval required by observed policy' in details
+        assert 'Issues found &middot; 3 of 3 checked &middot; Moderate severity' in visible
+        assert 'Wildcard TCP binding observed' in visible
+        assert 'Listener binding: Issue found - Wildcard TCP binding observed' in details
+        assert 'Credential permissions: No issue found - Credential metadata indicates owner-only access' in details
+        assert 'Command approval: No issue found - Command approval required by observed policy' in details
         assert 'listener_binding' not in details and 'wildcard_binding' not in details
         assert 'process_count' not in details and 'files_checked' not in details
     if state == 'clean':
-        assert 'NoFindingsObserved; 0 points (NO_FINDINGS)' in visible
-        assert 'No adverse findings in the three observed checks; not an overall safety result' in visible
-        assert 'Coverage: 3/3 scoped checks' in visible
+        assert 'No issues found in checked controls &middot; 3 of 3 checked' in visible
+        assert 'owner-only access' in visible
+        assert 'healthy' not in visible.lower() and 'safe' not in visible.lower()
     if state == 'high':
-        assert visible.index('Technical findings only') < visible.index('60 points (HIGH)')
-        assert visible.index('not independently attested') < visible.index('60 points (HIGH)')
+        assert 'Issues found &middot; 3 of 3 checked &middot; High severity' in visible
         assert 'Credential metadata indicates access by other local users' in details
     if state == 'stale':
-        assert 'Stale; no current score' in visible
-        assert 'Last observation: 16m ago' in visible and '40 points' not in cell
+        assert 'Results expired &middot; 0 of 3 checked' in visible
+        assert '3 not checked' in visible
+        assert 'Last checked: 16m ago' in visible and '40 points' not in cell
     if state == 'partial':
-        assert 'Partial; no current score' in visible
-        assert 'Coverage: 2/3 scoped checks' in visible
-        assert 'Command approval: unknown - Collection incomplete' in details
-        assert 'No adverse findings in the three observed checks' not in visible
+        assert 'Incomplete &middot; 2 of 3 checked' in visible
+        assert '1 not checked' in visible
+        assert 'Command approval: Not checked - Collection incomplete' in details
+        assert 'No issues found in checked controls' not in visible
     assert assessment == before
+
+
+def test_incomplete_findings_keep_severity_and_unknown_coverage_visible():
+    now = 1796234400
+    value = entry(now)['technical_evidence']
+    value['command_approval']['complete'] = False
+    assessment = evaluate_technical_evidence(value, received_at=now, now=now)
+    rendered = server._build_endpoint_ai_rows([{'id': 1}], now, technical_assessments={1: assessment})
+    visible, details = rendered.split('</td>')[3].split('<details>', 1)
+    assert 'Issues found &middot; 2 of 3 checked &middot; Moderate severity' in visible
+    assert 'Wildcard TCP binding observed' in visible and '1 not checked' in visible
+    assert 'Command approval: Not checked - Collection incomplete' in details
+    assert 'Incomplete &middot;' not in visible and ' points' not in rendered
+
+
+def test_fresh_all_unknown_results_explain_collection_reasons_without_clean_claim():
+    now = 1796234400
+    value = entry(now)['technical_evidence']
+    value['listener_binding'].update(collection_status='access_denied', attribution='unknown',
+                                     processes=[], binding_scopes=[], complete=False)
+    value['credential_permissions'].update(collection_status='unsupported', files_checked=0,
+                                           owner_only=None, other_readable=None,
+                                           acl_evaluated=False, context_matches=False)
+    value['command_approval'].update(collection_status='invalid_configuration', policy='unknown',
+                                     configuration_scope='unknown', complete=False)
+    assessment = evaluate_technical_evidence(value, received_at=now, now=now)
+    rendered = server._build_endpoint_ai_rows([{'id': 1}], now, technical_assessments={1: assessment})
+    visible, details = rendered.split('</td>')[3].split('<details>', 1)
+    assert 'Not checked &middot; 0 of 3 checked' in visible
+    for reason in ('Collection access denied', 'Collection unsupported',
+                   'Configuration could not be interpreted'):
+        assert reason in visible and reason in details
+    assert 'Last checked: 0s ago' in visible and '3 not checked' in visible
+    assert 'No issues found' not in rendered and 'severity' not in rendered and ' points' not in rendered
 
 
 @pytest.mark.parametrize('expiry', ['<img src=x onerror=alert(1)>', True, -1, 253402300800, 10**100])
@@ -382,9 +431,9 @@ def test_technical_expiry_rejects_unbounded_or_html_values(expiry):
     assessment['expires_at'] = expiry
     assessment['private_config'] = '/private/user/credentials 192.0.2.1 <script>raw</script>'
     rendered = server._build_endpoint_ai_rows([{'id': 1}], now, technical_assessments={1: assessment})
-    cell = rendered.split('</td>')[5]
+    cell = rendered.split('</td>')[3]
     visible = cell.split('<details>', 1)[0]
-    assert 'expires: Unknown' in visible and 'no current score' in visible
+    assert 'expires: Unknown' in cell and 'Not checked &middot; 0 of 3 checked' in visible
     assert '40 points' not in cell
     assert '<img' not in cell and '<script' not in cell
     assert '/private/user' not in cell and '192.0.2.1' not in cell
@@ -414,11 +463,12 @@ def test_server_record_reference_is_details_only_and_not_attestation(monkeypatch
     monkeypatch.setattr(server, 'project_endpoint_ai_risk', presented)
     assessment = evaluate_technical_evidence(entry(now)['technical_evidence'], received_at=now, now=now)
     rendered = server._build_endpoint_ai_rows([{'id': 1}], now, technical_assessments={1: assessment})
-    visible, details = rendered.split('</td>')[5].split('<details>', 1)
+    visible, details = rendered.split('</td>')[3].split('<details><summary>View Checks</summary>', 1)
     assert 'Server record:' not in visible
     assert f'Server record: snapshot #{record_id} / assessment #{record_id}; accepted 18:00 UTC' in details
-    assert 'not independently attested' in visible and '40 points (MODERATE)' in visible
-    assert rendered.count('>Not Assessed</span>') == 2
+    assert 'not independently attested' in details
+    assert 'Issues found &middot; 3 of 3 checked &middot; Moderate severity' in visible
+    assert '>Not Assessed</span>' not in rendered
     assert '<a ' not in details and 'evidence_reference' not in details
 
 
@@ -448,7 +498,7 @@ def test_server_record_reference_invalid_presenter_values_never_render(monkeypat
     rendered = server._build_endpoint_ai_rows([{'id': 1}], now, technical_assessments={1: assessment})
     assert 'Server record:' not in rendered
     assert '<img' not in rendered and '<script' not in rendered
-    assert '40 points (MODERATE)' in rendered
+    assert 'Issues found &middot; 3 of 3 checked &middot; Moderate severity' in rendered
 
 
 @pytest.mark.parametrize('reason', ['evidence_missing', 'scope_mismatch', 'snapshot_mismatch', 'not_present'])
@@ -469,7 +519,7 @@ def test_unknown_or_invalidated_results_cannot_display_old_reference(monkeypatch
     rendered = server._build_endpoint_ai_rows([{'id': 1, 'technical_assessment': assessment}], now,
                                                technical_assessments={1: assessment})
     assert 'Server record:' not in rendered
-    assert 'NotAssessed; no current score' in rendered
+    assert 'Not checked &middot; 0 of 3 checked' in rendered
     assert 'not independently attested' in rendered
 
 
@@ -483,13 +533,13 @@ def test_http_server_record_reference_tracks_current_snapshot_without_writes(das
     page = dashboard.request('GET', '/?client_org=' + technical_scope, role='viewer').body.decode()
     endpoint = page.split('id="page-endpoint-ai"', 1)[1].split('id="page-etmf"', 1)[0]
     assert label in endpoint
-    assert label in endpoint.split('<summary>Technical findings and limitations</summary>', 1)[1]
+    assert label in endpoint.split('<details><summary>View Checks</summary>', 1)[1]
     assert database_rows(dashboard.store) == before
     other = dashboard.registry.create_client_org(dashboard.customer['id'], 'Moved')['id']
     dashboard.store.upsert_report('dev', 'host', {}, client_org_id=other)
     moved = dashboard.request('GET', '/?client_org=' + other, role='viewer').body.decode()
     endpoint = moved.split('id="page-endpoint-ai"', 1)[1].split('id="page-etmf"', 1)[0]
     assert 'Server record:' not in endpoint
-    assert 'NotAssessed; no current score' in endpoint
+    assert 'Not checked &middot; 0 of 3 checked' in endpoint
     assert 'not independently attested' in endpoint
-    assert endpoint.count('>Not Assessed</span>') == 2
+    assert '>Not Assessed</span>' not in endpoint

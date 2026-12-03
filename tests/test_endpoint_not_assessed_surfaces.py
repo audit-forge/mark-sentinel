@@ -102,24 +102,24 @@ def test_http_scoped_csv_full_snapshot_has_fixed_contract(dashboard, inventory_s
     assert b'Hidden' not in response.body
 
 
-def test_collapsed_context_is_escaped_neutral_and_not_an_assessment():
+def test_removed_reported_context_is_absent_and_inventory_is_escaped_neutral():
     raw = {'tool_name': '<script>tool</script>', 'risk_score': 80, 'risk_band': 'CRITICAL',
            'risk_provenance_json': json.dumps({'model_version': '<img src=x onerror=alert(1)>',
                                                'confidence': 'verified'}),
            'hostname': '<svg onload=alert(1)>', 'last_seen': 1000}
     before = copy.deepcopy(raw)
     rendered = server._build_endpoint_ai_rows([raw], 1000)
-    assert rendered.count('>Not Assessed</span>') == 2
-    assert '<details ' in rendered and '<details open' not in rendered
-    assert 'Unverified reported context (not an endpoint assessment)' in rendered
-    assert 'Historical reported heuristic: 80 (CRITICAL); unverified, not endpoint severity.' in rendered
-    primary = rendered.split('<details', 1)[0] + rendered.split('</details>', 1)[1]
-    assert 'CRITICAL' not in primary and '>80<' not in primary
+    assert 'Not checked &middot; 0 of 3 checked' in rendered
+    assert '<details><summary>View Checks</summary>' in rendered and '<details open' not in rendered
+    assert 'Unverified reported context' not in rendered
+    assert 'Historical reported heuristic:' not in rendered
+    assert 'Endpoint assessment: Not assessed' not in rendered
+    assert 'CRITICAL' not in rendered and '>80<' not in rendered
     assert 'width:80%' not in rendered
     assert 'color:#991B1B' not in rendered and 'color:#DC2626' not in rendered
     assert '<script>' not in rendered and '<svg' not in rendered and '<img' not in rendered
     assert '&lt;script&gt;tool&lt;/script&gt;' in rendered
-    assert 'provenance unavailable' in rendered
+    assert 'provenance unavailable' not in rendered
     assert raw == before
     assert server._build_endpoint_ai_rows([project_endpoint_ai_risk(raw)], 1000) == rendered
 
@@ -130,8 +130,9 @@ def test_missing_model_does_not_fabricate_evidence_or_zero():
     assert projected['assessment_status'] == 'NotAssessed'
     assert all(projected[key] is None and projected['reported_' + key] is None for key in RISK_FIELDS)
     rendered = server._build_endpoint_ai_rows([raw], 1000)
-    assert rendered.count('>Not Assessed</span>') == 2
-    assert 'provenance unavailable' in rendered
+    assert 'Not checked &middot; 0 of 3 checked' in rendered
+    assert 'provenance unavailable' not in rendered
+    assert 'color:#16A34A' not in rendered and 'color:#238636' not in rendered
     assert 'Historical reported heuristic:' not in rendered
     assert '>0<' not in rendered and 'LOW' not in rendered
 
@@ -152,13 +153,14 @@ def test_hostile_reported_values_cannot_replace_csv_assessments(dashboard, monke
     assert raw == before
 
 
-def test_page_replaces_severity_cards_with_full_scope_not_assessed_count():
+def test_page_preserves_full_scope_total_without_overall_assessment_card():
     page = server._build_fleet_html([], ai_inventory_summary={
         'total': 601, 'by_risk_band': {'CRITICAL': 601}})
     endpoint = page.split('id="page-endpoint-ai"', 1)[1].split('id="page-etmf"', 1)[0]
-    assert 'color:#6B7280">601</div>' in endpoint
-    assert '>Not Assessed</div>' in endpoint
-    assert '<th>Endpoint score</th><th>Endpoint severity</th>' in endpoint
+    assert '>601</div>' in endpoint
+    assert '>Not Assessed</div>' not in endpoint
+    assert '<th>Endpoint score</th>' not in endpoint and '<th>Endpoint severity</th>' not in endpoint
+    assert '<th>Technical Checks</th>' in endpoint
     assert 'Sorted by latest reported observation' in endpoint
     for band in ('critical', 'high', 'medium', 'low'):
         assert 'Reported ' + band + ' score band' not in endpoint
@@ -186,8 +188,9 @@ def test_http_failed_inventory_load_is_unavailable_not_empty(
     assert 'Unavailable: endpoint AI observations could not be loaded.' in endpoint
     assert 'No endpoint AI tools discovered yet' not in endpoint
     assert '>0</div>' not in endpoint and '>None<' not in endpoint
-    assert '>Not Assessed</div>' in endpoint and '>Endpoint assessment</div>' in endpoint
-    assert 'Unverified reported values only in collapsed context; no endpoint assessment.' in endpoint
+    assert '>Not Assessed</div>' not in endpoint and '>Endpoint assessment</div>' not in endpoint
+    assert 'Unverified reported values only in collapsed context' not in endpoint
+    assert 'colspan="8"' in endpoint and 'colspan="10"' not in endpoint
     assert 'Risk scores remain agent-reported' not in endpoint
     assert 'id="sc-endpoint-ai" style="color:#DC2626">Unavailable</div>' in page
     assert 'Hidden' not in endpoint
@@ -213,8 +216,9 @@ def test_legitimate_empty_inventory_stays_empty_not_unavailable(summary):
     endpoint = page.split('id="page-endpoint-ai"', 1)[1].split('id="page-etmf"', 1)[0]
     assert 'Unavailable' not in endpoint
     assert 'No endpoint AI tools discovered yet' in endpoint
-    assert endpoint.count('>0</div>') == 7
-    assert '>Not Assessed</div>' in endpoint
+    assert endpoint.count('>0</div>') == 6
+    assert '>Not Assessed</div>' not in endpoint
+    assert 'colspan="8"' in endpoint and 'colspan="10"' not in endpoint
     assert summary == before
 
 

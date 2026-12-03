@@ -2915,7 +2915,19 @@ load();
             self._not_found()
             return
         try:
-            report = self._store().get_latest_report(device_id)
+            from urllib.parse import parse_qs
+            requested = parse_qs(urlparse(self.path).query).get('report_id', [None])[0]
+            if requested is not None:
+                if not requested.isdecimal() or not 0 < int(requested) <= 2**63 - 1:
+                    self._not_found()
+                    return
+                report = self._store().get_device_risk_report(
+                    device_id, int(requested), client_org_id=self._scoped_client_org())
+                if report is None:
+                    self._not_found()
+                    return
+            else:
+                report = self._store().get_latest_report(device_id)
         except Exception as e:
             log.error('get_latest_report error for %s: %s', device_id, e)
             self._send(500, f'Store error: {e}'.encode(), 'text/plain')
@@ -4174,11 +4186,18 @@ load();
         """GET /api/fleet/risk-register — deduplicated open findings with trend info."""
         try:
             store = self._store()
-            entries = store.get_risk_register()
-            self._json({'entries': entries, 'count': len(entries)})
-        except Exception as e:
-            log.error('risk register error: %s', e, exc_info=True)
-            self._json({'error': str(e)}, 500)
+            scope = self._scoped_client_org()
+            entries = store.get_risk_register(client_org_id=scope)
+            devices = store.list_device_risk_summaries(client_org_id=scope)
+            user = self._session_user() or {}
+            self._json({'entries': entries, 'count': len(entries), 'device_summaries': devices,
+                        'treatments_available': scope is None and user.get('role') in (
+                            'admin', 'customer_admin', 'super_admin')})
+        except _TenantScopeError:
+            raise
+        except Exception:
+            log.warning('Risk register unavailable')
+            self._json({'error': 'risk register unavailable'}, 503)
 
     def _api_risk_register_csv(self):
         """GET /api/fleet/risk-register/csv — download risk register as CSV."""
@@ -4187,7 +4206,7 @@ load();
         from datetime import datetime as _dt
         try:
             store = self._store()
-            entries = store.get_risk_register()
+            entries = store.get_risk_register(client_org_id=self._scoped_client_org())
             buf = io.StringIO()
             writer = csv.writer(buf)
             writer.writerow(['Check ID', 'Severity', 'Title', 'Category', 'Status',
@@ -7663,6 +7682,14 @@ def _build_endpoint_ai_rows(entries: list[dict], ts_now: int,
         'credential_permissions': 'Credential permissions',
         'command_approval': 'Command approval',
     }
+    status_labels = {
+        'NotAssessed': 'Not checked',
+        'Partial': 'Incomplete',
+        'FindingsObserved': 'Issues found',
+        'NoFindingsObserved': 'No issues found in checked controls',
+        'Stale': 'Results expired',
+    }
+    check_status_labels = {'pass': 'No issue found', 'fail': 'Issue found', 'unknown': 'Not checked'}
     result_labels = {
         'wildcard_binding': 'Wildcard TCP binding observed',
         'non_loopback_binding': 'Non-loopback interface binding observed',
@@ -7701,18 +7728,18 @@ def _build_endpoint_ai_rows(entries: list[dict], ts_now: int,
             return f'{secs // 3600}h ago'
         return f'{secs // 86400}d ago'
     if not entries:
-        return '<tr><td colspan="10" class="empty" style="padding:20px;text-align:center;color:#9CA3AF">No endpoint AI tools discovered yet. Enroll agents to begin automatic inventory collection.</td></tr>'
+        return '<tr><td colspan="8" class="empty" style="padding:20px;text-align:center;color:#9CA3AF">No endpoint AI tools discovered yet. Enroll agents to begin automatic inventory collection.</td></tr>'
     rows = []
     for e in entries:
         e = project_endpoint_ai_risk(
             e, technical_assessment=(technical_assessments or {}).get(e.get('id')), ts_now=ts_now)
         technical = e['technical_assessment']
         if technical_unavailable:
-            technical_html = '<span style="color:#6B7280">Unavailable</span>'
+            technical_html = '<div>Unavailable</div><div>Check results could not be loaded. Try again later.</div>'
         else:
             details = ''.join(
                 '<div>' + _html.escape(check_labels.get(result['check_id'], result['check_id'])
-                                      + ': ' + result['status'] + ' - '
+                                      + ': ' + check_status_labels[result['status']] + ' - '
                                       + result_labels.get(result['code'], result['code'])) + '</div>'
                 for result in technical['results'])
             reference = technical.get('evidence_reference')
@@ -7729,51 +7756,41 @@ def _build_endpoint_ai_rows(entries: list[dict], ts_now: int,
             expiry = technical['expires_at']
             expiry_label = (datetime.fromtimestamp(expiry, timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
                             if type(expiry) is int and 0 <= expiry <= 253402300799 else 'Unknown')
+            evaluated = technical['coverage']['evaluated']
+            unknown = 3 - evaluated
+            headline = status_labels[technical['status']] + f' &middot; {evaluated} of 3 checked'
+            if technical['status'] == 'FindingsObserved':
+                headline += ' &middot; ' + technical['band'].title() + ' severity'
+            if technical['status'] == 'Stale':
+                explanation = 'Previous results expired. Waiting for a fresh agent report.'
+            elif technical['status'] == 'NotAssessed':
+                reasons = dict.fromkeys(result_labels[result['code']] for result in technical['results'])
+                explanation = '. '.join(reasons) + '.'
+            else:
+                observed = [result_labels[result['code']] for result in technical['results']
+                            if result['status'] == ('fail' if technical['status'] == 'FindingsObserved' else 'pass')]
+                explanation = '. '.join(observed) + '.'
+            if unknown:
+                explanation += f' {unknown} not checked; coverage is incomplete.'
+            timestamps = {
+                key: datetime.fromtimestamp(technical[key], timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+                if type(technical[key]) is int and 0 <= technical[key] <= 253402300799 else 'Unknown'
+                for key in ('observed_at', 'assessed_at')}
             technical_html = (
-                '<div>Technical findings only</div>'
-                '<div>Automated &middot; agent-reported, not independently attested</div>'
-                '<div>' + technical['status']
-                + (f"; {technical['score']} points ({technical['band']})"
-                   if technical['score'] is not None else '; no current score')
-                + '</div>'
-                + ('<div>No adverse findings in the three observed checks; not an overall safety result</div>'
-                   if technical['status'] == 'NoFindingsObserved' else '')
-                + f"<div>Coverage: {technical['coverage']['evaluated']}/3 scoped checks</div>"
-                + '<div>Last observation: ' + _age(technical['observed_at'])
-                + '; assessed: ' + _age(technical['assessed_at'])
+                '<div style="font-weight:600">' + headline + '</div>'
+                + '<div>' + _html.escape(explanation) + '</div>'
+                + '<div>Last checked: ' + _age(technical['observed_at']) + '</div>'
+                + '<details><summary>View Checks</summary>'
+                + '<div>Automated &middot; agent-reported, not independently attested</div>'
+                + '<div>Rule model: ' + technical['model_version'] + '; automated, not human-reviewed.</div>'
+                + '<div>Last observation: ' + timestamps['observed_at']
+                + '; assessed: ' + timestamps['assessed_at']
                 + '; expires: ' + expiry_label + '</div>'
-                + '<details><summary>Technical findings and limitations</summary>'
-                + '<div>' + technical['model_version'] + '; automated, not human-reviewed.</div>'
                 + details + ''.join('<div>' + _html.escape(text) + '</div>'
                                     for text in technical['limitations']) + '</details>')
         technical_html = '<div style="color:#6B7280">' + technical_html + '</div>'
         gov = e.get('governance_status', 'shadow')
         gov_color, gov_label = _GOV_COLORS.get(gov, ('#6B7280', gov.title()))
-        score = e.get('reported_risk_score')
-        valid_score = type(score) is int and 0 <= score <= 100
-        band = e.get('reported_risk_band')
-        expected = ('CRITICAL' if score >= 75 else 'HIGH' if score >= 50 else
-                    'MEDIUM' if score >= 25 else 'LOW') if valid_score else None
-        band = band if isinstance(band, str) and band == expected else 'Unknown'
-        provenance_label = 'Agent-reported: provenance unavailable'
-        try:
-            provenance = json.loads(e.get('reported_risk_provenance_json') or 'null')
-            dims = json.loads(e.get('reported_risk_dimensions_json') or 'null')
-            if _Handler._valid_ai_risk_provenance(provenance, dims, score, band):
-                provenance_label = {
-                    'category_baseline': 'Agent-reported: category-based prior',
-                    'operator_configured': 'Agent-reported: Configured overrides asserted by agent (unverified)',
-                    'invalid_operator_configuration': 'Agent-reported: invalid score settings; category fallback',
-                }[provenance['source']]
-        except (ValueError, TypeError):
-            pass
-        reported_context = (
-            '<details style="font-size:11px;color:#6B7280">'
-            '<summary>Unverified reported context (not an endpoint assessment)</summary>'
-            + _html.escape(provenance_label)
-            + (f'<div>Historical reported heuristic: {score} ({band}); unverified, not endpoint severity.</div>'
-               if valid_score else '')
-            + '</details>')
         running = e.get('running', 0)
         last_seen = e.get('last_seen')
         age = _age(last_seen)
@@ -7801,15 +7818,12 @@ def _build_endpoint_ai_rows(entries: list[dict], ts_now: int,
         if e.get('governance_override'):
             controls += '<div style="font-size:11px;color:#6B7280">Organization policy</div>'
         rows.append(
-            '<tr><td style="font-weight:600">{tool}<div style="font-size:11px;color:#6B7280">Endpoint assessment: Not assessed</div></td><td>{cat}</td>'
+            '<tr><td style="font-weight:600">{tool}</td><td>{cat}</td>'
             '<td><span style="background:{gov_bg};color:#fff;border-radius:10px;padding:2px 10px;font-size:11px;font-weight:600">{gov_label}</span>{controls}</td>'
-            '<td><span style="color:#6B7280">Not Assessed</span>{reported_context}</td>'
-            '<td><span style="color:#6B7280">Not Assessed</span></td>'
             '<td>{technical}</td><td>{running}</td><td title="{path}">{host}</td><td>{source}</td><td>{age}</td></tr>'.format(
                 tool=_html.escape(e.get('tool_name', '')),
                 cat=_html.escape(e.get('tool_category', '').replace('_', ' ').title()),
                 gov_bg=gov_color, gov_label=_html.escape(gov_label), controls=controls,
-                reported_context=reported_context,
                 technical=technical_html,
                 running=running_html,
                 path=_html.escape(e.get('install_path', '')[:80], quote=True),
@@ -8261,8 +8275,8 @@ def _build_fleet_html(devices: list[dict], shadow: list[dict] | None = None,
                   'Counts and observations could not be loaded; this is not an empty inventory '
                   'or evidence of safety.</p>' if _ai_unavailable else '')
     if ai_technical_unavailable:
-        _ai_banner += '<p role="status">Technical assessment Unavailable. Inventory remains available; no current technical score can be shown.</p>'
-    _ai_rows = ('<tr><td colspan="10" style="color:#6B7280">Unavailable: endpoint AI observations '
+        _ai_banner += '<p role="status">Technical checks unavailable. Inventory remains available; check results could not be loaded.</p>'
+    _ai_rows = ('<tr><td colspan="8" style="color:#6B7280">Unavailable: endpoint AI observations '
                 'could not be loaded.</td></tr>' if _ai_unavailable else
                 _build_endpoint_ai_rows(ai_inventory, ts_now,
                                         current_user_role in ('admin', 'customer_admin', 'super_admin'),
@@ -8739,10 +8753,10 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
   <div id="endpoint-ai-section" style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:8px">
     <div>
       <div class="sec-hdr" style="margin:0;padding:0;display:flex;align-items:center;gap:10px">Endpoint AI Inventory
-    <a href="/api/fleet/ai-inventory/csv" download onclick="this.search=window.location.search" title="Endpoint score and severity export as NotAssessed; technical findings are not exported" style="font-size:12px;color:#16A34A;text-decoration:none;border:1px solid #238636;border-radius:4px;padding:3px 10px;font-weight:400;margin-left:auto">&#8659; Export CSV</a>
+    <a href="/api/fleet/ai-inventory/csv" download onclick="this.search=window.location.search" title="Legacy inventory export; technical check results are not included." style="font-size:12px;color:#16A34A;text-decoration:none;border:1px solid #238636;border-radius:4px;padding:3px 10px;font-weight:400;margin-left:auto">&#8659; Export CSV</a>
   </div>
-      <div style="font-size:12px;color:#6B7280;margin-top:4px">Agent-reported inventory and category-based priors or operator-configured heuristics, not trusted control attestations. Endpoint assessment: Not assessed. Counts represent tool entries, not distinct endpoints, across the full selected scope.</div>
-      <div style="font-size:12px;color:#6B7280;margin-top:4px">No substantiated endpoint assessment evidence is available for overall risk. Separate automated technical findings cover only three scoped checks, not overall health. NoFindingsObserved does not mean the endpoint is healthy. Historical reported heuristics are unverified context only; legacy provenance may be unavailable. Approval does not prove PHI is safe or controls are effective.</div>
+      <div style="font-size:12px;color:#6B7280;margin-top:4px">Automated technical checks show observed issues and collection coverage. They do not represent an overall security or compliance assessment.</div>
+      <div style="font-size:12px;color:#6B7280;margin-top:4px">Counts represent tool entries, not distinct endpoints, across the full selected scope.</div>
     </div>
   </div>
 
@@ -8756,18 +8770,14 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
     <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:13px 15px"><div style="font-size:23px;font-weight:700;color:#4F46E5">{_ai_running}</div><div style="font-size:11px;color:#6B7280;text-transform:uppercase;letter-spacing:.06em;margin-top:3px">Entries last reported running</div></div>
   </div>
 
-  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin-bottom:18px">
-    <div style="background:#fff;border:1px solid #E5E7EB;border-radius:7px;padding:10px 14px"><div style="font-size:18px;font-weight:700;color:#6B7280">{'Not Assessed' if _ai_unavailable else _ai_total}</div><div style="font-size:11px;color:#6B7280;letter-spacing:.06em">{'Endpoint assessment' if _ai_unavailable else 'Not Assessed'}</div></div>
-  </div>
-
     <div class="sec-hdr" style="margin-bottom:8px">Discovered Tools <span style="font-size:11px;font-weight:500;color:#9CA3AF">Sorted by latest reported observation</span></div>
   <div style="overflow-x:auto">
     <table class="dev-table" style="min-width:900px">
-      <thead><tr><th>Tool</th><th>Category</th><th>Governance</th><th>Endpoint score</th><th>Endpoint severity</th><th>Technical assessment</th><th>Last reported running</th><th>Endpoint</th><th>Source</th><th>Last Seen</th></tr></thead>
+      <thead><tr><th>Tool</th><th>Category</th><th>Governance</th><th>Technical Checks</th><th>Last reported running</th><th>Endpoint</th><th>Source</th><th>Last Seen</th></tr></thead>
       <tbody>{_ai_rows}</tbody>
     </table>
   </div>
-  <p style="font-size:12px;color:#6B7280">Governance policies apply to the exact tool name across this client organization. Restricted is a classification, not an execution block. Unverified reported values only in collapsed context; no endpoint assessment.</p>
+   <p style="font-size:12px;color:#6B7280">Governance policies apply to the exact tool name across this client organization. Restricted is a classification, not an execution block. Governance approval does not establish that technical controls are effective.</p>
   <p style="font-size:12px;color:#6B7280">Running counts reflect stored last reports, including stale entries, not real-time activity. Row freshness uses server time: reports older than 900 seconds show Unknown (stale); missing, invalid, or future report times show Unknown.</p>
   {governance_audit_html}
    </div>
@@ -9006,10 +9016,13 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
   </div>
 
   <div class="page" id="page-riskregister">
+  <div class="sec-hdr" style="margin-top:0;padding-top:0">Device Risk Summary</div>
+  <p style="font-size:12px;color:#6B7280">Prioritize devices using their latest reported failures, warnings, scan coverage and freshness. These are agent-reported findings, not independently verified risk scores or compliance assessments. Results expire after 24 hours; an agent heartbeat does not refresh a scan.</p>
+  <div id="rr-devices" style="overflow-x:auto;margin-bottom:24px" aria-live="polite">Loading device summaries...</div>
   <div class="sec-hdr" style="margin-top:0;padding-top:0">
     Open Findings Risk Register
-    <span style="font-size:12px;font-weight:400;color:#6B7280;margin-left:8px">Deduplicated across all devices · updated each scan</span>
-    <a href="/api/fleet/risk-register/csv" download style="margin-left:auto;font-size:12px;color:#16A34A;text-decoration:none;border:1px solid #238636;border-radius:4px;padding:3px 10px">&#8659; Export CSV</a>
+    <span style="font-size:12px;font-weight:400;color:#6B7280;margin-left:8px">Latest reported findings across the selected device scope</span>
+    <a href="/api/fleet/risk-register/csv" download onclick="this.search=window.location.search" style="margin-left:auto;font-size:12px;color:#16A34A;text-decoration:none;border:1px solid #238636;border-radius:4px;padding:3px 10px">&#8659; Export CSV</a>
   </div>
   <div id="rr-filters" style="display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap">
     <button class="rr-fil rr-active" onclick="rrFilter('all',this)">All</button>
@@ -12227,16 +12240,92 @@ async function downloadEvidencePackage(btn) {{
 
 let _rrData = [];
 let _rrSev = 'all';
+let _rrCanTreat = false;
 
 async function loadRiskRegister() {{
   try {{
-    const r = await fetch('/api/fleet/risk-register');
+    const r = await fetch('/api/fleet/risk-register' + window.location.search);
+    if (!r.ok) throw new Error('Unavailable');
     const d = await r.json();
-    _rrData = d.entries || [];
+    if (!Array.isArray(d.entries) || !Array.isArray(d.device_summaries)) throw new Error('Unavailable');
+    _rrData = d.entries;
+    _rrCanTreat = d.treatments_available === true;
+    renderDeviceRiskSummaries(d.device_summaries);
     renderRiskRegister();
   }} catch(e) {{
+    _rrData = [];
+    _rrCanTreat = false;
+    document.getElementById('rr-devices').textContent = 'Device summaries unavailable. No current assessment can be shown.';
     document.getElementById('rr-body').innerHTML = '<div style="color:#DC2626;font-size:13px;padding:8px 0">Failed to load risk register.</div>';
   }}
+}}
+
+function renderDeviceRiskSummaries(devices) {{
+  const el = document.getElementById('rr-devices');
+  if (!devices.length) {{
+    el.textContent = 'No devices in the selected scope.';
+    return;
+  }}
+  const labels = {{NoReport:'No report', Unknown:'Unknown', Stale:'Results expired',
+    FindingsReported:'Failures reported', WarningsReported:'Warnings reported',
+    NoIssuesReported:'No failures or warnings in evaluated checks'}};
+  const reasons = {{no_report:'Waiting for a scan report.',
+    scope_unavailable:'Waiting for a fresh report in this device organization.',
+    invalid_timestamp:'Report time could not be validated.', invalid_report:'Report could not be evaluated.',
+    no_evaluated_checks:'No evaluated checks were supplied.', invalid_findings:'Some findings could not be interpreted.',
+    stale:'Previous report expired; waiting for a fresh scan.'}};
+  const severityOrder = {{CRITICAL:0,HIGH:1,MEDIUM:2,LOW:3,INFO:4}};
+  const stamp = ts => Number.isInteger(ts) && ts >= 0 && ts <= 253402300799
+    ? new Date(ts * 1000).toISOString().replace('T',' ').replace('.000Z',' UTC') : 'Unknown';
+  const rows = [...devices].sort((a,b) =>
+    (severityOrder[a.highest_reported_severity] ?? 99) - (severityOrder[b.highest_reported_severity] ?? 99)
+    || b.counts.fail - a.counts.fail || String(a.hostname).localeCompare(String(b.hostname))
+    || String(a.device_id).localeCompare(String(b.device_id))).map(d => {{
+    const current = ['FindingsReported','WarningsReported','NoIssuesReported'].includes(d.status);
+    const c = d.counts, v = d.coverage;
+    const failures = Object.entries(c.by_severity).filter(([,n]) => n > 0)
+      .map(([s,n]) => n + ' ' + s.toLowerCase()).join(', ');
+    const unrated = c.fail - Object.values(c.by_severity).reduce((a,b) => a+b,0);
+    const severity = d.highest_reported_severity
+      ? d.highest_reported_severity.toLowerCase() + (unrated ? ' (some failures unrated)' : '')
+      : current && c.fail ? 'Unknown severity' : current ? 'None reported' : 'Unknown';
+    const counts = current ? esc(c.fail + ' failed, ' + c.warn + ' warnings')
+      + (failures ? '<div>' + esc(failures) + '</div>' : '')
+      + '<div>' + esc(c.pass + ' passed, ' + c.skip + ' skipped, ' + c.unknown + ' unclassified') + '</div>'
+      : 'Unavailable';
+    const coverage = v.status === 'Complete' ? 'Requested scans completed'
+      : v.status === 'Partial' ? 'Incomplete scan coverage' : 'Coverage unknown';
+    const tasks = v.expected_scans !== null
+      ? '<div>' + esc(v.completed_scans + ' of ' + v.expected_scans + ' requested scans completed; ' + v.failed_scans + ' failed') + '</div>' : '';
+    const findings = d.findings.filter(f => ['FAIL','WARN'].includes(f.status)).map(f =>
+      '<div><strong>' + esc(f.check_id) + '</strong>: ' + esc(f.title)
+      + ' - ' + esc(f.status === 'WARN' ? 'Warning' : (f.severity || 'Unknown severity') + ' failure')
+      + ' (' + esc(f.evidence_count + ' evidence items; ' + f.occurrence_count + ' source occurrences') + ')</div>').join('');
+    const params = new URLSearchParams(window.location.search);
+    params.set('report_id', String(d.report_id));
+    const link = d.report_id !== null
+      ? '<a target="_blank" rel="noopener" href="/fleet/device/' + esc(encodeURIComponent(d.device_id))
+        + '/dashboard?' + esc(params.toString()) + '">'
+        + (d.status === 'Stale' ? 'View previous report' : 'View source report') + '</a>' : '';
+    const details = '<details><summary>View Findings</summary>'
+      + '<div>' + esc(reasons[d.reason] || labels[d.status] || 'Unknown') + '</div>'
+      + '<div>' + esc(d.model_version) + '; agent-reported, not independently attested.</div>'
+      + '<div>Report received: ' + esc(stamp(d.received_at)) + '; expires: ' + esc(stamp(d.expires_at)) + '</div>'
+      + '<div>' + esc(v.evaluated + ' distinct checks evaluated; ' + v.skipped + ' skipped; ' + v.unknown + ' unclassified') + '</div>'
+      + '<div>Coverage describes requested scan tasks, not all applicable device controls. Warnings may indicate evidence gaps, not vulnerabilities. Risk acceptance does not remove reported failures.</div>'
+      + findings + (d.report_id !== null ? '<div>Source report #' + esc(String(d.report_id)) + '</div>' : '')
+      + link + '</details>';
+    return '<tr><td><strong>' + esc(d.hostname || d.device_id) + '</strong><div style="font-size:11px">'
+      + esc(d.device_id) + '</div></td><td>' + esc(labels[d.status] || 'Unknown')
+      + (reasons[d.reason] ? '<div>' + esc(reasons[d.reason]) + '</div>' : '')
+      + '</td><td>' + esc(severity) + '</td><td>' + counts + '</td><td>' + esc(coverage) + tasks
+      + '</td><td>' + esc(stamp(d.observed_at ?? d.received_at))
+      + '<div>' + (d.timestamp_basis === 'agent_observation' ? 'Agent observation time' : 'Server receipt time; observation time unknown')
+      + '</div></td><td>' + details + '</td></tr>';
+  }}).join('');
+  el.innerHTML = '<table class="rr-table" style="min-width:1000px"><thead><tr><th>Device</th><th>Report Status</th>'
+    + '<th>Highest Reported Failure</th><th>Findings</th><th>Scan Coverage</th><th>Report Time</th><th>Evidence</th>'
+    + '</tr></thead><tbody>' + rows + '</tbody></table>';
 }}
 
 function rrFilter(sev, btn) {{
@@ -12326,7 +12415,7 @@ function renderRiskRegister() {{
   if (!rows.length) {{
     let msg = _rrSev === 'accepted' ? 'No accepted risks.'
             : _rrSev === 'false_positive' ? 'No false positives recorded.'
-            : _rrData.length ? 'No findings at this severity.' : 'No open findings — fleet is clean.';
+            : _rrData.length ? 'No findings at this severity.' : 'No current-scope reported findings. Check device coverage and freshness above; this is not evidence of fleet safety.';
     el.innerHTML = '<div style="color:#6B7280;font-size:13px;padding:16px 0">' + msg + '</div>';
     return;
   }}
@@ -12360,16 +12449,16 @@ function renderRiskRegister() {{
       <td style="color:#6B7280">${{e.days_open}}d</td>
       <td style="white-space:nowrap">${{overrideBadge}}</td>
       <td style="white-space:nowrap">
-        <button class="rr-act-btn" data-cid="${{esc(cid)}}" onclick="rrToggleForm(this.dataset.cid,'accepted')" title="Accept this risk">Accept</button>
+        ${{_rrCanTreat ? `<button class="rr-act-btn" data-cid="${{esc(cid)}}" onclick="rrToggleForm(this.dataset.cid,'accepted')" title="Accept this risk">Accept</button>
         <button class="rr-act-btn" data-cid="${{esc(cid)}}" onclick="rrToggleForm(this.dataset.cid,'assigned')" title="Assign to someone">Assign</button>
-        <button class="rr-act-btn" data-cid="${{esc(cid)}}" onclick="${{fpAction}}" title="Mark as false positive" style="color:#6B7280">${{fpLabel}}</button>
+        <button class="rr-act-btn" data-cid="${{esc(cid)}}" onclick="${{fpAction}}" title="Mark as false positive" style="color:#6B7280">${{fpLabel}}</button>` : 'Customer-wide treatments available in the unfiltered administrator view'}}
       </td>
     </tr>`;
   }}).join('');
   el.innerHTML = fpNote + `<table class="rr-table">
     <thead><tr>
       <th>Severity</th><th>Check ID</th><th>Finding</th>
-      <th title="Hover for device list">Devices</th><th>Trend</th><th>Open</th>
+      <th title="Hover for device list">Devices</th><th>Trend</th><th title="Age of the oldest latest report contributing this finding, not first detection">Report Age</th>
       <th>Status</th><th>Actions</th>
     </tr></thead>
     <tbody>${{trs}}</tbody>
