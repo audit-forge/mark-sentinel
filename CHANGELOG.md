@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.0.92 - 2026-12-03
+
+### Responsive Device Views
+- Adapt the command-center navigation and content padding for narrow screens so the device summary and technical-check tables remain usable within horizontal-scroll containers.
+- Hold the immutable 1.0.91 candidate before publication/deployment after browser verification identified the inherited narrow-screen sidebar issue. Ship the device summary and simplified inventory together in 1.0.92.
+
 ## 1.0.91 - 2026-12-03
 
 ### Device Findings And Clearer Inventory
