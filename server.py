@@ -8435,6 +8435,18 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
 #app{{display:flex;height:100vh;overflow:hidden}}
 #sidebar{{width:240px;flex-shrink:0;background:#111827;border-right:1px solid rgba(255,255,255,0.06);display:flex;flex-direction:column;height:100vh;overflow-y:auto}}
 #main{{flex:1;overflow-y:auto;padding:28px 36px;min-width:0;background:#F9FAFB}}
+@media(max-width:760px){{
+  #app{{flex-direction:column}}
+  #sidebar{{width:100%;height:auto;max-height:30vh}}
+  #sidebar .sb-logo,#sidebar .sb-group,#sidebar .sb-group-collapse{{display:none!important}}
+  #sidebar .sb-nav{{display:flex;flex:none;overflow-x:auto;padding:8px;gap:4px}}
+  #sidebar .sb-nav>div:not(.sb-group-collapse){{display:contents!important}}
+  #sidebar .sb-nav>div>span{{white-space:nowrap;flex-shrink:0}}
+  #sidebar .sb-item{{width:auto;flex-shrink:0;white-space:nowrap;border-left:0}}
+  #sidebar .sb-footer{{flex-direction:row;flex-wrap:wrap;padding:8px 12px}}
+  #main{{padding:16px;overflow-x:hidden}}
+  .sec-hdr,.brand-bar{{flex-wrap:wrap}}
+}}
 .sb-logo{{padding:20px 16px 16px;border-bottom:1px solid rgba(255,255,255,0.07)}}
 .sb-logo-mark{{font-size:9px;letter-spacing:3px;color:#6366F1;font-weight:700;text-transform:uppercase}}
 .sb-logo-name{{font-size:15px;font-weight:800;color:#F9FAFB;letter-spacing:.5px;line-height:1.2;margin-top:3px}}
@@ -9033,7 +9045,7 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
     <button class="rr-fil" onclick="rrFilter('accepted',this)" style="margin-left:auto">Accepted Risk</button>
     <button class="rr-fil" onclick="rrFilter('false_positive',this)" style="color:#6B7280">&#128683; False Positives</button>
   </div>
-  <div id="rr-body">
+  <div id="rr-body" style="overflow-x:auto">
     <div style="color:#6B7280;font-size:13px;padding:16px 0">Loading risk register…</div>
   </div>
   </div>

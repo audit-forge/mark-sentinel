@@ -76,6 +76,21 @@ def test_client_viewer_route_is_not_widened(dashboard):
         assert dashboard.request('GET', '/api/fleet/risk-register' + query, role='client_viewer').status == 403
 
 
+def test_mobile_navigation_and_tables_keep_independent_scroll_containers(dashboard):
+    response = dashboard.request('GET', '/', role='admin')
+    assert response.status == 200
+    page = response.body.decode()
+    assert '@media(max-width:760px)' in page
+    assert '#app{flex-direction:column}' in page
+    assert '#sidebar{width:100%;height:auto;max-height:30vh}' in page
+    assert '#sidebar .sb-nav>div:not(.sb-group-collapse){display:contents!important}' in page
+    assert '#sidebar .sb-nav>div>span{white-space:nowrap;flex-shrink:0}' in page
+    assert '#main{padding:16px;overflow-x:hidden}' in page
+    assert 'id="rr-devices" style="overflow-x:auto;' in page
+    assert 'id="rr-body" style="overflow-x:auto"' in page
+    assert 'href="/logout"' in page
+
+
 def test_customer_store_is_selected_by_authenticated_session(dashboard, monkeypatch, tmp_path):
     other = dashboard.registry.create_customer('Other synthetic tenant')
     user = dashboard.registry.create_user(other['id'], 'other@example.test', 'correct-password', role='admin')
