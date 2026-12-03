@@ -1682,38 +1682,49 @@ def _report_ai_inventory(entries: list, config: dict,
 
 
 def _merge_reports(reports: list[dict]) -> dict:
-    """Merge multiple profile scan reports into one combined report."""
-    if len(reports) == 1:
-        return reports[0]
-    seen_checks: set[str] = set()
-    merged_findings: list[dict] = []
+    """Select worst checks; summary.skip counts reported outcomes, not distinct IDs."""
+    from copy import deepcopy
+
+    observed_at = int(time.time())
+    status_rank = {'FAIL': 4, 'WARN': 3, 'PASS': 2, 'SKIP': 1}
+    severity_rank = {'CRITICAL': 5, 'HIGH': 4, 'MEDIUM': 3, 'LOW': 2, 'INFO': 1}
+    selected: dict[str, dict] = {}
+    selected_ranks: dict[str, tuple] = {}
+    occurrences: dict[str, dict[str, dict]] = {}
     merged_inventory: list[dict] = []
     seen_inventory: set[tuple] = set()
     summary = {'total_evaluated': 0, 'pass': 0, 'warn': 0, 'fail': 0, 'skip': 0,
                'has_critical_fail': False, 'critical_count': 0}
     profile_names: list[str] = []
-    base = reports[0]
+    base = reports[0] if reports else {}
     for rpt in reports:
         pname = rpt.get('profile', '')
         if pname and pname not in profile_names:
             profile_names.append(pname)
+        skipped_ids = {finding.get('check_id', '') for finding in rpt.get('findings', [])
+                       if finding.get('status') == 'SKIP'}
+        if skipped_ids:
+            summary['skip'] += len(skipped_ids)
+        else:
+            # JSON scanner output omits SKIP rows, retaining only their count.
+            source_summary = rpt.get('summary')
+            skipped = source_summary.get('skip') if isinstance(source_summary, dict) else None
+            if type(skipped) is int and 0 <= skipped <= 10000:
+                summary['skip'] += skipped
         for finding in rpt.get('findings', []):
             cid = finding.get('check_id', '')
-            if cid in seen_checks:
-                continue
-            seen_checks.add(cid)
-            merged_findings.append(finding)
-            status = finding.get('status', '')
-            if status == 'PASS':
-                summary['pass'] += 1
-            elif status == 'WARN':
-                summary['warn'] += 1
-            elif status == 'FAIL':
-                summary['fail'] += 1
-                if finding.get('severity') == 'CRITICAL':
-                    summary['critical_count'] += 1
-                    summary['has_critical_fail'] = True
-            summary['total_evaluated'] += 1
+            source = deepcopy({k: v for k, v in finding.items() if k != 'occurrences'})
+            # Canonical content breaks equal-rank ties without depending on scan order.
+            content_key = json.dumps(source, sort_keys=True, separators=(',', ':'))
+            rank = (status_rank.get(source.get('status'), 0),
+                    severity_rank.get(source.get('severity'), 0), content_key)
+            if cid not in selected or rank > selected_ranks[cid]:
+                selected[cid] = deepcopy(source)
+                selected_ranks[cid] = rank
+            source['target'] = rpt.get('target', '')
+            source['profile'] = pname
+            key = json.dumps(source, sort_keys=True, separators=(',', ':'))
+            occurrences.setdefault(cid, {})[key] = source
         for finding in rpt.get('inventory_findings', []):
             key = (
                 finding.get('check_id', ''),
@@ -1723,17 +1734,41 @@ def _merge_reports(reports: list[dict]) -> dict:
             )
             if key not in seen_inventory:
                 seen_inventory.add(key)
-                merged_inventory.append(finding)
-    merged = dict(base)
+                merged_inventory.append(deepcopy(finding))
+    merged_findings = []
+    for cid in sorted(selected):
+        finding = selected[cid]
+        finding['occurrences'] = [occurrences[cid][key] for key in sorted(occurrences[cid])]
+        merged_findings.append(finding)
+        status = finding.get('status', '')
+        if status in status_rank and status != 'SKIP':
+            summary[status.lower()] += 1
+        if status != 'SKIP':
+            summary['total_evaluated'] += 1
+        if status == 'FAIL' and finding.get('severity') == 'CRITICAL':
+            summary['critical_count'] += 1
+            summary['has_critical_fail'] = True
+    merged = deepcopy(base)
     merged['target'] = ', '.join(rpt.get('target', '') for rpt in reports if rpt.get('target'))
     merged['profile'] = ', '.join(profile_names)
     merged['findings'] = merged_findings
     merged['inventory_findings'] = merged_inventory
     merged['summary'] = summary
+    source_times = [rpt['observed_at'] for rpt in reports
+                    if type(rpt.get('observed_at')) is int]
+    merged['observed_at'] = min(source_times) if source_times else observed_at
+    merged['scan_coverage'] = {
+        'model_version': 'scanner_coverage_v1',
+        'expected_scans': len(reports),
+        'completed_scans': len(reports),
+        'failed_scans': 0,
+        'aggregation_version': 'worst_check_v1',
+    }
     return merged
 
 
 def run_cycle(config: dict) -> bool:
+    observed_at = int(time.time())
     targets    = _scan_targets(config)
     profiles   = [p.strip() for p in config.get('profile', 'default').split(',') if p.strip()] or ['default']
     device_id  = _device_id()
@@ -1752,12 +1787,19 @@ def run_cycle(config: dict) -> bool:
             s = rpt.get('summary', {})
             log.info('Target %s, profile %s — FAIL:%d WARN:%d PASS:%d', target, profile,
                      s.get('fail', 0), s.get('warn', 0), s.get('pass', 0))
-            reports.append(rpt)
+            reports.append({**rpt, 'target': target, 'profile': profile})
 
     if not reports:
         return False
 
     report = _merge_reports(reports)
+    report['observed_at'] = observed_at
+    expected_scans = len(targets) * len(profiles)
+    report['scan_coverage'].update(
+        expected_scans=expected_scans,
+        completed_scans=len(reports),
+        failed_scans=expected_scans - len(reports),
+    )
     _notify_critical_findings(report)
     return report_to_server(report, config, device_id, hostname)
 
@@ -2068,6 +2110,22 @@ def main() -> None:
             from connectors import endpoint_technical_evidence as collector
             from connectors import endpoint_technical_assessment as engine
             observed_at = 1000
+            aggregation = _merge_reports([
+                {'target': 'fixture-a', 'profile': 'default', 'findings': [
+                    {'check_id': 'runtime-check', 'status': 'PASS', 'severity': 'LOW'}]},
+                {'target': 'fixture-b', 'profile': 'default', 'findings': [
+                    {'check_id': 'runtime-check', 'status': 'FAIL', 'severity': 'HIGH'}]},
+            ])
+            if (len(aggregation['findings']) != 1
+                    or aggregation['findings'][0]['status'] != 'FAIL'
+                    or aggregation['findings'][0]['severity'] != 'HIGH'
+                    or len(aggregation['findings'][0]['occurrences']) != 2
+                    or aggregation['summary']['total_evaluated'] != 1
+                    or aggregation['scan_coverage'] != {
+                        'model_version': 'scanner_coverage_v1', 'expected_scans': 2,
+                        'completed_scans': 2, 'failed_scans': 0,
+                        'aggregation_version': 'worst_check_v1'}):
+                raise RuntimeError('unexpected scanner aggregation fixture')
             executable = 'opencode.exe' if os.name == 'nt' else 'opencode'
             process = SimpleNamespace(
                 pid=7, info={'name': 'opencode'},

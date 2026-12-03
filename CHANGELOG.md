@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.0.91 - 2026-12-03
+
+### Device Findings And Clearer Inventory
+- Add a scoped Device Risk Summary to the risk register, showing highest reported failure severity, deduplicated finding counts, requested-scan coverage, report freshness, and exact source-report links. Do not invent an overall device risk score.
+- Bind new reports to their server-owned device organization and assignment generation. Legacy reports are not retroactively bound; organization moves require fresh evidence. Expire device summaries after 24 hours independently of heartbeats.
+- Preserve worst per-check outcomes and source occurrences across scan targets/profiles, retain skipped outcomes, and expose failed scan tasks instead of implying complete coverage.
+- Correct register aggregation to count distinct devices and preserve actual status/severity pairs. Apply client-organization read scope and prevent customer-wide treatment notes from appearing in scoped views.
+- Simplify Endpoint AI Inventory to one Technical Checks column with plain-language status, coverage, freshness and expandable details. Remove competing overall-risk columns and historical heuristic UI without changing endpoint API/CSV contracts.
+
 ## 1.0.90 - 2026-12-02
 
 ### Automatic Endpoint Technical Assessment

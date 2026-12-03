@@ -19,6 +19,10 @@ from contextlib import closing
 from pathlib import Path
 
 from connectors.endpoint_ai_risk import NOT_ASSESSED, unassessed_risk_counts
+from connectors.device_risk_summary import (
+    SEVERITIES, STATUS_RANK, _report_findings, _scope_matches,
+    present_device_risk_summary,
+)
 
 
 _DB_NAME_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,128}\.(db|sqlite3?)")
@@ -705,6 +709,20 @@ class AgentStore:
                     SET last_snapshot_id=NULL, present_in_snapshot=0
                     WHERE device_id=NEW.device_id;
                 END""")
+            if 'risk_scope_generation' not in cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN risk_scope_generation INTEGER NOT NULL DEFAULT 0")
+            report_cols = {r[1] for r in conn.execute("PRAGMA table_info(reports)")}
+            for column, kind in (('client_org_id', 'TEXT'), ('scope_bound', 'INTEGER'),
+                                 ('risk_scope_generation', 'INTEGER')):
+                if column not in report_cols:
+                    conn.execute(f"ALTER TABLE reports ADD COLUMN {column} {kind}")
+            conn.execute("""CREATE TRIGGER IF NOT EXISTS device_risk_scope_generation
+                AFTER UPDATE OF client_org_id ON devices
+                WHEN OLD.client_org_id IS NOT NEW.client_org_id
+                BEGIN
+                    UPDATE devices SET risk_scope_generation=OLD.risk_scope_generation+1
+                    WHERE device_id=NEW.device_id;
+                END""")
             # protected_cloud_assets: add ai_only column for existing tables
             pca_cols = {r[1] for r in conn.execute("PRAGMA table_info(protected_cloud_assets)")}
             if 'ai_only' not in pca_cols:
@@ -788,6 +806,8 @@ class AgentStore:
         cleared. Pass an actual org id to (re)assign the device."""
         now = int(time.time())
         summary = report.get('summary', {})
+        if not isinstance(summary, dict):
+            summary = {}
         with self._lock, self._conn() as conn:
             conn.execute("""
                 INSERT INTO devices
@@ -802,11 +822,14 @@ class AgentStore:
                     last_seen     = excluded.last_seen
             """, (device_id, hostname, platform, agent_version, ip_address, client_org_id or None, now, now))
 
+            binding = conn.execute("""SELECT client_org_id, risk_scope_generation
+                FROM devices WHERE device_id=?""", (device_id,)).fetchone()
             conn.execute("""
                 INSERT INTO reports
                     (device_id, received_at, scan_date, profile, mode, target,
-                     fail_count, warn_count, pass_count, report_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     fail_count, warn_count, pass_count, report_json,
+                     client_org_id, scope_bound, risk_scope_generation)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
             """, (
                 device_id, now,
                 report.get('scan_date', ''),
@@ -817,7 +840,54 @@ class AgentStore:
                 summary.get('warn', 0),
                 summary.get('pass', 0),
                 json.dumps(report),
+                binding['client_org_id'], binding['risk_scope_generation'],
             ))
+
+    def list_device_risk_summaries(self, client_org_id=None, now=None) -> list[dict]:
+        """All scoped devices, projected from the latest full server-bound report."""
+        clause, params = '', ()
+        if client_org_id == '':
+            clause = " WHERE COALESCE(d.client_org_id, '') = ''"
+        elif client_org_id is not None:
+            clause, params = ' WHERE d.client_org_id = ?', (client_org_id,)
+        with self._lock, self._conn() as conn:
+            rows = conn.execute("""SELECT d.*, r.id AS report_id, r.received_at,
+                r.report_json, r.client_org_id AS report_org, r.scope_bound,
+                r.risk_scope_generation AS report_generation
+                FROM devices d LEFT JOIN reports r ON r.id=(
+                    SELECT id FROM reports WHERE device_id=d.device_id
+                    ORDER BY received_at DESC, id DESC LIMIT 1)
+                """ + clause + " ORDER BY d.device_id", params).fetchall()
+        result = []
+        for row in rows:
+            device = dict(row)
+            report = None if row['report_id'] is None else {
+                'id': row['report_id'], 'received_at': row['received_at'],
+                'report_json': row['report_json'], 'client_org_id': row['report_org'],
+                'scope_bound': row['scope_bound'], 'risk_scope_generation': row['report_generation'],
+            }
+            result.append(present_device_risk_summary(device, report, now))
+        return result
+
+    def get_device_risk_report(self, device_id, report_id, client_org_id=None):
+        """Read the exact referenced report only while its device scope still matches."""
+        if type(report_id) is not int or not 0 < report_id <= 2**63 - 1:
+            return None
+        with self._lock, self._conn() as conn:
+            device = conn.execute('SELECT * FROM devices WHERE device_id=?', (device_id,)).fetchone()
+            if device is None:
+                return None
+            if client_org_id is not None and (device['client_org_id'] or '') != client_org_id:
+                return None
+            report = conn.execute('SELECT * FROM reports WHERE id=? AND device_id=?',
+                                  (report_id, device_id)).fetchone()
+            if report is None or not _scope_matches(dict(device), dict(report)):
+                return None
+        try:
+            data = json.loads(report['report_json'])
+        except (ValueError, TypeError, RecursionError):
+            return None
+        return data if isinstance(data, dict) else None
 
     def list_devices(self, client_org_id: str | None = None) -> list[dict]:
         """Return all devices with their latest scan summary.
@@ -994,50 +1064,41 @@ class AgentStore:
             """, (device_id,)).fetchone()
         return json.loads(row['report_json']) if row else None
 
-    def get_risk_register(self) -> list[dict]:
-        """Return deduplicated open FAIL/WARN findings across all devices with trend info."""
+    def get_risk_register(self, client_org_id=None) -> list[dict]:
+        """Current bound FAIL/WARN evidence; workflow overrides never suppress it."""
         now = int(time.time())
+        clause, params = '', ()
+        if client_org_id == '':
+            clause = " WHERE COALESCE(d.client_org_id, '') = ''"
+        elif client_org_id is not None:
+            clause, params = ' WHERE d.client_org_id=?', (client_org_id,)
         with self._lock, self._conn() as conn:
-            latest_rows = conn.execute("""
-                SELECT r.device_id, d.hostname, r.received_at, r.report_json
-                FROM reports r
-                JOIN devices d ON d.device_id = r.device_id
-                WHERE r.received_at = (
-                    SELECT MAX(r2.received_at) FROM reports r2 WHERE r2.device_id = r.device_id
-                )
-                ORDER BY r.received_at DESC
-            """).fetchall()
-            prev_rows = conn.execute("""
-                SELECT r.device_id, r.report_json
-                FROM reports r
-                WHERE r.received_at = (
-                    SELECT r2.received_at FROM reports r2
-                    WHERE r2.device_id = r.device_id
-                    ORDER BY r2.received_at DESC LIMIT 1 OFFSET 1
-                )
-            """).fetchall()
-
-        prev_failing: dict[str, set] = {}
-        for row in prev_rows:
-            prev_data = json.loads(row['report_json'])
-            prev_failing[row['device_id']] = {
-                f['check_id'] for f in prev_data.get('findings', prev_data.get('results', []))
-                if f.get('status') in ('FAIL', 'WARN')
-            }
-
+            devices = conn.execute('SELECT d.* FROM devices d' + clause +
+                                   ' ORDER BY d.device_id', params).fetchall()
+            snapshots = []
+            for device in devices:
+                reports = conn.execute("""SELECT * FROM reports WHERE device_id=?
+                    ORDER BY received_at DESC, id DESC LIMIT 2""", (device['device_id'],)).fetchall()
+                snapshots.append((dict(device), [dict(r) for r in reports]))
+            # Legacy treatments are customer-wide, not org-bound evidence.
+            overrides = ({r['check_id']: dict(r) for r in conn.execute('SELECT * FROM risk_overrides')}
+                         if client_org_id is None else {})
         findings_map: dict[str, dict] = {}
-        for row in latest_rows:
-            device_id = row['device_id']
-            hostname = row['hostname']
+        for device, reports in snapshots:
+            if not reports or not _scope_matches(device, reports[0]):
+                continue
+            row = reports[0]
             received_at = row['received_at']
-            data = json.loads(row['report_json'])
-            prev_ids = prev_failing.get(device_id, set())
-            for f in data.get('findings', data.get('results', [])):
-                if f.get('status') not in ('FAIL', 'WARN'):
+            _, findings, _ = _report_findings(row['report_json'])
+            prev_ids = set()
+            if (len(reports) > 1 and _scope_matches(device, reports[1])
+                    and all(row[key] == reports[1][key] for key in ('profile', 'mode', 'target'))):
+                _, previous, _ = _report_findings(reports[1]['report_json'])
+                prev_ids = {f['check_id'] for f in previous if f['status'] in ('FAIL', 'WARN')}
+            for f in findings:
+                if f['status'] not in ('FAIL', 'WARN'):
                     continue
-                check_id = f.get('check_id', '')
-                if not check_id:
-                    continue
+                check_id = f['check_id']
                 if check_id not in findings_map:
                     findings_map[check_id] = {
                         'check_id': check_id,
@@ -1050,15 +1111,16 @@ class AgentStore:
                         'first_seen_ts': received_at,
                     }
                 entry = findings_map[check_id]
-                entry['affected_devices'].append(hostname)
+                # Keep status/severity paired to an actual reported result.
+                def severity_rank(severity):
+                    return SEVERITIES.index(severity) if severity in SEVERITIES else 99
+                if ((STATUS_RANK[f['status']], -severity_rank(f['severity']))
+                        > (STATUS_RANK[entry['status']], -severity_rank(entry['severity']))):
+                    entry.update({key: f[key] for key in ('title', 'severity', 'category', 'status')})
+                entry['affected_devices'].append(device['hostname'])
                 if check_id in prev_ids:
                     entry['recurring_count'] += 1
                 entry['first_seen_ts'] = min(entry['first_seen_ts'], received_at)
-
-        overrides = {}
-        with self._lock, self._conn() as conn:
-            for row in conn.execute("SELECT * FROM risk_overrides").fetchall():
-                overrides[row['check_id']] = dict(row)
 
         result = []
         for entry in findings_map.values():
@@ -1066,6 +1128,8 @@ class AgentStore:
             trend = 'Recurring' if entry['recurring_count'] > 0 else 'New'
             days_open = max(1, (now - entry['first_seen_ts']) // 86400)
             ov = overrides.get(entry['check_id'], {})
+            if ov.get('expires_at') is not None and ov['expires_at'] <= now:
+                ov = {}
             result.append({
                 'check_id': entry['check_id'],
                 'title': entry['title'],
@@ -1083,8 +1147,8 @@ class AgentStore:
                 'override_by':       ov.get('created_by', ''),
             })
 
-        sev_order = {'CRITICAL': 0, 'HIGH': 1, 'MEDIUM': 2, 'LOW': 3}
-        result.sort(key=lambda x: (sev_order.get(x['severity'], 99), -x['affected_count']))
+        sev_order = {severity: index for index, severity in enumerate(SEVERITIES)}
+        result.sort(key=lambda x: (sev_order.get(x['severity'], 99), -x['affected_count'], x['check_id']))
         return result
 
     def upsert_risk_override(self, check_id: str, action: str, assignee: str,

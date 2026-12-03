@@ -262,7 +262,7 @@ def test_risk_register_and_issue_modal_keep_check_ids_out_of_code(dashboard, pay
     script = max(Document(dashboard([])).scripts, key=len)
     result = run_js(
         'const payload=' + json.dumps(payload) + ';\n'
-        + 'let _rrSev="all"; let _rrData=[{check_id:payload,title:payload,severity:"HIGH",'
+        + 'let _rrCanTreat=true; let _rrSev="all"; let _rrData=[{check_id:payload,title:payload,severity:"HIGH",'
         + 'affected_devices:[payload],affected_count:1,days_open:1}];\n'
         + 'let _activeIssuesCache=[{check_id:payload,title:payload,hostname:payload,severity:payload}];\n'
         + 'let _hasRemediationAccess=true; const panel={}; let modal;\n'
