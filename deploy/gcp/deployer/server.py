@@ -182,9 +182,23 @@ def _customer_db(customer_id: str) -> sqlite3.Connection:
 
 
 def _existing_data_db(customer_id: str | None, filename: str) -> sqlite3.Connection:
+    if filename not in {"sentinel.db", "agents.db"}:
+        raise sqlite3.OperationalError("Invalid cleanup database")
     root = Path(os.path.abspath(DATA_ROOT))
-    path = root / customer_id / filename if customer_id is not None else root / filename
-    if any(part.is_symlink() for part in (path, *path.parents)) or not path.is_file():
+    directory = str(root)
+    if customer_id is not None:
+        if not isinstance(customer_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", customer_id):
+            raise sqlite3.OperationalError("Invalid cleanup customer")
+        directory = os.path.abspath(root / re.sub(r"[^a-z0-9-]", "", customer_id))
+        if not directory.startswith(str(root) + os.sep):
+            raise sqlite3.OperationalError("Cleanup database unavailable")
+    path = os.path.abspath(os.path.join(directory, filename))
+    if not path.startswith(str(root) + os.sep):
+        raise sqlite3.OperationalError("Cleanup database unavailable")
+    directory, path = Path(directory), Path(path)
+    if any(part.is_symlink() for part in (root, *root.parents)):
+        raise sqlite3.OperationalError("Cleanup database unavailable")
+    if directory.is_symlink() or path.is_symlink() or not path.is_file():
         raise sqlite3.OperationalError("Cleanup database unavailable")
     return sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=10)
 

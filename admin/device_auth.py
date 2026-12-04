@@ -114,16 +114,34 @@ def _customer(conn, customer_id):
     return row
 
 
+def _device_db_path(customer_id, filename):
+    """Return an existing, bounded authority database without following links."""
+    if not isinstance(customer_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", customer_id):
+        raise sqlite3.OperationalError("Invalid fleet customer")
+    customer = re.sub(r"[^a-z0-9-]", "", customer_id)
+    if filename not in {"customers.db", "agents.db"}:
+        raise sqlite3.OperationalError("Invalid authority database")
+    root = Path(os.path.abspath(os.environ.get("CUSTOMER_DATA_ROOT", "/data")))
+    directory = os.path.abspath(root / customer)
+    path = os.path.abspath(os.path.join(directory, filename))
+    if not directory.startswith(str(root) + os.sep) or not path.startswith(str(root) + os.sep):
+        raise sqlite3.OperationalError("Authority database unavailable")
+    directory, path = Path(directory), Path(path)
+    if any(part.is_symlink() for part in (root, *root.parents)):
+        raise sqlite3.OperationalError("Authority database unavailable")
+    if directory.is_symlink() or path.is_symlink() or not path.is_file():
+        raise sqlite3.OperationalError("Authority database unavailable")
+    return path
+
+
 def _org_valid(customer_id, org_id):
     if org_id is None:
         return True
     # Read the existing per-customer registry, never create a missing database
     # and never allow a customer id or symlink to escape the configured root.
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", customer_id):
-        return False
-    root = Path(os.path.abspath(os.environ.get("CUSTOMER_DATA_ROOT", "/data")))
-    path = root / customer_id / "customers.db"
-    if any(part.is_symlink() for part in (path, *path.parents)) or not path.is_file():
+    try:
+        path = _device_db_path(customer_id, "customers.db")
+    except (sqlite3.Error, OSError):
         return False
     conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
     try:
@@ -154,13 +172,8 @@ def _check_org_scope(user, org_id):
 
 def _device_owner(conn, customer_id, device_id):
     """Fleet assignment wins; a deleted device retains its central ownership."""
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", customer_id):
-        raise sqlite3.OperationalError("Invalid fleet customer")
-    root = Path(os.path.abspath(os.environ.get("CUSTOMER_DATA_ROOT", "/data")))
-    path = root / customer_id / "agents.db"
     try:
-        if any(part.is_symlink() for part in (path, *path.parents)) or not path.is_file():
-            raise sqlite3.OperationalError("Fleet database unavailable")
+        path = _device_db_path(customer_id, "agents.db")
     except OSError:
         raise sqlite3.OperationalError("Fleet database unavailable") from None
     fleet = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)

@@ -15,6 +15,7 @@ import threading
 import time
 import os
 import re
+import tempfile
 from contextlib import closing
 from pathlib import Path
 
@@ -35,96 +36,63 @@ class AccessEventPrivacyError(RuntimeError):
         super().__init__('Access-event privacy protection unavailable')
 
 
-# Top-level directories directly under the filesystem root where an application
-# database must never live. An absolute path whose first component names one of
-# these is rejected even when it carries no ".." segment, because such a path
-# would otherwise bypass the traversal guard and target an operator-uncontrolled
-# location (e.g. /etc/agents.db). Anything else is treated as an operator-owned
-# data root (derived from the path's own parent): /app/data, a per-customer
-# mount, or a test tmp_path are all accepted.
-_SYSTEM_DIR_NAMES = frozenset({
-    'etc', 'proc', 'sys', 'dev', 'boot', 'root', 'usr', 'bin', 'sbin',
-    'lib', 'lib64', 'run',
-})
-
-
 def _assert_absolute_under_approved_root(p: Path,
                                          root: Path | None,
                                          env_var: str,
-                                         label: str) -> None:
-    """Reject an absolute path that escapes the approved data root.
-
-    The approved root is resolved, in priority order, from an explicit ``root``
-    argument, the ``env_var`` environment variable, or — as a derived fallback
-    — the path's own parent, provided that parent is not a system-controlled
-    directory. The env/parameter path is a strict allowlist (containment is
-    checked on the resolved path so a symlink cannot redirect outside the
-    root). The derived fallback keeps operator-managed data directories
-    usable without extra configuration while still blocking absolute paths
-    into system directories.
-    """
-    approved: Path | None = None
-    if root is not None:
-        approved = Path(root)
+                                         label: str) -> Path:
+    """Bound a path lexically before probing it; never infer trust from it."""
+    configured = root if root is not None else os.environ.get(env_var)
+    if configured is not None:
+        roots = (Path(os.path.abspath(configured)),)
     else:
-        env_root = os.environ.get(env_var)
-        if env_root:
-            approved = Path(env_root)
-
-    if approved is not None:
-        try:
-            resolved = p.resolve(strict=False)
-            approved_resolved = approved.resolve(strict=False)
-        except OSError as exc:
-            raise ValueError(
-                f"{label} must resolve under the approved data root"
-            ) from exc
-        try:
-            resolved.relative_to(approved_resolved)
-        except ValueError as exc:
-            raise ValueError(
-                f"{label} must resolve under the approved data root"
-            ) from exc
-        return
-
-    parent = p.parent
-    parts = parent.parts
-    if parts == ('/',):
-        raise ValueError(
-            f"{label} must not live directly under the filesystem root"
-        )
-    if len(parts) >= 2 and parts[0] == '/' and parts[1] in _SYSTEM_DIR_NAMES:
-        raise ValueError(
-            f"{label} must not target a system-controlled directory"
-        )
+        # Existing local/container stores and temporary fixtures remain supported.
+        roots = (Path(__file__).resolve().parent / "data", Path("/app/data"),
+                 Path(tempfile.gettempdir()).resolve())
+    normalized = os.path.abspath(p)
+    if configured is None:
+        # macOS exposes its trusted temp directory through the /var alias.
+        # Canonicalize that fixed prefix, not an arbitrary caller-controlled path.
+        temporary = os.path.abspath(tempfile.gettempdir())
+        canonical_temporary = str(roots[-1])
+        if temporary != canonical_temporary and normalized.startswith(temporary + os.sep):
+            normalized = canonical_temporary + normalized[len(temporary):]
+    for approved in roots:
+        if not normalized.startswith(str(approved) + os.sep):
+            continue
+        relative = Path(normalized).relative_to(approved)
+        if not relative.parts or ".." in relative.parts:
+            raise ValueError(f"{label} must be under the approved data root")
+        # Reconstruct only allowlisted components, not a user-supplied parent.
+        safe_parts = [re.sub(r"[^A-Za-z0-9._-]", "", part) for part in relative.parts]
+        if tuple(safe_parts) != relative.parts:
+            raise ValueError(f"{label} contains unsafe path components")
+        candidate = approved.joinpath(*safe_parts)
+        if not candidate.is_relative_to(approved):
+            raise ValueError(f"{label} must be under the approved data root")
+        if any(part.is_symlink() for part in (approved, *approved.parents)):
+            raise ValueError(f"{label} root must not be a symlink")
+        current = approved
+        for part in safe_parts:
+            current = current / part
+            if current.is_symlink():
+                raise ValueError(f"{label} must not contain a symlink")
+        return candidate
+    raise ValueError(f"{label} must be under the approved data root")
 
 
 def _validate_db_path(db_path: Path, root: Path | None = None) -> Path:
-    """Reject path traversal, unsafe filenames, and absolute paths that escape
-    the approved data root for the agent store database.
-
-    db_path is built upstream from a customer_id; this helper is
-    defence-in-depth so an unvalidated identifier can never traverse out of the
-    customer data root or create arbitrary database files. ``..`` traversal is
-    always rejected. Absolute paths are accepted only when they resolve under
-    the approved data root (an explicit ``root`` argument, the
-    ``SENTINEL_DATA_ROOT`` env var, or — as a derived fallback — the path's own
-    parent provided it is not a system-controlled directory such as ``/etc``);
-    an absolute path like ``/etc/agents.db`` is rejected while
-    ``/app/data/agents.db`` and a test ``tmp_path/agents.db`` are accepted.
-    Symlinked parent directories are rejected separately in ``AgentStore``
-    so a planted symlink cannot redirect the SQLite store outside the
-    operator-controlled root.
-    """
+    """Reject traversal and symlinks under explicit or fixed legacy data roots."""
     p = Path(db_path)
     parts = p.parts
     if ".." in parts:
         raise ValueError("db path must not contain parent-directory traversal")
     if not _DB_NAME_PATTERN.fullmatch(p.name):
         raise ValueError("db filename must be a safe .db/.sqlite name")
-    if p.is_absolute():
-        _assert_absolute_under_approved_root(p, root, "SENTINEL_DATA_ROOT", "db path")
-    return p
+    absolute = Path(os.path.abspath(p))
+    if not p.is_absolute() and root is None and not os.environ.get("SENTINEL_DATA_ROOT"):
+        root = Path.cwd()
+    safe = _assert_absolute_under_approved_root(absolute, root, "SENTINEL_DATA_ROOT", "db path")
+    return safe if p.is_absolute() else safe.relative_to(Path.cwd())
 
 
 class AgentScopeMismatch(Exception):
@@ -134,14 +102,15 @@ class AgentScopeMismatch(Exception):
 class AgentStore:
     """Thread-safe SQLite store for distributed agent scan reports."""
 
-    def __init__(self, db_path: Path):
-        self._path = _validate_db_path(db_path)
+    def __init__(self, db_path: Path, *, root: Path | None = None):
+        self._path = _validate_db_path(db_path, root)
         parent = self._path.parent
         if parent.is_symlink():
             raise ValueError("db parent directory must not be a symlink")
         parent.mkdir(parents=True, exist_ok=True)
         if parent.is_symlink():
             raise ValueError("db parent directory must not be a symlink")
+        _validate_db_path(self._path, root)
         self._lock = threading.Lock()
         self._init_db()
 
