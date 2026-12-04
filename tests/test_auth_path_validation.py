@@ -87,6 +87,13 @@ def test_broker_valid_existing_and_missing_databases(broker, tmp_path):
     assert not (tmp_path / "missing").exists()
 
 
+@pytest.mark.parametrize('customer,filename', [(None, 'agents.db'), ('acme', 'sentinel.db')])
+def test_broker_separates_authority_and_customer_database_roles(broker, monkeypatch, customer, filename):
+    monkeypatch.setattr(Path, 'is_symlink', lambda *_: pytest.fail('invalid database role reached filesystem'))
+    with pytest.raises(sqlite3.OperationalError):
+        broker._existing_data_db(customer, filename)
+
+
 @pytest.mark.parametrize("path", ["../escape.db", "a/../agents.db", "/etc/agents.db", "/unapproved-mount/agents.db"])
 def test_store_rejects_unbounded_paths_before_io(monkeypatch, path):
     monkeypatch.delenv("SENTINEL_DATA_ROOT", raising=False)
