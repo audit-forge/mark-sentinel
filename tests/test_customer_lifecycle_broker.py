@@ -122,11 +122,16 @@ def test_lifecycle_broker_rejects_invalid_stale_agent_customer_ids():
 
 def test_lifecycle_broker_only_removes_a_device_that_stayed_stale(tmp_path, monkeypatch):
     broker = _load_broker()
+    monkeypatch.setattr(broker, "DATA_ROOT", str(tmp_path))
+    with sqlite3.connect(tmp_path / "sentinel.db") as conn:
+        conn.execute("CREATE TABLE device_credentials (customer_id TEXT, device_id TEXT, token_hash TEXT, active INTEGER, generation INTEGER, created_at INTEGER, revoked_at INTEGER, client_org_id TEXT, PRIMARY KEY(customer_id, device_id))")
+        conn.execute("CREATE TABLE enrollment_grants (customer_id TEXT, device_id TEXT, used_at INTEGER, revoked_at INTEGER)")
     database = tmp_path / "agents.db"
     with sqlite3.connect(database) as conn:
-        conn.execute("CREATE TABLE devices (device_id TEXT, hostname TEXT, platform TEXT, last_seen INTEGER)")
-        conn.execute("INSERT INTO devices VALUES ('still-stale', 'old-host', 'linux', 1)")
-        conn.execute("INSERT INTO devices VALUES ('reported-again', 'new-host', 'linux', 2)")
+        conn.execute("CREATE TABLE devices (device_id TEXT, hostname TEXT, platform TEXT, last_seen INTEGER, client_org_id TEXT, agent_credential_generation INTEGER)")
+        conn.execute("CREATE TABLE device_credential_tombstones (device_id TEXT PRIMARY KEY, revoked_generation INTEGER NOT NULL, client_org_id TEXT)")
+        conn.execute("INSERT INTO devices VALUES ('still-stale', 'old-host', 'linux', 1, NULL, NULL)")
+        conn.execute("INSERT INTO devices VALUES ('reported-again', 'new-host', 'linux', 2, NULL, NULL)")
     monkeypatch.setattr(broker, "_customer_db", lambda _customer_id: sqlite3.connect(database))
     monkeypatch.setattr(broker.time, "time", lambda: broker.STALE_REMOVAL_SECONDS + 100)
 

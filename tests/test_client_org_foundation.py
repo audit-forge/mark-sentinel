@@ -474,6 +474,8 @@ def admin_db(tmp_path, monkeypatch):
     db = importlib.import_module("db")
     monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "sentinel.db"))
     db.init_db()
+    with db.get_conn() as conn:
+        conn.execute("INSERT INTO customers (id,name,created_at) VALUES ('acme','Acme','2026-01-01')")
     return db
 
 
@@ -555,6 +557,8 @@ def test_revalidate_user_tolerates_a_database_predating_the_org_column(
                  "created_at TEXT, active INTEGER NOT NULL DEFAULT 1)")
     conn.execute("INSERT INTO users VALUES ('u1','a@acme.test','x','customer_admin',"
                  "'acme','2026-07-25T00:00:00+00:00',1)")
+    conn.execute("CREATE TABLE customers (id TEXT PRIMARY KEY, active INTEGER)")
+    conn.execute("INSERT INTO customers VALUES ('acme',1)")
     conn.commit()
     conn.close()
     monkeypatch.setattr(db, "DB_PATH", str(legacy))
@@ -566,13 +570,14 @@ def test_revalidate_user_tolerates_a_database_predating_the_org_column(
 # -- admin app, end to end: a live token against a changed user row -----------
 
 @pytest.fixture
-def admin_auth(admin_db):
+def admin_auth(admin_db, monkeypatch):
     """admin/auth.py, which needs the admin container's own dependencies."""
     pytest.importorskip("jwt")
     pytest.importorskip("fastapi")
     pytest.importorskip("passlib")
+    monkeypatch.setenv("SECRET_KEY", "client-org-session-test-key-not-for-production")
     auth = importlib.import_module("auth")
-    assert auth.revalidate_user is admin_db.revalidate_user, \
+    assert auth.revalidate_user_session is admin_db.revalidate_user_session, \
         "auth.py must revalidate against the same db module the fixture patched"
     return auth
 
@@ -585,8 +590,7 @@ def _cookie_request(token):
 def test_a_token_minted_before_an_org_move_carries_the_new_org(admin_db, admin_auth):
     _add_admin_user(admin_db, "u1", "viewer@acme.test", "client_viewer",
                     customer_id="acme", client_org_id="org-a")
-    token = admin_auth.create_token("u1", "client_viewer", "acme",
-                                    "viewer@acme.test", "org-a")
+    token = admin_auth.create_user_session_token("u1", expected_password_hash="x")
     assert admin_auth.get_current_user(_cookie_request(token))["client_org_id"] == "org-a"
 
     with admin_db.get_conn() as conn:
@@ -599,7 +603,7 @@ def test_a_token_minted_before_an_org_move_carries_the_new_org(admin_db, admin_a
 def test_a_token_minted_before_a_role_change_carries_the_new_role(admin_db, admin_auth):
     _add_admin_user(admin_db, "u1", "boss@acme.test", "customer_admin",
                     customer_id="acme")
-    token = admin_auth.create_token("u1", "customer_admin", "acme", "boss@acme.test")
+    token = admin_auth.create_user_session_token("u1", expected_password_hash="x")
     with admin_db.get_conn() as conn:
         conn.execute("UPDATE users SET role='client_viewer', client_org_id='org-a' "
                      "WHERE id='u1'")
@@ -612,7 +616,7 @@ def test_deactivating_a_user_kills_their_live_token(admin_db, admin_auth):
     from fastapi import HTTPException
     _add_admin_user(admin_db, "u1", "fired@acme.test", "customer_admin",
                     customer_id="acme")
-    token = admin_auth.create_token("u1", "customer_admin", "acme", "fired@acme.test")
+    token = admin_auth.create_user_session_token("u1", expected_password_hash="x")
     assert admin_auth.get_current_user(_cookie_request(token))["role"] == "customer_admin"
 
     with admin_db.get_conn() as conn:
@@ -632,8 +636,10 @@ def test_a_stale_super_admin_claim_does_not_survive_revalidation(admin_db, admin
     """A validly *signed* token only proves who is calling -- the users table
     decides whether they are still a super_admin."""
     from fastapi import HTTPException
-    _add_admin_user(admin_db, "u1", "user@acme.test", "user", customer_id="acme")
-    token = admin_auth.create_token("u1", "super_admin", None, "user@acme.test")
+    _add_admin_user(admin_db, "u1", "user@acme.test", "super_admin")
+    token = admin_auth.create_user_session_token("u1", expected_password_hash="x")
+    with admin_db.get_conn() as conn:
+        conn.execute("UPDATE users SET role='user', customer_id='acme' WHERE id='u1'")
     user = admin_auth.get_current_user(_cookie_request(token))
     assert user["role"] == "user"
     assert user["customer_id"] == "acme"
@@ -645,7 +651,7 @@ def test_a_stale_super_admin_claim_does_not_survive_revalidation(admin_db, admin
 def test_a_demoted_super_admin_loses_access_on_the_next_request(admin_db, admin_auth):
     from fastapi import HTTPException
     _add_admin_user(admin_db, "root", "admin@arckon.local", "super_admin")
-    token = admin_auth.create_token("root", "super_admin", None, "admin@arckon.local")
+    token = admin_auth.create_user_session_token("root", expected_password_hash="x")
     assert admin_auth.require_super_admin(_cookie_request(token))["role"] == "super_admin"
 
     with admin_db.get_conn() as conn:
@@ -660,7 +666,7 @@ def test_a_valid_msp_admin_session_is_unchanged(admin_db, admin_auth):
     email, same customer, same role."""
     _add_admin_user(admin_db, "u1", "msp@acme.test", "customer_admin",
                     customer_id="acme")
-    token = admin_auth.create_token("u1", "customer_admin", "acme", "msp@acme.test")
+    token = admin_auth.create_user_session_token("u1", expected_password_hash="x")
     user = admin_auth.get_current_user(_cookie_request(token))
     assert user["sub"] == "u1"
     assert user["email"] == "msp@acme.test"

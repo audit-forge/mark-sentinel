@@ -68,7 +68,8 @@ def test_cycle_preserves_inventory_and_delivery(monkeypatch, caplog, facts,
         assert warning.exc_info is None
 
 
-def test_technical_report_keeps_legacy_transport(monkeypatch, facts):
+def test_technical_report_keeps_configured_transport(monkeypatch, facts):
+    device_token = 'D' * 43
     request = Mock()
     request.__enter__ = Mock(return_value=Mock(status=200))
     request.__exit__ = Mock(return_value=False)
@@ -78,10 +79,11 @@ def test_technical_report_keeps_legacy_transport(monkeypatch, facts):
     entries = [{'tool_name': 'OpenCode', 'risk_score': 80, 'risk_band': 'CRITICAL',
                 'technical_evidence': facts}]
     assert agent._report_ai_inventory(entries, {'server': 'https://fixture.invalid/',
-                                               'token': 'fixture'}, 'device', 'host')
+                                               'device_token': device_token,
+                                               'token': device_token}, 'device', 'host')
     req = send.call_args.args[0]
     assert req.full_url == 'https://fixture.invalid/api/agent/ai-inventory'
-    assert req.get_header('Authorization') == 'Bearer fixture'
+    assert req.get_header('Authorization') == f'Bearer {device_token}'
     assert json.loads(req.data) == {'device_id': 'device', 'hostname': 'host',
                                     'platform': 'fixture', 'entries': entries}
     assert send.call_args.kwargs == {'timeout': 20}
@@ -93,6 +95,7 @@ def test_technical_verifier_is_early_isolated_and_restores(monkeypatch, caplog, 
                                      '--daemon', '--install-service', '--uninstall-service',
                                      '--config', '/must-not-read/config.json'])
     forbidden = Mock(side_effect=AssertionError('unexpected host action'))
+    monkeypatch.setattr(agent._urlreq, 'build_opener', forbidden)
     for name in ('load_config', '_set_process_name', '_device_id', '_urlopen',
                  '_install_service', '_uninstall_service', '_restore_agent_binary',
                  'run_endpoint_inventory_cycle', '_scan_ai_tool_processes', 'run_cycle'):

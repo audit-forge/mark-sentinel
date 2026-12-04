@@ -48,6 +48,7 @@ def test_baseline_update_uses_the_authenticated_customer_store(tmp_path, monkeyp
     handler.headers = {"Content-Length": str(len(body))}
     handler.rfile = io.BytesIO(body)
     handler._store = lambda: Store()
+    handler._session_user = lambda: {'role': 'admin', 'customer_id': 'tenant'}
     handler._scoped_client_org = lambda: None
     response = {}
     handler._json = lambda value, status=200: response.update(value=value, status=status)
@@ -76,6 +77,9 @@ def test_scan_all_without_override_uses_each_devices_saved_baseline(monkeypatch)
                 {"device_id": "k8s", "hostname": "k8s:cluster"},
             ]
 
+        def get_device(self, device_id):
+            return next((d for d in self.list_devices() if d['device_id'] == device_id), None)
+
         def enqueue_command(self, device_id, command):
             commands.append((device_id, command))
 
@@ -90,11 +94,14 @@ def test_scan_all_without_override_uses_each_devices_saved_baseline(monkeypatch)
     body = json.dumps({"stagger": "instant"}).encode()
     handler.headers = {"Content-Length": str(len(body))}
     handler.rfile = io.BytesIO(body)
-    handler._store = lambda: Store()
+    store = Store()
+    handler._store = lambda: store
+    handler._session_user = lambda: {'role': 'admin', 'customer_id': 'tenant'}
     handler._scoped_client_org = lambda: None
     response = {}
     handler._json = lambda value, status=200: response.update(value=value, status=status)
-    monkeypatch.setattr(srv, "_get_store_for_device", lambda _device_id: Store())
+    monkeypatch.setattr(srv, "_get_store_for_device",
+                        lambda _device_id: (_ for _ in ()).throw(AssertionError("must not use global device lookup")))
     monkeypatch.setattr(srv.threading, "Thread", ImmediateThread)
 
     handler._api_fleet_scan_all()
@@ -114,6 +121,9 @@ def test_scan_all_explicit_profile_remains_a_one_time_override(monkeypatch):
         def list_devices(self, client_org_id=None):
             return [{"device_id": "one"}]
 
+        def get_device(self, device_id):
+            return next((d for d in self.list_devices() if d['device_id'] == device_id), None)
+
         def enqueue_command(self, device_id, command):
             commands.append((device_id, command))
 
@@ -128,10 +138,13 @@ def test_scan_all_explicit_profile_remains_a_one_time_override(monkeypatch):
     body = json.dumps({"profiles": ["docker"], "stagger": "instant"}).encode()
     handler.headers = {"Content-Length": str(len(body))}
     handler.rfile = io.BytesIO(body)
-    handler._store = lambda: Store()
+    store = Store()
+    handler._store = lambda: store
+    handler._session_user = lambda: {'role': 'admin', 'customer_id': 'tenant'}
     handler._scoped_client_org = lambda: None
     handler._json = lambda *_args, **_kwargs: None
-    monkeypatch.setattr(srv, "_get_store_for_device", lambda _device_id: Store())
+    monkeypatch.setattr(srv, "_get_store_for_device",
+                        lambda _device_id: (_ for _ in ()).throw(AssertionError("must not use global device lookup")))
     monkeypatch.setattr(srv.threading, "Thread", ImmediateThread)
 
     handler._api_fleet_scan_all()

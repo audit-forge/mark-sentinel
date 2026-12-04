@@ -4,7 +4,11 @@
 # Usage: restart_customer.sh <customer_id>
 set -euo pipefail
 
-CUSTOMER_ID="$1"
+CUSTOMER_ID="${1:-}"
+if [[ ! "$CUSTOMER_ID" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]]; then
+  echo "ERROR: invalid customer ID" >&2
+  exit 1
+fi
 CONTAINER_NAME="sentinel-${CUSTOMER_ID}"
 DATA_DIR="${SENTINEL_DATA_ROOT:-/opt/sentinel-data}/${CUSTOMER_ID}"
 NGINX_PROXY_TOKEN_DIR="${NGINX_PROXY_TOKEN_DIR:-/opt/sentinel-nginx/proxy-tokens}"
@@ -81,6 +85,7 @@ docker run -d \
    --memory 2g --memory-swap 2g \
    --cpus 1.0 \
    -e "SENTINEL_AGENT_TOKEN_FILE=/app/data/agent_token.txt" \
+   -e "SENTINEL_CUSTOMER_ID=${CUSTOMER_ID}" \
    -v "${PROXY_TOKEN_FILE}:/run/secrets/proxy_token:ro" \
    -e "SENTINEL_TRUSTED_PROXY_TOKEN_FILE=/run/secrets/proxy_token" \
    -e "SENTINEL_ADMIN_LOGOUT_URL=${PUBLIC_ADMIN_URL}/logout" \

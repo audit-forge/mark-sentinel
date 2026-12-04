@@ -13,6 +13,7 @@ import pytest
 from tests.test_admin_session_status import admin, set_session, REPO, ADMIN
 from tests.test_tenant_isolation import _location_blocks, srv
 from tests.test_security_provisioning import layout, security
+from tests.test_device_agent_boundaries import authority
 
 
 def start_support(app, client):
@@ -568,15 +569,24 @@ def test_restart_publishes_legacy_ingest_fingerprint_without_changing_secret(lay
 @pytest.mark.parametrize('method', ['_api_cloud_asset_events', '_api_etmf_events',
                                    '_api_model_monitoring_events', '_api_data_provenance_events'])
 @pytest.mark.parametrize('credential', ['cloud', 'agent', 'fingerprint', 'wrong'])
-def test_machine_backend_still_checks_actual_secret(srv, tmp_path, monkeypatch, method, credential):
+def test_machine_backend_still_checks_actual_secret(srv, tmp_path, monkeypatch, authority, method, credential):
     monkeypatch.setattr(srv, 'ROOT', tmp_path)
     monkeypatch.setenv('SENTINEL_AGENT_TOKEN', 'agent-secret')
+    monkeypatch.setenv('SENTINEL_CUSTOMER_ID', 'tenant')
+    monkeypatch.setenv('SENTINEL_ADMIN_URL', authority.url)
+    authority.bootstrap_tokens = {'agent-secret': 'tenant'}
     monkeypatch.setattr(srv, '_get_registry', lambda: SimpleNamespace(
         get_by_agent_token=lambda token: None))
     cloud = srv._cloud_ingest_token()
     tokens = {'cloud': cloud, 'agent': 'agent-secret',
               'fingerprint': hashlib.sha256(cloud.encode()).hexdigest(), 'wrong': 'not-a-secret'}
     handler = object.__new__(srv._Handler)
+    handler.path = {
+        '_api_cloud_asset_events': '/api/cloud-assets/events',
+        '_api_etmf_events': '/api/etmf/events',
+        '_api_model_monitoring_events': '/api/model-monitoring/events',
+        '_api_data_provenance_events': '/api/data-provenance/events',
+    }[method]
     handler.headers = {'Authorization': 'Bearer ' + tokens[credential],
                        'Content-Length': str(2 * 1024 * 1024),
                        'X-Sentinel-User-Role': 'super_admin', 'X-Sentinel-Customer-ID': 'victim'}

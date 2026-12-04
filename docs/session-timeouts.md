@@ -30,3 +30,41 @@ would not revoke authorization and must not be represented as doing so.
 
 The 30-minute inactivity logout is deferred to [Version 2](ROADMAP.md#version-2)
 and is not enabled in the current release.
+
+## Persisted Admin Sessions
+
+Ordinary admin/shared-dashboard JWTs require a registered, random 256-bit `jti`.
+The database stores only that identifier, user ID, and the exact integer JWT
+expiry, never the raw JWT. The expiry is computed once at login and is not
+renewed by requests. Every request checks this tuple and the user's current
+active status, role, customer, and client organization. Scoped customers must
+exist and be active; a service suspension deliberately does not cut dashboard
+access. Role and organization changes take effect without forcing re-login.
+
+Central user management and reseller support entry points require an unscoped
+administrator. An org-pinned administrator cannot list or modify customer-wide
+users, clear their own org pin, mint an unscoped administrator, or impersonate
+another customer. Existing support sessions also revalidate the actor's org
+scope. Customer-wide installers containing shared credentials are unavailable
+to org-pinned users. Changing one's own account password remains allowed and
+retains the org pin; device enrollment through org-bound grants is unaffected.
+
+Migration is additive and idempotent: startup creates the empty session table
+and revocation triggers. It does not fabricate sessions from existing users or
+accept legacy JWTs. **All ordinary tokens issued before rollout require a
+one-time re-login**, even if their signatures and expirations remain valid.
+There is no legacy-token fallback. Support sessions remain separately tracked.
+
+Logout revokes only the verified cookie session, including when `next` is
+provided. A support logout does not revoke its ordinary origin login. Invalid
+tokens safely clear the browser cookie; session-store failures return 503
+without claiming successful revocation. Password changes/resets, deactivation,
+and deletion atomically revoke all ordinary sessions and all support sessions
+issued by that user. Reactivation cannot revive them. Login issuance serializes
+with these mutations and compares the current active user's password hash with
+the hash verified at login.
+
+GET `/logout` remains for compatibility with the existing UI link. This retains
+a logout-CSRF residual risk: a cross-site navigation can log the user out.
+Moving to provenance-checked POST logout requires coordinating the UI and is
+not part of this migration.

@@ -15,6 +15,7 @@ import threading
 import time
 import os
 import re
+import tempfile
 from contextlib import closing
 from pathlib import Path
 
@@ -35,109 +36,81 @@ class AccessEventPrivacyError(RuntimeError):
         super().__init__('Access-event privacy protection unavailable')
 
 
-# Top-level directories directly under the filesystem root where an application
-# database must never live. An absolute path whose first component names one of
-# these is rejected even when it carries no ".." segment, because such a path
-# would otherwise bypass the traversal guard and target an operator-uncontrolled
-# location (e.g. /etc/agents.db). Anything else is treated as an operator-owned
-# data root (derived from the path's own parent): /app/data, a per-customer
-# mount, or a test tmp_path are all accepted.
-_SYSTEM_DIR_NAMES = frozenset({
-    'etc', 'proc', 'sys', 'dev', 'boot', 'root', 'usr', 'bin', 'sbin',
-    'lib', 'lib64', 'run',
-})
-
-
 def _assert_absolute_under_approved_root(p: Path,
                                          root: Path | None,
                                          env_var: str,
-                                         label: str) -> None:
-    """Reject an absolute path that escapes the approved data root.
-
-    The approved root is resolved, in priority order, from an explicit ``root``
-    argument, the ``env_var`` environment variable, or — as a derived fallback
-    — the path's own parent, provided that parent is not a system-controlled
-    directory. The env/parameter path is a strict allowlist (containment is
-    checked on the resolved path so a symlink cannot redirect outside the
-    root). The derived fallback keeps operator-managed data directories
-    usable without extra configuration while still blocking absolute paths
-    into system directories.
-    """
-    approved: Path | None = None
-    if root is not None:
-        approved = Path(root)
+                                         label: str) -> Path:
+    """Bound a path lexically before probing it; never infer trust from it."""
+    configured = root if root is not None else os.environ.get(env_var)
+    if configured is not None:
+        roots = (Path(os.path.abspath(configured)),)
     else:
-        env_root = os.environ.get(env_var)
-        if env_root:
-            approved = Path(env_root)
-
-    if approved is not None:
-        try:
-            resolved = p.resolve(strict=False)
-            approved_resolved = approved.resolve(strict=False)
-        except OSError as exc:
-            raise ValueError(
-                f"{label} must resolve under the approved data root"
-            ) from exc
-        try:
-            resolved.relative_to(approved_resolved)
-        except ValueError as exc:
-            raise ValueError(
-                f"{label} must resolve under the approved data root"
-            ) from exc
-        return
-
-    parent = p.parent
-    parts = parent.parts
-    if parts == ('/',):
-        raise ValueError(
-            f"{label} must not live directly under the filesystem root"
-        )
-    if len(parts) >= 2 and parts[0] == '/' and parts[1] in _SYSTEM_DIR_NAMES:
-        raise ValueError(
-            f"{label} must not target a system-controlled directory"
-        )
+        # Existing local/container stores and temporary fixtures remain supported.
+        roots = (Path(__file__).resolve().parent / "data", Path("/app/data"),
+                 Path(tempfile.gettempdir()).resolve())
+    normalized = os.path.abspath(p)
+    if configured is None:
+        # macOS exposes its trusted temp directory through the /var alias.
+        # Canonicalize that fixed prefix, not an arbitrary caller-controlled path.
+        temporary = os.path.abspath(tempfile.gettempdir())
+        canonical_temporary = str(roots[-1])
+        if temporary != canonical_temporary and normalized.startswith(temporary + os.sep):
+            normalized = canonical_temporary + normalized[len(temporary):]
+    for approved in roots:
+        if not normalized.startswith(str(approved) + os.sep):
+            continue
+        relative = Path(normalized).relative_to(approved)
+        if not relative.parts or ".." in relative.parts:
+            raise ValueError(f"{label} must be under the approved data root")
+        # Reconstruct only allowlisted components, not a user-supplied parent.
+        safe_parts = [re.sub(r"[^A-Za-z0-9._-]", "", part) for part in relative.parts]
+        if tuple(safe_parts) != relative.parts:
+            raise ValueError(f"{label} contains unsafe path components")
+        candidate = approved.joinpath(*safe_parts)
+        if not candidate.is_relative_to(approved):
+            raise ValueError(f"{label} must be under the approved data root")
+        if any(part.is_symlink() for part in (approved, *approved.parents)):
+            raise ValueError(f"{label} root must not be a symlink")
+        current = approved
+        for part in safe_parts:
+            current = current / part
+            if current.is_symlink():
+                raise ValueError(f"{label} must not contain a symlink")
+        return candidate
+    raise ValueError(f"{label} must be under the approved data root")
 
 
 def _validate_db_path(db_path: Path, root: Path | None = None) -> Path:
-    """Reject path traversal, unsafe filenames, and absolute paths that escape
-    the approved data root for the agent store database.
-
-    db_path is built upstream from a customer_id; this helper is
-    defence-in-depth so an unvalidated identifier can never traverse out of the
-    customer data root or create arbitrary database files. ``..`` traversal is
-    always rejected. Absolute paths are accepted only when they resolve under
-    the approved data root (an explicit ``root`` argument, the
-    ``SENTINEL_DATA_ROOT`` env var, or — as a derived fallback — the path's own
-    parent provided it is not a system-controlled directory such as ``/etc``);
-    an absolute path like ``/etc/agents.db`` is rejected while
-    ``/app/data/agents.db`` and a test ``tmp_path/agents.db`` are accepted.
-    Symlinked parent directories are rejected separately in ``AgentStore``
-    so a planted symlink cannot redirect the SQLite store outside the
-    operator-controlled root.
-    """
+    """Reject traversal and symlinks under explicit or fixed legacy data roots."""
     p = Path(db_path)
     parts = p.parts
     if ".." in parts:
         raise ValueError("db path must not contain parent-directory traversal")
     if not _DB_NAME_PATTERN.fullmatch(p.name):
         raise ValueError("db filename must be a safe .db/.sqlite name")
-    if p.is_absolute():
-        _assert_absolute_under_approved_root(p, root, "SENTINEL_DATA_ROOT", "db path")
-    return p
+    absolute = Path(os.path.abspath(p))
+    if not p.is_absolute() and root is None and not os.environ.get("SENTINEL_DATA_ROOT"):
+        root = Path.cwd()
+    safe = _assert_absolute_under_approved_root(absolute, root, "SENTINEL_DATA_ROOT", "db path")
+    return safe if p.is_absolute() else safe.relative_to(Path.cwd())
+
+
+class AgentScopeMismatch(Exception):
+    """The authenticated device binding changed before its write transaction."""
 
 
 class AgentStore:
     """Thread-safe SQLite store for distributed agent scan reports."""
 
-    def __init__(self, db_path: Path):
-        self._path = _validate_db_path(db_path)
+    def __init__(self, db_path: Path, *, root: Path | None = None):
+        self._path = _validate_db_path(db_path, root)
         parent = self._path.parent
         if parent.is_symlink():
             raise ValueError("db parent directory must not be a symlink")
         parent.mkdir(parents=True, exist_ok=True)
         if parent.is_symlink():
             raise ValueError("db parent directory must not be a symlink")
+        _validate_db_path(self._path, root)
         self._lock = threading.Lock()
         self._init_db()
 
@@ -701,6 +674,13 @@ class AgentStore:
                 # migration can't fail against existing data.
                 conn.execute("ALTER TABLE devices ADD COLUMN client_org_id TEXT DEFAULT NULL")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_devices_client_org ON devices(client_org_id)")
+            if 'agent_credential_generation' not in cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN agent_credential_generation INTEGER")
+            conn.execute("""CREATE TABLE IF NOT EXISTS device_credential_tombstones (
+                device_id TEXT PRIMARY KEY,
+                revoked_generation INTEGER NOT NULL,
+                client_org_id TEXT
+            )""")
             conn.execute("""CREATE TRIGGER IF NOT EXISTS endpoint_ai_scope_invalidation
                 AFTER UPDATE OF client_org_id ON devices
                 WHEN OLD.client_org_id IS NOT NEW.client_org_id
@@ -796,9 +776,33 @@ class AgentStore:
         # Prune old reports per retention policy (env var or default 90 days)
         self.prune_old_reports(int(os.environ.get('SENTINEL_RETAIN_DAYS', '90')))
 
+    def _assert_agent_scope(self, conn, did, trusted_scope, allow_new=False):
+        """Check the authority binding while holding the SQLite write transaction."""
+        if trusted_scope is None:
+            return
+        org, generation = trusted_scope
+        if type(generation) is not int or generation <= 0:
+            raise AgentScopeMismatch()
+        tombstone = conn.execute("""SELECT revoked_generation
+            FROM device_credential_tombstones WHERE device_id=?""", (did,)).fetchone()
+        if tombstone and generation <= tombstone['revoked_generation']:
+            raise AgentScopeMismatch()
+        device = conn.execute("""SELECT client_org_id, agent_credential_generation
+            FROM devices WHERE device_id=?""", (did,)).fetchone()
+        if device is None:
+            if not allow_new:
+                raise AgentScopeMismatch()
+            return
+        if ((device['client_org_id'] or None) != (org or None)
+                or generation < (device['agent_credential_generation'] or 0)):
+            raise AgentScopeMismatch()
+        # Remember the newest authenticated epoch for every accepted agent write.
+        conn.execute("UPDATE devices SET agent_credential_generation=? WHERE device_id=?",
+                     (generation, did))
+
     def upsert_report(self, device_id: str, hostname: str, report: dict,
                       platform: str = '', agent_version: str = '',
-                      ip_address: str = '', client_org_id: str = '') -> None:
+                      ip_address: str = '', client_org_id: str = '', *, trusted_scope=None) -> None:
         """Store a new report for a device, upserting device metadata.
 
         client_org_id: pass '' (default) when the agent didn't send a
@@ -809,6 +813,10 @@ class AgentStore:
         if not isinstance(summary, dict):
             summary = {}
         with self._lock, self._conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            self._assert_agent_scope(conn, device_id, trusted_scope, allow_new=True)
+            if trusted_scope is not None:
+                client_org_id = trusted_scope[0] or ''
             conn.execute("""
                 INSERT INTO devices
                     (device_id, hostname, platform, agent_version, ip_address, client_org_id, first_seen, last_seen)
@@ -821,6 +829,9 @@ class AgentStore:
                     client_org_id = CASE WHEN excluded.client_org_id != '' THEN excluded.client_org_id ELSE client_org_id END,
                     last_seen     = excluded.last_seen
             """, (device_id, hostname, platform, agent_version, ip_address, client_org_id or None, now, now))
+            if trusted_scope is not None:
+                conn.execute("UPDATE devices SET agent_credential_generation=? WHERE device_id=?",
+                             (trusted_scope[1], device_id))
 
             binding = conn.execute("""SELECT client_org_id, risk_scope_generation
                 FROM devices WHERE device_id=?""", (device_id,)).fetchone()
@@ -1296,10 +1307,12 @@ class AgentStore:
         with self._lock, self._conn() as conn:
             return conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0]
 
-    def touch_device(self, device_id: str) -> None:
+    def touch_device(self, device_id: str, *, trusted_scope=None) -> None:
         """Update last_seen for a device without changing any other fields (heartbeat)."""
         now = int(time.time())
         with self._lock, self._conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            self._assert_agent_scope(conn, device_id, trusted_scope)
             conn.execute(
                 "UPDATE devices SET last_seen = ? WHERE device_id = ?",
                 (now, device_id),
@@ -1372,10 +1385,12 @@ class AgentStore:
             )
             return cur.lastrowid
 
-    def claim_command(self, device_id: str) -> str | None:
+    def claim_command(self, device_id: str, *, trusted_scope=None) -> str | None:
         """Return and mark-claimed the oldest pending command for a device, or None."""
         now = int(time.time())
         with self._lock, self._conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            self._assert_agent_scope(conn, device_id, trusted_scope)
             row = conn.execute(
                 """SELECT id, command FROM commands
                    WHERE device_id = ? AND claimed_at IS NULL
@@ -1398,9 +1413,23 @@ class AgentStore:
                 (device_id,),
             ).fetchone()[0]
 
-    def delete_device(self, device_id: str) -> bool:
+    def delete_device(self, device_id: str, *, revoked_generation=None) -> bool:
         """Remove a device and all its reports/commands. Returns True if found."""
         with self._lock, self._conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if revoked_generation is not None and (type(revoked_generation) is not int
+                                                    or revoked_generation <= 0):
+                raise ValueError('invalid revocation generation')
+            device = conn.execute("""SELECT client_org_id, agent_credential_generation
+                FROM devices WHERE device_id=?""", (device_id,)).fetchone()
+            generation = max(revoked_generation or 0,
+                             (device['agent_credential_generation'] or 0) if device else 0)
+            conn.execute("""INSERT INTO device_credential_tombstones
+                (device_id, revoked_generation, client_org_id) VALUES (?, ?, ?)
+                ON CONFLICT(device_id) DO UPDATE SET
+                    revoked_generation=MAX(revoked_generation, excluded.revoked_generation),
+                    client_org_id=COALESCE(excluded.client_org_id, client_org_id)""",
+                (device_id, generation, device['client_org_id'] if device else None))
             cur = conn.execute("DELETE FROM reports WHERE device_id = ?", (device_id,))
             conn.execute("DELETE FROM commands WHERE device_id = ?", (device_id,))
             conn.execute("DELETE FROM network_assets WHERE reporter_device_id = ?", (device_id,))
@@ -1411,10 +1440,12 @@ class AgentStore:
 
     def upsert_network_asset(self, reporter_device_id: str, ip_address: str,
                               mac_address: str = '', interface: str = '', source: str = '',
-                              hostname: str = '', port: int = 0, service: str = '') -> None:
+                              hostname: str = '', port: int = 0, service: str = '', *, trusted_scope=None) -> None:
         """Upsert one passive neighbor-cache observation; no AI inventory overlap."""
         now = int(time.time())
         with self._lock, self._conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            self._assert_agent_scope(conn, reporter_device_id, trusted_scope)
             conn.execute("""INSERT INTO network_assets
                 (reporter_device_id, ip_address, mac_address, interface, source, hostname, port, service, first_seen, last_seen)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1438,8 +1469,10 @@ class AgentStore:
             return [dict(r) for r in conn.execute(query, params).fetchall()]
 
     def record_network_asset_scan(self, reporter_device_id: str, scan_type: str, scope: str,
-                                  status: str, detail: str) -> None:
+                                  status: str, detail: str, *, trusted_scope=None) -> None:
         with self._lock, self._conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            self._assert_agent_scope(conn, reporter_device_id, trusted_scope)
             conn.execute("INSERT INTO network_asset_scans "
                          "(reporter_device_id, scan_type, scope, status, detail, completed_at) VALUES (?,?,?,?,?,?)",
                          (reporter_device_id, scan_type, scope, status, detail, int(time.time())))
@@ -1460,7 +1493,8 @@ class AgentStore:
     # ── Endpoint AI inventory (shadow AI discovery + GxP risk scoring) ──────
 
     def upsert_endpoint_ai_inventory(self, device_id: str, hostname: str,
-                                     entries: list[dict], *, record_snapshot: bool = False) -> int | None:
+                                     entries: list[dict], *, record_snapshot: bool = False,
+                                     trusted_scope=None) -> int | None:
         """Upsert a batch of endpoint AI inventory entries for a device.
 
         Each entry must contain: tool_name, tool_category, governance_status,
@@ -1474,6 +1508,7 @@ class AgentStore:
         now = int(time.time())
         with self._lock, self._conn() as conn:
             conn.execute('BEGIN IMMEDIATE')
+            self._assert_agent_scope(conn, device_id, trusted_scope)
             snapshot_id = None
             if record_snapshot:
                 names = [entry['tool_name'] for entry in entries]
@@ -1902,10 +1937,12 @@ class AgentStore:
 
     def upsert_shadow_device(self, reporter_device_id: str, reporter_hostname: str,
                              host: str, port: int, service: str, models: list,
-                             source: str = 'network', detail: str = '') -> bool:
+                             source: str = 'network', detail: str = '', *, trusted_scope=None) -> bool:
         """Upsert a shadow device. Returns True if this is a brand-new discovery."""
         now = int(time.time())
         with self._lock, self._conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            self._assert_agent_scope(conn, reporter_device_id, trusted_scope)
             # New entries auto-approve if the service is on the global approved list
             globally_approved = conn.execute(
                 "SELECT 1 FROM approved_services WHERE service=?", (service,)
@@ -2335,7 +2372,7 @@ class AgentStore:
         return out
 
     def ingest_access_events(self, events: list[dict],
-                              accepted_events: list[dict] | None = None) -> int:
+                              accepted_events: list[dict] | None = None, *, trusted_scope=None) -> int:
         """Ingest a batch of access events from an agent. Each event is
         appended to the tamper-evident hash chain (AU-2). Returns the count
         stored.
@@ -2364,6 +2401,9 @@ class AgentStore:
         stored = 0
         accepted = []
         with self._lock, self._conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if trusted_scope is not None:
+                self._assert_agent_scope(conn, events[0].get('device_id'), trusted_scope)
             # Get the last event_hash to continue the chain
             last = conn.execute(
                 "SELECT event_hash FROM access_events ORDER BY id DESC LIMIT 1"
@@ -3052,13 +3092,16 @@ class AgentStore:
 
     # ── AI session tracking ────────────────────────────────────────────────────
 
-    def upsert_ai_sessions(self, sessions: list) -> int:
+    def upsert_ai_sessions(self, sessions: list, *, trusted_scope=None) -> int:
         """Insert AI tool session records (one per tool-session detected by the agent)."""
         if not sessions:
             return 0
         now = int(time.time())
         count = 0
         with self._lock, self._conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if trusted_scope is not None:
+                self._assert_agent_scope(conn, sessions[0].get('device_id'), trusted_scope)
             for s in sessions:
                 try:
                     conn.execute(
@@ -3183,9 +3226,11 @@ class AgentStore:
     def upsert_mcp_server(self, reporter_device_id: str, reporter_hostname: str,
                           host: str, port: int, server_name: str, tools: list,
                           auth_status: str = 'unknown', source: str = 'network',
-                          process_info: str = '') -> None:
+                          process_info: str = '', *, trusted_scope=None) -> None:
         now = int(time.time())
         with self._lock, self._conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            self._assert_agent_scope(conn, reporter_device_id, trusted_scope)
             conn.execute("""
                 INSERT INTO mcp_servers
                     (reporter_device_id, reporter_hostname, host, port, server_name,
@@ -3274,6 +3319,7 @@ class CustomerRegistry:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA secure_delete=ON")
         return conn
 
     def _init_db(self) -> None:
@@ -3314,6 +3360,31 @@ class CustomerRegistry:
                 CREATE INDEX IF NOT EXISTS idx_ds_expires
                     ON dashboard_sessions(expires_at);
 
+                CREATE TABLE IF NOT EXISTS registry_metadata (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TRIGGER IF NOT EXISTS dashboard_user_revoke_sessions
+                AFTER UPDATE OF password_hash, active, customer_id ON dashboard_users
+                WHEN OLD.password_hash IS NOT NEW.password_hash
+                     OR NEW.active = 0 OR OLD.customer_id IS NOT NEW.customer_id
+                BEGIN
+                    DELETE FROM dashboard_sessions WHERE user_id = OLD.id;
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS dashboard_user_delete_sessions
+                BEFORE DELETE ON dashboard_users
+                BEGIN
+                    DELETE FROM dashboard_sessions WHERE user_id = OLD.id;
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS dashboard_customer_revoke_sessions
+                AFTER UPDATE OF active ON customers WHEN NEW.active = 0
+                BEGIN
+                    DELETE FROM dashboard_sessions WHERE customer_id = OLD.id;
+                END;
+
                 CREATE TABLE IF NOT EXISTS client_orgs (
                     id           TEXT PRIMARY KEY,
                     customer_id  TEXT NOT NULL REFERENCES customers(id),
@@ -3327,6 +3398,30 @@ class CustomerRegistry:
                     ON client_orgs(customer_id, active);
             """)
             # Migrations
+            conn.execute('BEGIN IMMEDIATE')
+            version = conn.execute(
+                "SELECT value FROM registry_metadata WHERE key='session_token_version'"
+            ).fetchone()
+            if version is None:
+                # Convert every legacy token, including expired ones, exactly once.
+                # Rebuild within the transaction to avoid intermediate PK collisions.
+                rows = conn.execute('SELECT * FROM dashboard_sessions').fetchall()
+                converted = [
+                    (hashlib.sha256(r['token'].encode('utf-8')).hexdigest(),
+                     r['user_id'], r['customer_id'], r['email'], r['created_at'], r['expires_at'])
+                    for r in rows
+                ]
+                conn.execute('DELETE FROM dashboard_sessions')
+                conn.executemany(
+                    'INSERT INTO dashboard_sessions '
+                    '(token, user_id, customer_id, email, created_at, expires_at) VALUES (?,?,?,?,?,?)',
+                    converted,
+                )
+                conn.execute(
+                    "INSERT INTO registry_metadata (key, value) VALUES ('session_token_version', '1')"
+                )
+            elif version['value'] != '1':
+                raise ValueError('Unsupported dashboard session token version')
             du_cols = {r[1] for r in conn.execute("PRAGMA table_info(dashboard_users)")}
             if 'client_org_id' not in du_cols:
                 # NULL = full MSP-admin access (sees every client org for this
@@ -3645,7 +3740,8 @@ class CustomerRegistry:
             return None
         return {'id': row['id'], 'customer_id': row['customer_id'],
                 'email': row['email'], 'role': row['role'],
-                'client_org_id': row['client_org_id']}
+                'client_org_id': row['client_org_id'],
+                '_expected_password_hash': row['password_hash']}
 
     def list_users(self, customer_id: str) -> list[dict]:
         with self._lock, self._conn() as conn:
@@ -3676,7 +3772,13 @@ class CustomerRegistry:
 
     # ── session management ────────────────────────────────────────────────────
 
-    def create_session(self, user_id: str, customer_id: str, email: str) -> str:
+    def create_session(self, user_id: str, customer_id: str, email: str, *,
+                       expected_password_hash: str | None = None) -> str:
+        """Issue for a current identity; password logins must pass the verified hash.
+
+        authenticate_user's _expected_password_hash is internal and must never
+        be included in a public response. A stale identity raises ValueError.
+        """
         import secrets
         token = secrets.token_urlsafe(32)
         now = int(time.time())
@@ -3684,28 +3786,39 @@ class CustomerRegistry:
             conn.execute(
                 'INSERT INTO dashboard_sessions '
                 '(token, user_id, customer_id, email, created_at, expires_at) '
-                'VALUES (?,?,?,?,?,?)',
-                (token, user_id, customer_id, email, now, now + _REGISTRY_SESSION_TTL),
+                'SELECT ?, u.id, u.customer_id, u.email, ?, ? '
+                'FROM dashboard_users u JOIN customers c ON c.id=u.customer_id '
+                'WHERE u.id=? AND u.customer_id=? AND u.email=? '
+                'AND u.active=1 AND c.active=1 '
+                'AND (? IS NULL OR u.password_hash=?)',
+                (hashlib.sha256(token.encode('ascii')).hexdigest(), now, now + _REGISTRY_SESSION_TTL,
+                 user_id, customer_id, email, expected_password_hash, expected_password_hash),
             )
+            if conn.execute('SELECT changes()').fetchone()[0] != 1:
+                raise ValueError('Invalid or stale dashboard session identity')
         return token
 
     def get_session(self, token: str) -> dict | None:
-        if not token:
+        if not isinstance(token, str) or re.fullmatch(r'[A-Za-z0-9_-]{43}', token) is None:
             return None
         now = int(time.time())
         with self._lock, self._conn() as conn:
             row = conn.execute(
-                'SELECT s.user_id, s.customer_id, s.email, u.role, u.client_org_id '
+                'SELECT s.user_id, s.customer_id, u.email, u.role, u.client_org_id '
                 'FROM dashboard_sessions s '
-                'JOIN dashboard_users u ON u.id = s.user_id '
-                'WHERE s.token=? AND s.expires_at>? AND u.active=1',
-                (token, now),
+                'JOIN dashboard_users u ON u.id = s.user_id AND u.customer_id=s.customer_id '
+                'JOIN customers c ON c.id=s.customer_id '
+                'WHERE s.token=? AND s.expires_at>? AND u.active=1 AND c.active=1',
+                (hashlib.sha256(token.encode('ascii')).hexdigest(), now),
             ).fetchone()
         return dict(row) if row else None
 
     def delete_session(self, token: str) -> None:
+        if not isinstance(token, str) or re.fullmatch(r'[A-Za-z0-9_-]{43}', token) is None:
+            return
         with self._lock, self._conn() as conn:
-            conn.execute('DELETE FROM dashboard_sessions WHERE token=?', (token,))
+            conn.execute('DELETE FROM dashboard_sessions WHERE token=?',
+                         (hashlib.sha256(token.encode('ascii')).hexdigest(),))
 
     def prune_expired_sessions(self) -> None:
         now = int(time.time())

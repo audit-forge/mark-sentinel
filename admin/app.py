@@ -18,14 +18,16 @@ from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, File
 from fastapi.templating import Jinja2Templates
 
 from db import init_db, get_conn
-from auth import hash_password, verify_password, create_token, get_current_user, require_super_admin
+from auth import hash_password, verify_password, create_token, create_user_session_token, get_current_user, require_super_admin
 from monitor import start_monitor
 from aws_marketplace import get_entitlement, resolve_customer
 from browser_security import browser_mutation_allowed, safe_return_url
+from device_auth import init_device_auth_schema, resolve_device_credential, router as device_auth_router
 
 _log = logging.getLogger(__name__)
 
 app = FastAPI(docs_url=None, redoc_url=None)
+app.include_router(device_auth_router)
 templates = Jinja2Templates(directory="templates")
 
 # Brute-force protection: track failed attempts per IP
@@ -243,6 +245,7 @@ _WEAK_PASSWORDS = frozenset({'changeme', 'password', 'admin', 'secret', ''})
 @app.on_event("startup")
 def startup():
     init_db()
+    init_device_auth_schema()
     if ADMIN_PASSWORD in _WEAK_PASSWORDS:
         import sys
         print('FATAL: ADMIN_PASSWORD is not set or is a known weak value. '
@@ -410,8 +413,13 @@ async def login(
         return templates.TemplateResponse(request=request, name="login.html", context={
             "request": request, "error": "Invalid credentials", "next": next
         })
-    token = create_token(row["id"], row["role"], row["customer_id"], row["email"],
-                          row["client_org_id"] if "client_org_id" in row.keys() else None)
+    from db import StaleSessionError
+    try:
+        token = create_user_session_token(row["id"], expected_password_hash=row["password_hash"])
+    except StaleSessionError:
+        return templates.TemplateResponse(request=request, name="login.html", context={
+            "request": request, "error": "Invalid credentials", "next": next
+        }, status_code=401)
     is_unscoped_super_admin = row["role"] == "super_admin" and not row["customer_id"]
     if is_unscoped_super_admin:
         # The shared portal requires a customer_id to choose its upstream.
@@ -435,15 +443,28 @@ async def login(
 
 @app.get("/logout")
 async def logout(request: Request, next: str = None):
+    import sqlite3
+    user = None
+    try:
+        user = get_current_user(request)
+        with get_conn() as conn:
+            if user.get("support_actor_id"):
+                conn.execute("UPDATE support_sessions SET revoked_at=? WHERE jti=? AND actor_id=?",
+                             (int(time.time()), user["jti"], user["support_actor_id"]))
+            else:
+                conn.execute("DELETE FROM user_sessions WHERE jti=? AND user_id=? AND expires_at=?",
+                             (user["jti"], user["sub"], user["exp"]))
+    except HTTPException as exc:
+        if exc.status_code != 401:
+            raise
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=503, detail="Session store unavailable") from exc
     next = safe_return_url(next, (PUBLIC_ADMIN_URL, PUBLIC_DASHBOARD_URL))
     if next:
         dest = next
     else:
-        try:
-            user = get_current_user(request)
-            dest = "/login" if user.get("role") == "super_admin" else _sentinel_url(user.get("customer_id"))
-        except Exception:
-            dest = "/login"
+        dest = (_sentinel_url(user.get("customer_id"))
+                if user and user.get("role") != "super_admin" else "/login")
     resp = RedirectResponse(dest, status_code=303)
     resp.delete_cookie("token", secure=bool(AUTH_COOKIE_DOMAIN), domain=AUTH_COOKIE_DOMAIN)
     return resp
@@ -466,8 +487,8 @@ async def auth_verify(request: Request):
     from fastapi.responses import Response
     try:
         user = get_current_user(request)
-    except HTTPException:
-        return Response(status_code=401)
+    except HTTPException as exc:
+        return Response(status_code=exc.status_code)
     # The shared customer gateway can only route a session with a tenant claim.
     # Its login redirect lands on the admin console for unscoped operators.
     if user.get("role") == "super_admin" and not user.get("customer_id"):
@@ -515,29 +536,41 @@ async def agent_lookup(request: Request):
     X-Sentinel-Customer-ID if the token maps to an active customer, 401
     otherwise. Never returns the token itself or any secret."""
     from fastapi.responses import Response
-    auth = request.headers.get("Authorization", "")
-    if auth.startswith("Bearer "):
-        token = auth[len("Bearer "):]
-    else:
+    values = request.headers.getlist("authorization")
+    if len(values) != 1 or not re.fullmatch(r"Bearer [A-Za-z0-9._~+/-]+=*", values[0]):
         return Response(status_code=401)
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT id FROM customers WHERE agent_token=? AND active=1 AND COALESCE(service_suspended,0)=0",
-            (token,),
-        ).fetchone()
-        if not row:
-            # Try previous token within rollover window, if the column exists.
-            existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(customers)").fetchall()}
-            if "agent_token_prev" in existing_cols:
-                now = int(__import__("time").time())
-                row = conn.execute(
-                    "SELECT id FROM customers WHERE agent_token_prev=? AND active=1 AND COALESCE(service_suspended,0)=0 AND token_prev_expires>?",
-                    (token, now),
-                ).fetchone()
+    token = values[0][7:]
+    try:
+        principal = resolve_device_credential(token)
+    except sqlite3.Error:
+        return Response(status_code=503)
+    if principal is not None:
+        return Response(status_code=200, headers={
+            'X-Sentinel-Customer-ID': principal['id'],
+            'X-Sentinel-Credential-Kind': 'device', 'Cache-Control': 'no-store'})
+    try:
+        with get_conn() as conn:
+            row = conn.execute(
+                "SELECT id FROM customers WHERE agent_token=? AND active=1 AND COALESCE(service_suspended,0)=0",
+                (token,),
+            ).fetchone()
+            if not row:
+                # Try previous token within rollover window, if the column exists.
+                existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(customers)").fetchall()}
+                if "agent_token_prev" in existing_cols:
+                    now = int(__import__("time").time())
+                    row = conn.execute(
+                        "SELECT id FROM customers WHERE agent_token_prev=? AND active=1 AND COALESCE(service_suspended,0)=0 AND token_prev_expires>?",
+                        (token, now),
+                    ).fetchone()
+    except sqlite3.Error:
+        return Response(status_code=503)
     if not row:
         return Response(status_code=401)
     return Response(status_code=200, headers={
         "X-Sentinel-Customer-ID": row["id"],
+        "X-Sentinel-Credential-Kind": "bootstrap",
+        "Cache-Control": "no-store",
     })
 
 
@@ -553,17 +586,22 @@ async def ingest_lookup(request: Request):
     from pathlib import Path
     from fastapi.responses import Response
     agent = await agent_lookup(request)
-    if agent.status_code == 200:
+    if agent.status_code == 200 and agent.headers.get('X-Sentinel-Credential-Kind') != 'device':
         return agent
-    authorization = request.headers.get("Authorization", "")
-    if not authorization.startswith("Bearer ") or not authorization[7:].strip():
+    if agent.status_code == 503:
+        return agent
+    values = request.headers.getlist("authorization")
+    if len(values) != 1 or not re.fullmatch(r"Bearer [A-Za-z0-9._~+/-]+=*", values[0]):
         return Response(status_code=401)
-    fingerprint = hashlib.sha256(authorization[7:].strip().encode()).hexdigest()
+    fingerprint = hashlib.sha256(values[0][7:].encode()).hexdigest()
     root = Path(os.environ.get("CUSTOMER_DATA_ROOT", "/data"))
-    with get_conn() as conn:
-        customers = conn.execute(
-            "SELECT id FROM customers WHERE active=1 AND COALESCE(service_suspended,0)=0"
-        ).fetchall()
+    try:
+        with get_conn() as conn:
+            customers = conn.execute(
+                "SELECT id FROM customers WHERE active=1 AND COALESCE(service_suspended,0)=0"
+            ).fetchall()
+    except sqlite3.Error:
+        return Response(status_code=503)
     matches = []
     for customer in customers:
         cid = customer["id"]
@@ -587,7 +625,7 @@ async def ingest_lookup(request: Request):
             matches.append(cid)
     if len(matches) != 1:
         return Response(status_code=401)
-    return Response(status_code=200, headers={"X-Sentinel-Customer-ID": matches[0]})
+    return Response(status_code=200, headers={"X-Sentinel-Customer-ID": matches[0], "Cache-Control": "no-store"})
 
 
 # ── Dashboard ─────────────────────────────────────────────────────────────────
@@ -1204,16 +1242,8 @@ async def rotate_customer_token(request: Request):
             (expires_at, new_token, customer_id),
         )
 
-    # Tell the Sentinel server for this customer to push set_config to all known devices
+    # This rotates bootstrap/integration access only, never per-device credentials.
     push_count = 0
-    sentinel_url = f"http://sentinel-{customer_id}:7331/api/fleet/push-token"
-    try:
-        req = urllib.request.Request(sentinel_url, method='POST')
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            if resp.status == 200:
-                push_count = json.loads(resp.read().decode()).get("device_count", 0)
-    except Exception:
-        pass  # push is best-effort; in-band delivery still works
 
     return JSONResponse({
         "token": new_token,
@@ -1243,7 +1273,7 @@ async def download_customer_installer(request: Request, customer_id: str, platfo
     # Dashboard sessions created before the role migration still identify a
     # tenant administrator as `admin`; retain the same tenant-only scope.
     is_self = user.get("role") in ("customer_admin", "admin") and user.get("customer_id") == customer_id
-    if not (is_super or is_self):
+    if user.get("client_org_id") or not (is_super or is_self):
         raise HTTPException(status_code=403)
     if platform != "windows":
         raise HTTPException(status_code=404)
@@ -1486,6 +1516,7 @@ async def reset_password_submit(
             "done": False, "error": "Passwords do not match"
         })
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT * FROM password_resets WHERE token=? AND used=0", (token,)
         ).fetchone()
@@ -1531,6 +1562,7 @@ async def account_change_password(
     if new_password != confirm_password:
         return RedirectResponse("/account?error=mismatch", status_code=303)
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM users WHERE id=?", (user["sub"],)).fetchone()
         if not row or not verify_password(current_password, row["password_hash"]):
             return RedirectResponse("/account?error=wrong_password", status_code=303)
@@ -1543,12 +1575,19 @@ async def account_change_password(
 
 # ── Users ─────────────────────────────────────────────────────────────────────
 
+def _require_unscoped_user_admin(user: dict) -> None:
+    """Org-pinned authority cannot administer customer-wide users or support."""
+    if user["role"] not in ("customer_admin", "super_admin") or user.get("client_org_id"):
+        raise HTTPException(status_code=403)
+
+
 @app.get("/users", response_class=HTMLResponse)
 async def users_page(request: Request):
     try:
         user = get_current_user(request)
     except HTTPException:
         return RedirectResponse("/login")
+    _require_unscoped_user_admin(user)
     with get_conn() as conn:
         if user["role"] == "super_admin":
             rows = conn.execute("""
@@ -1625,6 +1664,7 @@ async def add_user(
         user = get_current_user(request)
     except HTTPException:
         return RedirectResponse("/login")
+    _require_unscoped_user_admin(user)
     if user["role"] == "customer_admin":
         customer_id = user["customer_id"]
         if role not in ("customer_admin", "user", "client_viewer"):
@@ -1666,6 +1706,7 @@ async def edit_user(
         user = get_current_user(request)
     except HTTPException:
         return RedirectResponse("/login")
+    _require_unscoped_user_admin(user)
 
     with get_conn() as conn:
         target = conn.execute("SELECT * FROM users WHERE id=? AND active=1", (user_id,)).fetchone()
@@ -1710,6 +1751,7 @@ async def change_password(
         user = get_current_user(request)
     except HTTPException:
         return RedirectResponse("/login")
+    _require_unscoped_user_admin(user)
     with get_conn() as conn:
         target = conn.execute("SELECT * FROM users WHERE id=? AND active=1", (user_id,)).fetchone()
         if not target:
@@ -1732,6 +1774,7 @@ async def remove_user(request: Request, user_id: str = Form(...)):
         user = get_current_user(request)
     except HTTPException:
         return RedirectResponse("/login")
+    _require_unscoped_user_admin(user)
     with get_conn() as conn:
         target = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
         if not target:
@@ -1757,6 +1800,7 @@ async def api_users_list(request: Request):
         user = get_current_user(request)
     except HTTPException:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
+    _require_unscoped_user_admin(user)
     with get_conn() as conn:
         if user["role"] == "super_admin":
             rows = conn.execute(
@@ -1785,6 +1829,7 @@ async def api_users_add(request: Request):
         user = get_current_user(request)
     except HTTPException:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
+    _require_unscoped_user_admin(user)
     try:
         body = await request.json()
     except Exception:
@@ -1837,8 +1882,7 @@ async def api_users_remove(request: Request, user_id: str):
         user = get_current_user(request)
     except HTTPException:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
-    if user["role"] not in ("customer_admin", "super_admin"):
-        return JSONResponse({"error": "forbidden"}, status_code=403)
+    _require_unscoped_user_admin(user)
     with get_conn() as conn:
         target = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
         if not target:
@@ -1859,8 +1903,7 @@ async def api_users_password(request: Request, user_id: str):
         user = get_current_user(request)
     except HTTPException:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
-    if user["role"] not in ("customer_admin", "super_admin"):
-        return JSONResponse({"error": "forbidden"}, status_code=403)
+    _require_unscoped_user_admin(user)
     try:
         body = await request.json()
     except Exception:
@@ -1872,7 +1915,8 @@ async def api_users_password(request: Request, user_id: str):
         target = conn.execute("SELECT * FROM users WHERE id=? AND active=1", (user_id,)).fetchone()
         if not target:
             return JSONResponse({"error": "not found"}, status_code=404)
-        if user["role"] != "super_admin" and target["customer_id"] != user["customer_id"]:
+        if user["role"] != "super_admin" and (target["customer_id"] != user["customer_id"]
+                                              or target["role"] == "super_admin"):
             return JSONResponse({"error": "forbidden"}, status_code=403)
         conn.execute(
             "UPDATE users SET password_hash=? WHERE id=?",
@@ -1948,6 +1992,7 @@ async def api_reseller_customers(request: Request):
         user = get_current_user(request)
     except HTTPException:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
+    _require_unscoped_user_admin(user)
     if user["role"] not in ("customer_admin", "super_admin") or not user.get("customer_id"):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     with get_conn() as conn:
@@ -1979,6 +2024,7 @@ async def reseller_impersonate(request: Request):
         user = get_current_user(request)
     except HTTPException:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
+    _require_unscoped_user_admin(user)
     if user["role"] != "customer_admin" or not user.get("customer_id") or user.get("impersonated_by"):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
@@ -1990,6 +2036,18 @@ async def reseller_impersonate(request: Request):
         return JSONResponse({"error": "customer_id is required"}, status_code=400)
     client_ip = request.client.host if request.client else ""
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        # A reset between authentication and issuance must not create a new
+        # support session from an already revoked ordinary login.
+        session = conn.execute(
+            "SELECT 1 FROM user_sessions s JOIN users u ON u.id=s.user_id "
+            "WHERE s.jti=? AND s.user_id=? AND s.expires_at=? AND s.expires_at>? "
+            "AND u.active=1 AND u.role='customer_admin' AND u.customer_id=? "
+            "AND (u.client_org_id IS NULL OR u.client_org_id='')",
+            (user["jti"], user["sub"], user["exp"], int(time.time()), user["customer_id"]),
+        ).fetchone()
+        if not session:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
         me = conn.execute("SELECT is_reseller, port FROM customers WHERE id=? AND active=1", (user["customer_id"],)).fetchone()
         if not me or not me["is_reseller"]:
             return JSONResponse({"error": "this account is not flagged as a reseller MSP"}, status_code=403)
@@ -2035,28 +2093,35 @@ async def reseller_impersonate_end(request: Request):
     token still active, before server.py swaps the browser's cookie back."""
     try:
         user = get_current_user(request)
-    except HTTPException:
+    except HTTPException as exc:
+        if exc.status_code != 401:
+            raise
         return JSONResponse({"error": "unauthorized"}, status_code=401)
+    _require_unscoped_user_admin(user)
     impersonated_by = user.get("impersonated_by")
     if impersonated_by:
+        import sqlite3
         client_ip = request.client.host if request.client else ""
-        with get_conn() as conn:
-            revoked = conn.execute(
-                "UPDATE support_sessions SET revoked_at=? WHERE jti=? AND actor_id=? "
-                "AND target_customer_id=? AND revoked_at IS NULL AND expires_at>?",
-                (int(time.time()), user["jti"], user["support_actor_id"],
-                 user["customer_id"], int(time.time())),
-            )
-            if revoked.rowcount != 1:
-                return JSONResponse({"error": "unauthorized"}, status_code=401)
-            target = conn.execute("SELECT name FROM customers WHERE id=?", (user.get("customer_id"),)).fetchone()
-            conn.execute(
-                "INSERT INTO audit_log (occurred_at, actor_name, actor_role, customer_id, action, target, details, ip_address) "
-                "VALUES (?,?,?,?,?,?,?,?)",
-                (datetime.now(timezone.utc).isoformat(), impersonated_by, "customer_admin", user.get("customer_id"),
-                 "impersonate_end", user.get("customer_id"),
-                 f"Ended support session in {target['name'] if target else user.get('customer_id')}", client_ip)
-            )
+        try:
+            with get_conn() as conn:
+                revoked = conn.execute(
+                    "UPDATE support_sessions SET revoked_at=? WHERE jti=? AND actor_id=? "
+                    "AND target_customer_id=? AND revoked_at IS NULL AND expires_at>?",
+                    (int(time.time()), user["jti"], user["support_actor_id"],
+                     user["customer_id"], int(time.time())),
+                )
+                if revoked.rowcount != 1:
+                    return JSONResponse({"error": "unauthorized"}, status_code=401)
+                target = conn.execute("SELECT name FROM customers WHERE id=?", (user.get("customer_id"),)).fetchone()
+                conn.execute(
+                    "INSERT INTO audit_log (occurred_at, actor_name, actor_role, customer_id, action, target, details, ip_address) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (datetime.now(timezone.utc).isoformat(), impersonated_by, "customer_admin", user.get("customer_id"),
+                     "impersonate_end", user.get("customer_id"),
+                     f"Ended support session in {target['name'] if target else user.get('customer_id')}", client_ip)
+                )
+        except sqlite3.Error as exc:
+            raise HTTPException(status_code=503, detail="Session store unavailable") from exc
     return JSONResponse({"ok": True})
 
 

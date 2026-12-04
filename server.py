@@ -76,6 +76,7 @@ from urllib.parse import unquote, urlparse
 from arckon_version import INSTALLER_VERSION
 from admin.browser_security import browser_mutation_allowed, safe_return_url
 from connectors.endpoint_ai_risk import project_endpoint_ai_risk
+from storage import AgentScopeMismatch
 
 PORT = 7001
 
@@ -255,6 +256,14 @@ def _get_registry():
 
 
 def _get_store(customer_id: str = 'default'):
+    configured = os.environ.get('SENTINEL_CUSTOMER_ID')
+    if configured is not None:
+        if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', configured):
+            raise ValueError('Invalid configured customer ID')
+        if customer_id not in ('default', configured):
+            raise ValueError('Customer ID does not match configured tenant')
+        # Startup's default alias and authenticated tenant calls share one store.
+        customer_id = configured
     with _store_cache_lock:
         if customer_id not in _store_cache:
             from storage import AgentStore
@@ -265,7 +274,7 @@ def _get_store(customer_id: str = 'default'):
             # reach the filesystem even when the dedicated db happens to exist.
             safe_customer_id = _validate_path_identifier(customer_id, 'customer_id')
             dedicated_db = ROOT / 'data' / 'agents.db'
-            db_path = (dedicated_db if dedicated_db.exists()
+            db_path = (dedicated_db if configured is not None or dedicated_db.exists()
                        else ROOT / 'data' / 'customers' / safe_customer_id / 'agents.db')
             _store_cache[customer_id] = AgentStore(db_path)
     return _store_cache[customer_id]
@@ -614,7 +623,7 @@ def _trusted_proxy_token() -> str:
 
 
 # ── per-device report rate limiting ──────────────────────────────────────────
-_report_last_seen: dict[str, float] = {}
+_report_last_seen: dict[tuple[str, str], float] = {}
 _report_lock = threading.Lock()
 _REPORT_MIN_INTERVAL = 60  # seconds between accepted reports per device
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1511,6 +1520,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         so a bad org pin can never fall through to an unscoped query."""
         user = self._session_user()
         self._resolve_session_org(user)
+        if self._scoped_client_org() is not None and (not user or user.get('role') != 'client_viewer'):
+            scoped_reads = self._CLIENT_VIEWER_ALLOWED_EXACT | {
+                '/api/fleet/risk-register', '/api/fleet/risk-register/csv',
+                '/api/fleet/ai-inventory', '/api/fleet/ai-inventory/summary',
+                '/api/fleet/network-assets.csv', '/api/fleet/network-assets/scans',
+                '/api/fleet/report', '/api/spend/by-client-org', '/api/spend/by-api-key',
+            }
+            return path in scoped_reads or path.startswith(('/fleet/device/', '/api/devices/'))
         if not user or user.get('role') != 'client_viewer':
             return True
         if path in self._CLIENT_VIEWER_ALLOWED_EXACT:
@@ -1520,6 +1537,44 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def _store(self):
         user = self._session_user()
         return _get_store(user['customer_id'] if user else 'default')
+
+    def _authorized_device(self, device_id: str, store=None):
+        scope = self._scoped_client_org()
+        store = store if store is not None else self._store()
+        device = store.get_device(device_id)
+        if device is None or (scope is not None and (device.get('client_org_id') or '') != scope):
+            return None
+        return device
+
+    def _authorized_device_report(self, device_id: str, store=None):
+        store = store if store is not None else self._store()
+        if self._authorized_device(device_id, store) is None:
+            return None
+        from urllib.parse import parse_qs
+        requested = parse_qs(urlparse(self.path).query, keep_blank_values=True).get('report_id', [None])[0]
+        scope = self._scoped_client_org()
+        if requested is not None:
+            if not requested.isdecimal() or not 0 < int(requested) <= 2**63 - 1:
+                return None
+            return store.get_device_risk_report(device_id, int(requested), client_org_id=scope)
+        if scope is None:
+            return store.get_latest_report(device_id)
+        # Legacy reports have no proven origin org. Never expose them after an org move.
+        for summary in store.list_device_risk_summaries(client_org_id=scope):
+            if summary['device_id'] == device_id and summary.get('report_id') is not None:
+                return store.get_device_risk_report(device_id, summary['report_id'], client_org_id=scope)
+        return None
+
+    def _require_unscoped_admin(self) -> bool:
+        user = self._session_user()
+        try:
+            allowed = (user and user.get('role') in ('admin', 'customer_admin', 'super_admin')
+                       and self._scoped_client_org() is None)
+        except _TenantScopeError:
+            allowed = False
+        if not allowed:
+            self._json({'error': 'unscoped administrator required'}, 403)
+        return bool(allowed)
 
     def _spend_customer_id(self) -> str:
         """Authenticated customer boundary for all spend config and secrets."""
@@ -1552,17 +1607,136 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         return False
 
     def _get_agent_customer(self) -> dict | None:
+        import re
+        import urllib.request
+        import urllib.error
+
         submitted = self.headers.get('Authorization', '')
-        if submitted.startswith('Bearer '):
-            submitted = submitted[len('Bearer '):]
-        if not submitted:
+        path = urlparse(getattr(self, 'path', '')).path
+        self._agent_auth_status = 401
+        principal = None
+        integration = path in self._AGENT_INTEGRATION_PATHS
+        release = path.startswith('/releases/')
+        if not (path.startswith('/api/agent/') or integration or release):
             return None
-        cust = _get_registry().get_by_agent_token(submitted)
-        if cust:
-            return cust
-        if _check_agent_token(submitted):
-            return {'id': 'default', 'name': 'Default'}
-        return None
+        values = self.headers.get_all('Authorization', []) if hasattr(self.headers, 'get_all') else [submitted]
+        pattern = r'Bearer [A-Za-z0-9_-]{1,512}' if integration or release else r'Bearer [A-Za-z0-9_-]{43}'
+        if len(values) != 1 or not re.fullmatch(pattern, submitted):
+            return None
+        configured = os.environ.get('SENTINEL_CUSTOMER_ID')
+        dedicated = (ROOT / 'data' / 'agents.db').exists()
+        if ((configured is not None and not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', configured))
+                or (dedicated and configured is None)):
+            self._agent_auth_status = 503
+            return None
+
+        def customer_name(cid):
+            if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', cid):
+                raise ValueError('invalid authority customer')
+            if configured is not None:
+                return cid if cid == configured else None
+            customer = _get_registry().get_by_id(cid)
+            return customer['name'] if customer and customer.get('active', True) else None
+
+        # BaseHTTPRequestHandler may serve multiple requests on one connection.
+        # Header identity prevents a keep-alive connection from retaining authority.
+        cached = getattr(self, '_agent_principal_cache', None)
+        cache_scope = (path, configured, dedicated)
+        if cached and cached[0] is self.headers and cached[1] == submitted and cached[4] == cache_scope:
+            self._agent_auth_status = cached[3]
+            return cached[2]
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        try:
+            req = urllib.request.Request(self._admin_panel_url().rstrip('/') + '/auth/device-lookup',
+                                         headers={'Authorization': submitted}, method='GET')
+            with urllib.request.build_opener(NoRedirect).open(req, timeout=5) as response:
+                if response.status != 204:
+                    raise ValueError('invalid authority response')
+                headers = response.headers
+                names = ('X-Customer-Id', 'X-Device-Id', 'X-Client-Org-Id',
+                         'X-Device-Credential-Generation')
+                if any(len(headers.get_all(name, [])) != 1 for name in names):
+                    raise ValueError('invalid authority headers')
+                cid, did, org, generation = (headers[name] for name in names)
+                if (not re.fullmatch(r'[A-Za-z0-9._:-]{1,255}', did)
+                        or (org and not re.fullmatch(r'[A-Za-z0-9._:-]{1,255}', org))
+                        or not re.fullmatch(r'[1-9][0-9]{0,18}', generation)):
+                    raise ValueError('invalid authority binding')
+                name = customer_name(cid)
+                if name is not None and not integration:
+                    principal = {'id': cid, 'name': name, 'device_id': did,
+                                 'client_org_id': org or None, 'credential_kind': 'device',
+                                 'credential_generation': int(generation)}
+        except urllib.error.HTTPError as error:
+            error.close()
+            if error.code == 401:
+                if integration or release:
+                    try:
+                        req = urllib.request.Request(self._admin_panel_url().rstrip('/') + '/auth/agent-lookup',
+                                                     headers={'Authorization': submitted}, method='GET')
+                        with urllib.request.build_opener(NoRedirect).open(req, timeout=5) as response:
+                            headers = response.headers
+                            names = ('X-Sentinel-Customer-ID', 'X-Sentinel-Credential-Kind')
+                            if (response.status != 200
+                                    or any(len(headers.get_all(key, [])) != 1 for key in names)
+                                    or headers[names[1]] != 'bootstrap'):
+                                raise ValueError('invalid bootstrap authority response')
+                            cid = headers[names[0]]
+                            name = customer_name(cid)
+                            if name is not None:
+                                principal = {'id': cid, 'name': name, 'credential_kind': 'integration'}
+                    except urllib.error.HTTPError as legacy_error:
+                        legacy_error.close()
+                        if legacy_error.code != 401:
+                            self._agent_auth_status = 503
+                    except Exception:
+                        self._agent_auth_status = 503
+            else:
+                self._agent_auth_status = 503
+        except Exception:
+            self._agent_auth_status = 503
+        self._agent_principal_cache = (self.headers, submitted, principal, self._agent_auth_status, cache_scope)
+        return principal
+
+    _AGENT_INTEGRATION_PATHS = frozenset({
+        '/api/cloud-assets/events', '/api/etmf/events',
+        '/api/model-monitoring/events', '/api/data-provenance/events',
+    })
+
+    def _require_agent_device(self, device_id):
+        principal = self._get_agent_customer()
+        if not principal:
+            status = getattr(self, '_agent_auth_status', 401)
+            self._json({'error': 'authentication unavailable' if status == 503 else 'unauthorized'}, status)
+            return None
+        if (principal.get('credential_kind') != 'device'
+                or not isinstance(device_id, str) or device_id != principal['device_id']):
+            self._json({'error': 'forbidden'}, 403)
+            return None
+        try:
+            device = _get_store(principal['id']).get_device(device_id)
+        except Exception:
+            self._json({'error': 'authentication unavailable'}, 503)
+            return None
+        if device and (device.get('client_org_id') or None) != principal['client_org_id']:
+            self._json({'error': 'forbidden'}, 403)
+            return None
+        if device is None and urlparse(self.path).path != '/api/agent/report':
+            self._json({'error': 'forbidden'}, 403)
+            return None
+        return principal
+
+    def _agent_batch_matches(self, items, device_id, *, required=False):
+        if any(not isinstance(item, dict)
+               or ((required or 'device_id' in item) and item.get('device_id') != device_id)
+               for item in items):
+            self._json({'error': 'forbidden'}, 403)
+            return False
+        return True
 
     def _get_dashboard_customer(self) -> dict | None:
         """Return the customer record for the authenticated dashboard user, or None."""
@@ -1575,10 +1749,16 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         return _get_registry().get_by_id(cust_id)
 
     def _check_agent_bearer(self) -> bool:
-        if not _agent_token() and not (ROOT / 'output' / 'agent_tokens.json').exists():
-            if not _get_registry().has_customers():
-                return True
-        return self._get_agent_customer() is not None
+        principal = self._get_agent_customer()
+        path = urlparse(getattr(self, 'path', '')).path
+        if not principal:
+            return False
+        kind = principal.get('credential_kind')
+        if path.startswith('/releases/'):
+            return kind in ('device', 'integration')
+        if path in self._AGENT_INTEGRATION_PATHS:
+            return kind == 'integration'
+        return path.startswith('/api/agent/') and kind == 'device'
 
     # ── routing ───────────────────────────────────────────────────────────────
 
@@ -1624,8 +1804,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         # Agent-token-gated, pre-published signed release files only.
         if path.startswith('/releases/'):
             # Releases must never inherit the first-run authentication bypass.
-            if self._get_agent_customer() is None:
-                self._send(401, b'Unauthorized', 'text/plain')
+            if not self._check_agent_bearer():
+                self._send(getattr(self, '_agent_auth_status', 401), b'Unauthorized', 'text/plain')
                 return
             self._serve_release_file(path)
             return
@@ -1806,39 +1986,21 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._api_agent_report()
             return
         if path == '/api/agent/discovery':
-            if not self._check_agent_bearer():
-                self._send(401, b'Unauthorized', 'text/plain')
-                return
             self._api_agent_discovery()
             return
         if path == '/api/agent/mcp':
-            if not self._check_agent_bearer():
-                self._send(401, b'Unauthorized', 'text/plain')
-                return
             self._api_agent_mcp()
             return
         if path == '/api/agent/network-assets':
-            if not self._check_agent_bearer():
-                self._send(401, b'Unauthorized', 'text/plain')
-                return
             self._api_agent_network_assets()
             return
         if path == '/api/agent/access-events':
-            if not self._check_agent_bearer():
-                self._send(401, b'Unauthorized', 'text/plain')
-                return
             self._api_agent_access_events()
             return
         if path == '/api/agent/ai-sessions':
-            if not self._check_agent_bearer():
-                self._send(401, b'Unauthorized', 'text/plain')
-                return
             self._api_agent_ai_sessions()
             return
         if path == '/api/agent/ai-inventory':
-            if not self._check_agent_bearer():
-                self._send(401, b'Unauthorized', 'text/plain')
-                return
             self._api_agent_ai_inventory()
             return
         # Cloud asset forwarders use a dedicated ingest token. Never reuse an
@@ -1871,11 +2033,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._send(403, b'Forbidden: this account is not scoped to a valid client.', 'text/plain')
             return
 
-        # client_viewer is read-only by definition — no POST route is ever
-        # appropriate for that role.
+        # Dashboard mutations are deny-by-default for all non-administrator roles.
         user = self._session_user()
-        if user and user.get('role') == 'client_viewer':
-            self._send(403, b'Forbidden: this account is read-only.', 'text/plain')
+        if not user or user.get('role') not in ('admin', 'customer_admin', 'super_admin'):
+            self._json({'error': 'forbidden'}, 403)
             return
         # An admin session pinned to a client org that no longer validates is
         # denied here too — same fail-closed rule as GET.
@@ -1884,6 +2045,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         except _TenantScopeError as e:
             log.warning('denying POST %s — unresolvable client-org scope: %s', path, e)
             self._send(403, b'Forbidden: this account is not scoped to a valid client.', 'text/plain')
+            return
+
+        # Only these mutations implement org-level authorization. Legacy settings,
+        # schedules and treatment metadata are customer-wide, not org-local.
+        scoped_exact = {'/api/fleet/scan/all', '/api/fleet/update/all',
+                        '/api/fleet/discover/all', '/api/fleet/network-assets/discover/all',
+                        '/api/fleet/mcp/discover/all', '/api/fleet/ai-inventory/governance',
+                        '/api/fleet/reinstall/all'}
+        scoped_prefixes = ('/api/fleet/scan/', '/api/fleet/update/', '/api/fleet/remove/',
+                           '/api/fleet/discover/', '/api/fleet/network-assets/discover/',
+                           '/api/fleet/network-assets/active-discover/')
+        if self._scoped_client_org() is not None and path not in scoped_exact and not path.startswith(scoped_prefixes):
+            self._json({'error': 'customer-wide operation requires unscoped administrator'}, 403)
             return
 
         if path == '/api/fleet/ai-inventory/governance':
@@ -2178,7 +2352,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         reg = _get_registry()
         user = reg.authenticate_user(email, password)
         if user:
-            token = reg.create_session(user['id'], user['customer_id'], user['email'])
+            try:
+                token = reg.create_session(
+                    user['id'], user['customer_id'], user['email'],
+                    expected_password_hash=user['_expected_password_hash'])
+            except ValueError:
+                self._send(401, b'Authentication changed; sign in again', 'text/plain')
+                return
             self.send_response(302)
             self.send_header('Set-Cookie',
                 f'sentinel_session={token}; Path=/; HttpOnly; SameSite=Strict')
@@ -2709,10 +2889,17 @@ load();
                 return
             if client_org_id:
                 org = _get_registry().get_client_org(client_org_id)
-                if not org or org.get('customer_id') != me['customer_id']:
+                if not org or not org.get('active') or org.get('customer_id') != me['customer_id']:
                     self._json({'error': 'client_org_id not found for this customer'}, 404)
                     return
             store = self._store()
+            scope = self._scoped_client_org()
+            if scope is not None and client_org_id != scope:
+                self._json({'error': 'forbidden'}, 403)
+                return
+            if any(self._authorized_device(str(device_id), store) is None for device_id in device_ids):
+                self._json({'error': 'device not found'}, 404)
+                return
             moved = 0
             for device_id in device_ids:
                 if store.set_device_client_org(str(device_id), client_org_id or None):
@@ -2825,7 +3012,8 @@ load();
         if not me:
             self._json({'error': 'unauthorized'}, 401)
             return
-        can_enroll = me.get('role') in ('admin', 'customer_admin', 'super_admin')
+        can_enroll = (me.get('role') in ('admin', 'customer_admin', 'super_admin')
+                      and self._scoped_client_org() is None)
         if _trusted_proxy_token():
             # Cloud mode: each container is one customer.
             agent_token = _agent_token() if can_enroll else ''
@@ -2880,9 +3068,17 @@ load();
             self._json({'notice': None})
 
     def _api_health(self):
-        """Basic health endpoint for monitoring. Returns 200 + JSON when the dashboard server is reachable.
-        Includes server time and which dashboard (demo_*) folder is being served, if any.
-        """
+        """Report readiness without initializing or migrating a store on GET."""
+        configured = os.environ.get('SENTINEL_CUSTOMER_ID')
+        if configured is not None:
+            dedicated_db = ROOT / 'data' / 'agents.db'
+            with _store_cache_lock:
+                store = _store_cache.get(configured)
+            if (not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', configured)
+                    or store is None or getattr(store, '_path', None) != dedicated_db
+                    or not dedicated_db.is_file()):
+                self._json({'status': 'unavailable', 'server': 'sentinel-dashboard'}, 503)
+                return
         try:
             out_dir = _latest_out_dir()
             if out_dir and (out_dir / 'dashboard.html').exists():
@@ -2915,45 +3111,16 @@ load();
             self._not_found()
             return
         try:
-            from urllib.parse import parse_qs
-            requested = parse_qs(urlparse(self.path).query).get('report_id', [None])[0]
-            if requested is not None:
-                if not requested.isdecimal() or not 0 < int(requested) <= 2**63 - 1:
-                    self._not_found()
-                    return
-                report = self._store().get_device_risk_report(
-                    device_id, int(requested), client_org_id=self._scoped_client_org())
-                if report is None:
-                    self._not_found()
-                    return
-            else:
-                report = self._store().get_latest_report(device_id)
+            report = self._authorized_device_report(device_id)
+        except _TenantScopeError:
+            self._json({'error': 'invalid client scope'}, 403)
+            return
         except Exception as e:
             log.error('get_latest_report error for %s: %s', device_id, e)
             self._send(500, f'Store error: {e}'.encode(), 'text/plain')
             return
         if report is None:
-            try:
-                device = self._store().get_device(device_id)
-            except Exception:
-                device = None
-            if device is None:
-                self._send(404, b'Device not found', 'text/plain')
-            else:
-                hostname = device.get('hostname', device_id)
-                html = (
-                    b'<!doctype html><html><head>'
-                    b'<meta charset="utf-8">'
-                    b'<style>body{font-family:system-ui;background:#0d1117;color:#8b949e;'
-                    b'display:flex;align-items:center;justify-content:center;height:100vh;margin:0}'
-                    b'div{text-align:center}.title{font-size:18px;color:#e6edf3;margin-bottom:8px}'
-                    b'.sub{font-size:13px}</style></head><body><div>'
-                    b'<div class="title">No scan report yet for ' + __import__('html').escape(hostname).encode() + b'</div>'
-                    b'<div class="sub">The agent has registered but has not completed a scan.<br>'
-                    b'Reports arrive automatically after each scan cycle.</div>'
-                    b'</div></body></html>'
-                )
-                self._send(200, html, 'text/html; charset=utf-8')
+            self._send(404, b'Device or authorized report not found; waiting for a current scan', 'text/plain')
             return
         try:
             sys.path.insert(0, str(ROOT))
@@ -2984,7 +3151,10 @@ load();
             self._not_found()
             return
         try:
-            report = self._store().get_latest_report(device_id)
+            report = self._authorized_device_report(device_id)
+        except _TenantScopeError:
+            self._json({'error': 'invalid client scope'}, 403)
+            return
         except Exception as e:
             log.error('get_latest_report error for %s: %s', device_id, e)
             self._send(500, f'Store error: {e}'.encode(), 'text/plain')
@@ -3088,10 +3258,6 @@ load();
     # ── agent API ─────────────────────────────────────────────────────────────
 
     def _api_agent_report(self):
-        if not self._check_agent_bearer():
-            self._send(401, b'Unauthorized', 'text/plain')
-            return
-
         length = _content_length(self.headers)
         if not length:
             self._send(400, b'Empty body', 'text/plain')
@@ -3105,7 +3271,13 @@ load();
             self._send(400, b'Invalid JSON', 'text/plain')
             return
 
+        if not isinstance(body, dict):
+            self._send(400, b'Invalid JSON body', 'text/plain')
+            return
         device_id = body.get('device_id', '')
+        principal = self._require_agent_device(device_id)
+        if principal is None:
+            return
         hostname  = body.get('hostname', 'unknown')
         report    = body.get('report')
         if not device_id or not report:
@@ -3113,28 +3285,16 @@ load();
             return
 
         now = time.time()
+        report_key = (principal['id'], device_id)
         with _report_lock:
-            last = _report_last_seen.get(device_id, 0.0)
+            last = _report_last_seen.get(report_key, 0.0)
             if now - last < _REPORT_MIN_INTERVAL:
                 self._send(429, b'Too many reports - wait 60s between submissions', 'text/plain')
                 return
-            _report_last_seen[device_id] = now
+            _report_last_seen[report_key] = now
 
-        # Prefer the customer's own store (resolved from bearer token) for new devices.
-        # _get_store_for_device falls back to 'default' for unknown devices, which causes
-        # reports to land in the wrong store when the agent uses a customer-specific token.
-        _agent_cust = self._get_agent_customer()
-        _cust_id = _agent_cust.get('id') if _agent_cust else None
-        if _cust_id and _cust_id != 'default':
-            store = _get_store(_cust_id)
-            if not store.is_known_device(device_id):
-                # Device not in customer store yet — check all stores first
-                store = _get_store_for_device(device_id)
-                # If still in wrong store, migrate to customer store
-                if store is not _get_store(_cust_id):
-                    store = _get_store(_cust_id)
-        else:
-            store = _get_store_for_device(device_id)
+        # Never discover tenancy from an agent-supplied device ID.
+        store = _get_store(principal['id'])
         is_new = not store.is_known_device(device_id)
 
         # Duplicate hostname detection — warn when a new device_id uses an existing hostname
@@ -3167,21 +3327,9 @@ load();
         except Exception as _le:
             log.error('license check error: %s', _le)
 
-        # Resolve the optional client-org enrollment token (embedded in the
-        # agent's config for MSP sub-clients) to a client_org_id. Empty
-        # string on any failure/absence — upsert_report() treats that as
-        # "don't touch the existing assignment", never as "clear it".
-        client_org_id = ''
-        client_org_token = body.get('client_org_token', '').strip()
-        if client_org_token:
-            org = _get_registry().get_client_org_by_token(client_org_token)
-            if org and org.get('customer_id') == _cust_id:
-                client_org_id = org['id']
-            else:
-                log.warning(
-                    'agent %s sent client_org_token that did not resolve for customer %s',
-                    device_id, _cust_id,
-                )
+        # Only the enrollment authority assigns an org on first registration.
+        # Ordinary reports cannot reassign a device using a body token.
+        client_org_id = principal['client_org_id'] or ''
 
         try:
             store.upsert_report(
@@ -3191,8 +3339,12 @@ load();
                 platform=body.get('platform', ''),
                 agent_version=body.get('agent_version', ''),
                 ip_address=self.client_address[0],
-                client_org_id=client_org_id,
+                client_org_id=client_org_id if is_new else '',
+                trusted_scope=(principal['client_org_id'], principal['credential_generation']),
             )
+        except AgentScopeMismatch:
+            self._json({'error': 'forbidden'}, 403)
+            return
         except Exception as e:
             log.error('agent store error: %s', e)
             self._send(500, b'Storage error', 'text/plain')
@@ -3259,34 +3411,20 @@ load();
         resp = {'status': 'accepted', 'device_id': device_id, 'license_status': license_status}
         if duplicate_warning:
             resp['warning'] = duplicate_warning
-        # If this agent is still using the old rollover token, deliver the new one
-        # in the response body so the agent self-updates without any manual intervention.
-        try:
-            if _agent_cust and _agent_cust.get('using_old_token') and _agent_cust.get('new_token'):
-                resp['token_update'] = {'token': _agent_cust['new_token']}
-                log.info('Token rollover delivery: sent new token to device %s (%s)',
-                          device_id, hostname)
-        except Exception:
-            pass  # Token rollover is optional; don't fail the whole report
         self._json(resp)
 
     def _api_agent_commands(self, device_id: str):
         """GET /api/agent/commands/<device_id> — agent polls for pending commands."""
-        if not device_id:
-            self._json({'command': None})
+        principal = self._require_agent_device(device_id)
+        if principal is None:
             return
-        if not self._check_agent_bearer():
-            self._send(401, b'Unauthorized', 'text/plain')
+        store = _get_store(principal['id'])
+        try:
+            store.touch_device(device_id, trusted_scope=(principal['client_org_id'], principal['credential_generation']))
+            command = store.claim_command(device_id, trusted_scope=(principal['client_org_id'], principal['credential_generation']))
+        except AgentScopeMismatch:
+            self._json({'error': 'forbidden'}, 403)
             return
-        # Route to the customer store derived from the agent's token, not the default store.
-        _agent_cust = self._get_agent_customer()
-        _cust_id = _agent_cust.get('id') if _agent_cust else None
-        if _cust_id and _cust_id != 'default':
-            store = _get_store(_cust_id)
-        else:
-            store = _get_store_for_device(device_id)
-        store.touch_device(device_id)
-        command = store.claim_command(device_id)
         self._json({'command': command})
 
     def _api_fleet_scan(self, device_id: str):
@@ -3298,7 +3436,7 @@ load();
             self._json({'error': 'missing device_id'}, 400)
             return
         store = self._store()
-        if store.get_device(device_id) is None:
+        if self._authorized_device(device_id, store) is None:
             self._json({'error': 'device not found'}, 404)
             return
 
@@ -3316,7 +3454,7 @@ load();
                   'iso42001', 'atlas', 'kubernetes', 'docker'}
         profiles = [p for p in profiles if p in _VALID]
 
-        cmd_store = _get_store_for_device(device_id)
+        cmd_store = store
         if profiles:
             cmd_ids = [cmd_store.enqueue_command(device_id, f'scan_profile:{p}') for p in profiles]
             self._json({'status': 'queued', 'device_id': device_id,
@@ -3360,7 +3498,9 @@ load();
                 batch = devices[i:i + batch_size]
                 for device in batch:
                     did = device['device_id']
-                    cs = _get_store_for_device(did)
+                    if self._authorized_device(did, store) is None:
+                        continue
+                    cs = store
                     if profiles:
                         for p in profiles:
                             cs.enqueue_command(did, f'scan_profile:{p}')
@@ -3386,7 +3526,7 @@ load();
             self._json({'error': 'missing device_id'}, 400)
             return
         store = self._store()
-        if store.get_device(device_id) is None:
+        if self._authorized_device(device_id, store) is None:
             self._json({'error': 'device not found'}, 404)
             return
         cmd_id = store.enqueue_command(device_id, 'update_self')
@@ -3395,7 +3535,7 @@ load();
     def _api_fleet_update_all(self):
         """POST /api/fleet/update/all — push update_self command to every known device."""
         store = self._store()
-        devices = store.list_devices()
+        devices = store.list_devices(client_org_id=self._scoped_client_org())
         queued = []
         for d in devices:
             did = d.get('device_id', '')
@@ -3405,55 +3545,99 @@ load();
         self._json({'status': 'queued', 'count': len(queued), 'devices': queued})
 
     def _api_fleet_reinstall_all(self):
-        """POST /api/fleet/reinstall/all — push reinstall command to every known device.
-
-        This is the one-time bootstrap for Windows agents stuck on a version
-        whose self-update activation is broken. The agent downloads and runs
-        the full installer, which copies the binary directly."""
-        store = self._store()
-        devices = store.list_devices()
-        queued = []
-        for d in devices:
-            did = d.get('device_id', '')
-            if did:
-                store.enqueue_command(did, 'reinstall')
-                queued.append(did)
-        self._json({'status': 'queued', 'count': len(queued), 'devices': queued})
+        """Legacy unsigned installer execution is disabled pending signed repair."""
+        self._json({'error': 'unsigned reinstall disabled; signed repair required'}, 410)
 
     def _api_fleet_push_token(self):
-        """POST /api/fleet/push-token — queue set_config token update for all known devices.
-        Called by the admin panel immediately after token rotation so agents receive the
-        new token via the command poll channel (every 15s) in addition to the in-band
-        delivery on their next check-in report."""
-        cust = self._get_dashboard_customer()
-        if not cust:
-            self._send(403, b'Forbidden', 'text/plain')
+        """A shared customer token must never replace a device credential."""
+        if not self._require_unscoped_admin():
             return
-        import json as _json
-        new_token = cust.get('agent_token', '')
-        if not new_token:
-            self._json({'error': 'no token found'}, 400)
-            return
-        store = self._store()
-        devices = store.list_devices()
-        cmd_payload = _json.dumps({'token': new_token})
-        queued = []
-        for d in devices:
-            did = d.get('device_id', '')
-            if did:
-                store.enqueue_command(did, f'set_config:{cmd_payload}')
-                queued.append(did)
-        log.info('Token push queued for %d devices (customer %s)', len(queued), cust.get('id'))
-        self._json({'status': 'queued', 'device_count': len(queued)})
+        self._json({'error': 'shared token push disabled; device enrollment required'}, 410)
 
     def _api_fleet_remove(self, device_id: str):
         """POST /api/fleet/remove/<id> — permanently delete a device and its history."""
+        user = self._session_user()
+        if not user or user.get('role') not in ('admin', 'customer_admin', 'super_admin'):
+            self._json({'error': 'forbidden'}, 403)
+            return
         device_id = device_id.strip()
         if not device_id:
             self._json({'error': 'missing device_id'}, 400)
             return
-        found = self._store().delete_device(device_id)
+        store = self._store()
+        if self._authorized_device(device_id, store) is None:
+            self._json({'error': 'device not found'}, 404)
+            return
+        revoked_generation = self._revoke_removed_device(device_id)
+        if not revoked_generation:
+            return
+        try:
+            found = store.delete_device(device_id, revoked_generation=revoked_generation)
+        except Exception:
+            # Revocation is intentionally not rolled back after a local failure.
+            self._json({'error': 'device removal unavailable'}, 503)
+            return
         self._json({'status': 'removed' if found else 'not_found', 'device_id': device_id})
+
+    def _revoke_removed_device(self, device_id: str) -> int | bool:
+        """Removal requires a managed-authority session, not a standalone cookie.
+
+        The central app authenticates the forwarded JWT and authorizes the actual
+        device org. Never substitute a service credential or a claimed user ID.
+        """
+        import urllib.request
+        import urllib.error
+        from http.cookies import SimpleCookie, CookieError
+        from urllib.parse import quote, urlencode
+
+        try:
+            cookies = SimpleCookie()
+            cookies.load(self.headers.get('Cookie', ''))
+            token = cookies.get('token')
+        except CookieError:
+            token = None
+        if token is None or not token.value:
+            self._json({'error': 'unauthorized'}, 401)
+            return False
+        if not self._browser_origin_allowed():
+            self._json({'error': 'forbidden'}, 403)
+            return False
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        headers = {'Cookie': self.headers['Cookie']}
+        for name in ('Origin', 'Referer'):
+            if self.headers.get(name) is not None:
+                headers[name] = self.headers[name]
+        try:
+            # This is an assertion of the already authenticated local boundary,
+            # not a user selector. Central auth must reject a different JWT tenant.
+            customer_id = self._session_user().get('customer_id')
+            if not customer_id:
+                self._json({'error': 'forbidden'}, 403)
+                return False
+            req = urllib.request.Request(
+                self._admin_panel_url().rstrip('/') + '/api/device-credentials/' + quote(device_id, safe='')
+                + '/revoke?' + urlencode({'customer_id': customer_id}),
+                data=b'', headers=headers, method='POST')
+            with urllib.request.build_opener(NoRedirect).open(req, timeout=5) as response:
+                if response.status != 204:
+                    raise ValueError('invalid revocation response')
+                values = response.headers.get_all('X-Device-Credential-Generation', [])
+                if len(values) != 1 or not re.fullmatch(r'[1-9][0-9]{0,18}', values[0]):
+                    raise ValueError('invalid revocation generation')
+                generation = int(values[0])
+        except urllib.error.HTTPError as error:
+            error.close()
+            status = 403 if error.code in (401, 403, 404, 422) else 503
+            self._json({'error': 'forbidden' if status == 403 else 'device removal unavailable'}, status)
+            return False
+        except Exception:
+            self._json({'error': 'device removal unavailable'}, 503)
+            return False
+        return generation
 
     def _api_agent_discovery(self):
         """POST /api/agent/discovery — agent reports subnet scan results (unmanaged devices)."""
@@ -3467,15 +3651,22 @@ load();
             self._send(400, b'Invalid JSON', 'text/plain')
             return
 
+        if not isinstance(body, dict):
+            self._send(400, b'Invalid JSON body', 'text/plain')
+            return
         device_id       = body.get('device_id', '')
+        principal = self._require_agent_device(device_id)
+        if principal is None:
+            return
         reporter_host   = body.get('hostname', 'unknown')
         results         = body.get('results', [])
         if not device_id or not isinstance(results, list):
             self._send(400, b'Missing device_id or results', 'text/plain')
             return
 
-        _cust = self._get_agent_customer()
-        store = _get_store(_cust['id'] if _cust else 'default')
+        if not self._agent_batch_matches(results, device_id):
+            return
+        store = _get_store(principal['id'])
         agent_ips = store.list_agent_ips()
         stored = 0
         for r in results:
@@ -3492,9 +3683,14 @@ load();
                 continue
             if not isinstance(models, list):
                 models = []
-            is_new = store.upsert_shadow_device(
-                device_id, reporter_host, host, int(port), service, models, source, detail
-            )
+            try:
+                is_new = store.upsert_shadow_device(
+                    device_id, reporter_host, host, int(port), service, models, source, detail,
+                    trusted_scope=(principal['client_org_id'], principal['credential_generation']),
+                )
+            except AgentScopeMismatch:
+                self._json({'error': 'forbidden'}, 403)
+                return
             stored += 1
             if is_new and not store.is_service_approved(service):
                 try:
@@ -3515,12 +3711,12 @@ load();
     def _api_fleet_discover_all(self):
         """POST /api/fleet/discover/all — push discover_network command to every agent."""
         store = self._store()
-        devices = store.list_devices()
+        devices = store.list_devices(client_org_id=self._scoped_client_org())
         queued = []
         for d in devices:
             did = d.get('device_id', '')
             if did:
-                _get_store_for_device(did).enqueue_command(did, 'discover_network')
+                store.enqueue_command(did, 'discover_network')
                 queued.append(did)
         self._json({'status': 'queued', 'count': len(queued), 'devices': queued})
 
@@ -3535,13 +3731,20 @@ load();
         except json.JSONDecodeError:
             self._send(400, b'Invalid JSON', 'text/plain')
             return
-        device_id, results = str(body.get('device_id', '')).strip(), body.get('results', [])
-        cust = self._get_agent_customer()
-        store = _get_store(cust['id'] if cust else 'default')
-        if not device_id or not store.get_device(device_id) or not isinstance(results, list) or len(results) > 10000:
+        if not isinstance(body, dict):
+            self._send(400, b'Invalid JSON body', 'text/plain')
+            return
+        device_id, results = body.get('device_id', ''), body.get('results', [])
+        principal = self._require_agent_device(device_id)
+        if principal is None:
+            return
+        store = _get_store(principal['id'])
+        if not device_id or not isinstance(results, list) or len(results) > 10000:
             self._send(400, b'Missing known device_id or invalid results', 'text/plain')
             return
         import ipaddress
+        if not self._agent_batch_matches(results, device_id):
+            return
         import re
         mac_re = re.compile(r'^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$', re.I)
         stored = 0
@@ -3569,12 +3772,22 @@ load();
                 port = 0
             if not 0 <= port <= 65535:
                 continue
-            store.upsert_network_asset(device_id, ip, mac, interface, source, hostname, port, service)
+            try:
+                store.upsert_network_asset(device_id, ip, mac, interface, source, hostname, port, service,
+                                           trusted_scope=(principal['client_org_id'], principal['credential_generation']))
+            except AgentScopeMismatch:
+                self._json({'error': 'forbidden'}, 403)
+                return
             stored += 1
         scan = body.get('scan', {})
         if isinstance(scan, dict) and scan.get('type'):
-            store.record_network_asset_scan(device_id, str(scan.get('type'))[:64], str(scan.get('scope', ''))[:128],
-                                            str(scan.get('status', 'complete'))[:32], str(scan.get('detail', ''))[:500])
+            try:
+                store.record_network_asset_scan(device_id, str(scan.get('type'))[:64], str(scan.get('scope', ''))[:128],
+                                                str(scan.get('status', 'complete'))[:32], str(scan.get('detail', ''))[:500],
+                                                trusted_scope=(principal['client_org_id'], principal['credential_generation']))
+            except AgentScopeMismatch:
+                self._json({'error': 'forbidden'}, 403)
+                return
         log.info('passive network inventory: %s reported %d observations', device_id, stored)
         self._json({'status': 'accepted', 'stored': stored})
 
@@ -3585,28 +3798,28 @@ load();
             self._json({'error': 'missing device_id'}, 400)
             return
         store = self._store()
-        if store.get_device(device_id) is None:
+        if self._authorized_device(device_id, store) is None:
             self._json({'error': 'device not found'}, 404)
             return
-        _get_store_for_device(device_id).enqueue_command(device_id, 'discover_network')
+        store.enqueue_command(device_id, 'discover_network')
         self._json({'status': 'queued', 'device_id': device_id})
 
     def _api_fleet_network_assets_discover_all(self):
         """Queue an explicit passive neighbor-cache collection on every agent."""
-        devices = self._store().list_devices(client_org_id=self._scoped_client_org())
+        store = self._store()
+        devices = store.list_devices(client_org_id=self._scoped_client_org())
         queued = [d['device_id'] for d in devices if d.get('device_id')]
         for device_id in queued:
-            _get_store_for_device(device_id).enqueue_command(device_id, 'discover_network_assets')
+            store.enqueue_command(device_id, 'discover_network_assets')
         self._json({'status': 'queued', 'count': len(queued), 'devices': queued})
 
     def _api_fleet_network_assets_discover(self, device_id: str):
         device_id = device_id.strip()
-        device = self._store().get_device(device_id)
-        scope = self._scoped_client_org()
-        if not device or (scope is not None and device.get('client_org_id') != scope):
+        store = self._store()
+        if self._authorized_device(device_id, store) is None:
             self._json({'error': 'device not found'}, 404)
             return
-        command_id = _get_store_for_device(device_id).enqueue_command(device_id, 'discover_network_assets')
+        command_id = store.enqueue_command(device_id, 'discover_network_assets')
         self._json({'status': 'queued', 'device_id': device_id, 'command_id': command_id})
 
     def _api_fleet_network_assets_active_discover(self, device_id: str):
@@ -3623,12 +3836,11 @@ load();
         if not network.is_private or network.num_addresses > 1024:
             self._json({'error': 'CIDR must be private and contain 1,024 addresses or fewer'}, 400)
             return
-        device = self._store().get_device(device_id)
-        scope = self._scoped_client_org()
-        if not device or (scope is not None and device.get('client_org_id') != scope):
+        store = self._store()
+        if self._authorized_device(device_id, store) is None:
             self._json({'error': 'device not found'}, 404)
             return
-        command_id = _get_store_for_device(device_id).enqueue_command(device_id, f'discover_network_assets_active:{network}')
+        command_id = store.enqueue_command(device_id, f'discover_network_assets_active:{network}')
         self._json({'status': 'queued', 'device_id': device_id, 'command_id': command_id, 'cidr': str(network)})
 
     def _api_fleet_live_stats(self):
@@ -3809,14 +4021,21 @@ load();
         except Exception:
             self._json({'error': 'invalid JSON'}, 400)
             return
-        device_id     = data.get('device_id', '').strip()
+        if not isinstance(data, dict):
+            self._json({'error': 'invalid JSON body'}, 400)
+            return
+        device_id     = data.get('device_id', '')
+        principal = self._require_agent_device(device_id)
+        if principal is None:
+            return
         reporter_host = data.get('hostname',   '').strip()
         results       = data.get('results',    [])
         if not device_id or not isinstance(results, list):
             self._json({'error': 'missing fields'}, 400)
             return
-        _cust = self._get_agent_customer()
-        store = _get_store(_cust['id'] if _cust else 'default')
+        if not self._agent_batch_matches(results, device_id):
+            return
+        store = _get_store(principal['id'])
         stored  = 0
         for r in results:
             host         = str(r.get('host', '')).strip()
@@ -3830,10 +4049,15 @@ load();
                 continue
             if not isinstance(tools, list):
                 tools = []
-            store.upsert_mcp_server(
-                device_id, reporter_host, host, int(port), server_name,
-                tools, auth_status, source, process_info,
-            )
+            try:
+                store.upsert_mcp_server(
+                    device_id, reporter_host, host, int(port), server_name,
+                    tools, auth_status, source, process_info,
+                    trusted_scope=(principal['client_org_id'], principal['credential_generation']),
+                )
+            except AgentScopeMismatch:
+                self._json({'error': 'forbidden'}, 403)
+                return
             stored += 1
         log.info('agent mcp: %s reported %d MCP servers', device_id, stored)
         self._json({'status': 'accepted', 'stored': stored})
@@ -3849,12 +4073,12 @@ load();
     def _api_fleet_mcp_discover_all(self):
         """POST /api/fleet/mcp/discover/all — push discover_mcp to every agent."""
         store   = self._store()
-        devices = store.list_devices()
+        devices = store.list_devices(client_org_id=self._scoped_client_org())
         queued  = []
         for d in devices:
             did = d.get('device_id', '')
             if did:
-                _get_store_for_device(did).enqueue_command(did, 'discover_mcp')
+                store.enqueue_command(did, 'discover_mcp')
                 queued.append(did)
         self._json({'status': 'queued', 'count': len(queued), 'devices': queued})
 
@@ -3948,10 +4172,15 @@ load();
                 # below — an unscoped call here returns every client's
                 # devices to whoever asked for ?profile=.
                 devices = store.list_devices_by_profile(profiles, client_org_id=org_scope)
+                if org_scope is not None:
+                    # Profile history lacks exact report IDs. Only expose a row
+                    # whose payload is also the currently authorized bound report.
+                    devices = [d for d in devices if d.get('_report') is not None
+                               and d['_report'] == self._authorized_device_report(d['device_id'], store)]
             else:
                 devices = store.list_devices(client_org_id=org_scope)
                 for d in devices:
-                    d['_report'] = store.get_latest_report(d['device_id']) or {}
+                    d['_report'] = self._authorized_device_report(d['device_id'], store) or {}
 
             if fmt in ('json', 'csv'):
                 payload = [{'device_id': d['device_id'], 'hostname': d['hostname'],
@@ -4234,6 +4463,9 @@ load();
 
     def _api_rr_overrides_list(self):
         """GET /api/fleet/risk-register/overrides"""
+        # Legacy notes and assignees are customer-wide, not org-local metadata.
+        if not self._require_unscoped_admin():
+            return
         try:
             self._json({'overrides': self._store().get_risk_overrides()})
         except Exception as e:
@@ -4241,6 +4473,8 @@ load();
 
     def _api_rr_override_set(self):
         """POST /api/fleet/risk-register/override — accept or assign a finding."""
+        if not self._require_unscoped_admin():
+            return
         try:
             cl = int(self.headers.get('Content-Length', 0))
             body = json.loads(self.rfile.read(cl)) if cl else {}
@@ -4268,6 +4502,8 @@ load();
 
     def _api_rr_override_delete(self, check_id: str):
         """POST /api/fleet/risk-register/override/<check_id>/delete — clear an override."""
+        if not self._require_unscoped_admin():
+            return
         try:
             check_id = check_id.strip('/')
             if not check_id:
@@ -4835,6 +5071,9 @@ load();
             monthday = int(body['monthday']) if 'monthday' in body else None
             interval_hours = int(body.get('interval_hours', 0))
             store = self._store()
+            if device_id != 'all' and self._authorized_device(device_id, store) is None:
+                self._json({'error': 'device not found'}, 404)
+                return
             new_id = store.add_schedule(device_id, cadence, hour, profile, label, weekday, monthday, interval_hours)
             self._json({'ok': True, 'id': new_id})
         except Exception as e:
@@ -4920,7 +5159,10 @@ load();
             self._not_found()
             return
         try:
-            report = self._store().get_latest_report(device_id)
+            report = self._authorized_device_report(device_id)
+        except _TenantScopeError:
+            self._json({'error': 'invalid client scope'}, 403)
+            return
         except Exception as e:
             self._json({'error': str(e)}, 500)
             return
@@ -4937,8 +5179,15 @@ load();
             self._not_found()
             return
         try:
-            points = self._store().get_device_timeseries(device_id)
+            store = self._store()
+            if self._authorized_device(device_id, store) is None:
+                self._json({'error': 'device not found'}, 404)
+                return
+            # Historical aggregates lack report-origin org bindings.
+            points = [] if self._scoped_client_org() is not None else store.get_device_timeseries(device_id)
             self._json({'points': points})
+        except _TenantScopeError:
+            self._json({'error': 'invalid client scope'}, 403)
         except Exception as e:
             self._json({'error': str(e)}, 500)
 
@@ -5104,6 +5353,8 @@ load();
         self._json({'profile': _load_baseline_profile()})
 
     def _api_set_baseline_profile(self):
+        if not self._require_unscoped_admin():
+            return
         length = _content_length(self.headers)
         if not length:
             self._send(400, b'Empty body', 'text/plain')
@@ -5135,6 +5386,8 @@ load();
         self._json({'status': 'saved', 'profile': profile, 'pushed_to_agents': pushed})
 
     def _api_set_config(self):
+        if not self._require_unscoped_admin():
+            return
         length = _content_length(self.headers)
         if not length:
             self._send(400, b'Empty body', 'text/plain')
@@ -5162,10 +5415,10 @@ load();
             try:
                 store = self._store()
                 cmd_payload = json.dumps({k: clean[k] for k in _push_keys if k in clean})
-                for d in store.list_devices():
+                for d in store.list_devices(client_org_id=self._scoped_client_org()):
                     did = d.get('device_id', '')
                     if did:
-                        _get_store_for_device(did).enqueue_command(did, f'set_config:{cmd_payload}')
+                        store.enqueue_command(did, f'set_config:{cmd_payload}')
                         pushed += 1
             except Exception:
                 pass
@@ -5931,7 +6184,7 @@ load();
             # Fall back to agent-token auth so forwarders can use the same
             # credential as the endpoint agent.
             if not self._check_agent_bearer():
-                self._send(401, b'Unauthorized', 'text/plain')
+                self._send(getattr(self, '_agent_auth_status', 401), b'Unauthorized', 'text/plain')
                 return
         if _content_length(self.headers) > 1024 * 1024:
             self._send(413, b'Payload too large', 'text/plain')
@@ -5995,7 +6248,7 @@ load();
         is_cloud_token = cloud_token and hmac.compare_digest(supplied, cloud_token)
         if not is_cloud_token:
             if not self._check_agent_bearer():
-                self._send(401, b'Unauthorized', 'text/plain')
+                self._send(getattr(self, '_agent_auth_status', 401), b'Unauthorized', 'text/plain')
                 return
         if _content_length(self.headers) > 1024 * 1024:
             self._send(413, b'Payload too large', 'text/plain')
@@ -6083,7 +6336,7 @@ load();
         cloud_token = _cloud_ingest_token()
         if not (cloud_token and hmac.compare_digest(supplied, cloud_token)):
             if not self._check_agent_bearer():
-                self._send(401, b'Unauthorized', 'text/plain')
+                self._send(getattr(self, '_agent_auth_status', 401), b'Unauthorized', 'text/plain')
                 return
         if _content_length(self.headers) > 1024 * 1024:
             self._send(413, b'Payload too large', 'text/plain')
@@ -6138,7 +6391,7 @@ load();
         cloud_token = _cloud_ingest_token()
         if not (cloud_token and hmac.compare_digest(supplied, cloud_token)):
             if not self._check_agent_bearer():
-                self._send(401, b'Unauthorized', 'text/plain')
+                self._send(getattr(self, '_agent_auth_status', 401), b'Unauthorized', 'text/plain')
                 return
         if _content_length(self.headers) > 1024 * 1024:
             self._send(413, b'Payload too large', 'text/plain')
@@ -6324,15 +6577,16 @@ load();
             cmd = f'set_protected_paths:{cmd_payload}'
             if device_id == '*':
                 # Wildcard policy — push to every known device
-                for dev in store.list_devices():
+                for dev in store.list_devices(client_org_id=self._scoped_client_org()):
                     try:
-                        dev_store = _get_store_for_device(dev['device_id'])
+                        dev_store = store
                         dev_store.enqueue_command(dev['device_id'], cmd)
                     except Exception as e:
                         log.warning('failed to push protected paths to %s: %s',
                                     dev['device_id'], e)
             else:
-                store.enqueue_command(device_id, cmd)
+                if self._authorized_device(device_id, store) is not None:
+                    store.enqueue_command(device_id, cmd)
             log.info('pushed protected-paths policy to %s (%d paths)',
                      'all devices' if device_id == '*' else device_id,
                      len(policy_paths))
@@ -6372,16 +6626,27 @@ load();
         except json.JSONDecodeError:
             self._send(400, b'Invalid JSON', 'text/plain')
             return
+        if not isinstance(body, dict):
+            self._send(400, b'Invalid JSON body', 'text/plain')
+            return
         events = body.get('events', [])
         if not isinstance(events, list) or len(events) > 10000:
             self._send(400, b'Invalid events', 'text/plain')
             return
-        cust = self._get_agent_customer()
-        store = _get_store(cust['id'] if cust else 'default')
+        device_id = body.get('device_id', events[0].get('device_id')
+                             if events and isinstance(events[0], dict) else None)
+        principal = self._require_agent_device(device_id)
+        if principal is None or not self._agent_batch_matches(events, device_id, required=True):
+            return
+        store = _get_store(principal['id'])
         from storage import AccessEventPrivacyError
         accepted_events = []
         try:
-            stored = store.ingest_access_events(events, accepted_events=accepted_events)
+            stored = store.ingest_access_events(events, accepted_events=accepted_events,
+                                                trusted_scope=(principal['client_org_id'], principal['credential_generation']))
+        except AgentScopeMismatch:
+            self._json({'error': 'forbidden'}, 403)
+            return
         except AccessEventPrivacyError:
             log.error('Access-event ingest unavailable: privacy protection unavailable')
             self._json({'error': 'Access-event privacy protection unavailable'}, 503)
@@ -6430,8 +6695,7 @@ load();
             self._json({'ok': False, 'error': str(e)}, 500)
 
     def _api_agent_ai_sessions(self):
-        """POST /api/agent/ai-sessions — ingest AI tool session data from an agent.
-        Agent-bearer auth is already verified by the caller."""
+        """POST /api/agent/ai-sessions — ingest device-bound AI tool sessions."""
         length = _content_length(self.headers)
         if not length:
             self._send(400, b'Empty body', 'text/plain')
@@ -6444,18 +6708,25 @@ load();
         except json.JSONDecodeError:
             self._send(400, b'Invalid JSON', 'text/plain')
             return
+        if not isinstance(body, dict):
+            self._send(400, b'Invalid JSON body', 'text/plain')
+            return
         sessions = body.get('sessions', [])
         if not sessions or not isinstance(sessions, list):
             self._send(400, b'Missing sessions array', 'text/plain')
             return
+        device_id = body.get('device_id', sessions[0].get('device_id')
+                             if isinstance(sessions[0], dict) else None)
+        principal = self._require_agent_device(device_id)
+        if principal is None or not self._agent_batch_matches(sessions, device_id, required=True):
+            return
         try:
-            # Agent endpoints authenticate with a bearer token, not a browser
-            # session. Route records to the token's customer rather than the
-            # unauthenticated default store.
-            cust = self._get_agent_customer()
-            store = _get_store(cust['id']) if cust else self._store()
-            count = store.upsert_ai_sessions(sessions)
+            store = _get_store(principal['id'])
+            count = store.upsert_ai_sessions(sessions,
+                                            trusted_scope=(principal['client_org_id'], principal['credential_generation']))
             self._json({'ok': True, 'count': count})
+        except AgentScopeMismatch:
+            self._json({'error': 'forbidden'}, 403)
         except Exception as e:
             log.error('AI session ingest error: %s', e)
             self._json({'ok': False, 'error': str(e)}, 500)
@@ -6474,7 +6745,7 @@ load();
     def _api_agent_ai_inventory(self):
         """POST /api/agent/ai-inventory — ingest endpoint shadow AI inventory from an agent.
 
-        Agent-bearer auth is already verified by the caller. Payload:
+        Payload:
         {device_id, hostname, platform, entries: [{tool_name, tool_category,
          governance_status, install_path, source, running, risk_score,
          risk_band, risk_dimensions, risk_provenance (optional)}]}
@@ -6507,7 +6778,9 @@ load();
         if not isinstance(device_id, str) or not isinstance(hostname, str):
             self._send(400, b'Invalid device_id or hostname type', 'text/plain')
             return
-        device_id = device_id.strip()
+        principal = self._require_agent_device(device_id)
+        if principal is None:
+            return
         hostname  = hostname.strip()
         if not device_id or len(device_id) > 255 or len(hostname) > 255:
             self._send(400, b'Invalid device_id or hostname length', 'text/plain')
@@ -6520,17 +6793,22 @@ load();
             self._send(413, b'Too many entries (max 500)', 'text/plain')
             return
 
+        if not self._agent_batch_matches(entries, device_id):
+            return
+
         validated = self._validate_ai_inventory_entries(entries)
         if validated is None:
             self._send(400, b'Invalid entry structure or values', 'text/plain')
             return
 
         try:
-            cust = self._get_agent_customer()
-            store = _get_store(cust['id']) if cust else self._store()
+            store = _get_store(principal['id'])
             store.upsert_endpoint_ai_inventory(device_id, hostname, validated,
-                                               record_snapshot=True)
+                                               record_snapshot=True,
+                                               trusted_scope=(principal['client_org_id'], principal['credential_generation']))
             self._json({'ok': True, 'count': len(validated)})
+        except AgentScopeMismatch:
+            self._json({'error': 'forbidden'}, 403)
         except Exception as error:
             log.warning('Endpoint AI inventory ingest unavailable (%s)', type(error).__name__)
             self._json({'ok': False, 'error': 'internal server error'}, 503)
@@ -7133,6 +7411,9 @@ async function moveSelectedDevices(){
             store = self._store()
             org_scope = self._scoped_client_org()
             devices = store.list_devices(client_org_id=org_scope)
+            if org_scope is not None:
+                for device in devices:
+                    device['_report'] = self._authorized_device_report(device['device_id'], store) or {}
             # Shadow-device/MCP discovery isn't tagged per client org yet
             # (network-wide discovery, not per-device) — suppress rather
             # than risk showing a client-viewer another client's discovered
@@ -7170,7 +7451,8 @@ async function moveSelectedDevices(){
             deployment_linux = ''
             deployment_macos = ''
             deployment_mdm = ''
-            if user and user.get('role') in ('admin', 'customer_admin', 'super_admin'):
+            if (user and user.get('role') in ('admin', 'customer_admin', 'super_admin')
+                    and self._scoped_client_org() is None):
                 if _trusted_proxy_token():
                     deployment_token = _agent_token()
                 else:
@@ -14206,11 +14488,12 @@ def main():
 
     from crypto import _load_master_key
     _load_master_key()  # Fail before any monitors or background workers start.
+    startup_store = _get_store()  # Schema initialization must succeed before serving.
 
     try:
         _load_license()
         from license import start_monitors
-        start_monitors(_get_store('default'))
+        start_monitors(startup_store)
     except Exception as _startup_err:
         log.error('License/monitor startup error (non-fatal): %s', _startup_err, exc_info=True)
 

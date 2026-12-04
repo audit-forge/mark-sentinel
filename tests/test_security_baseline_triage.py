@@ -7,17 +7,16 @@ Covers the CodeQL alerts owned by the server.py hardening pass:
   - insecure-protocol (TLS minimum version)
   - inventory observability (inventory_receipts + agent delivery propagation)
 """
-import http.client
 import json
 import ssl
-import threading
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import server
-from storage import AgentStore, CustomerRegistry
+from storage import AgentStore
+from .test_server_security_boundaries import dashboard
 
 
 @pytest.fixture(autouse=True)
@@ -185,58 +184,6 @@ def test_tls_context_enforces_tls12_floor(monkeypatch):
 
 
 # ── HTTP-level response-splitting regression via real listener ───────────────
-
-@pytest.fixture
-def dashboard(monkeypatch, tmp_path):
-    for name in ('SENTINEL_TRUSTED_PROXY', 'SENTINEL_TRUSTED_PROXY_TOKEN',
-                 'SENTINEL_TRUSTED_PROXY_TOKEN_FILE', 'SENTINEL_AGENT_TOKEN',
-                 'SENTINEL_AGENT_TOKEN_FILE', 'PUBLIC_ADMIN_URL', 'PUBLIC_DASHBOARD_URL'):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv('ARCKON_MASTER_KEY', 'ab' * 32)
-    monkeypatch.delenv('ARCKON_MASTER_KEY_FILE', raising=False)
-    monkeypatch.setattr(server, 'ROOT', tmp_path)
-    registry = CustomerRegistry(tmp_path / 'data' / 'customers.db')
-    customer = registry.create_customer('Boundary Tenant')
-    store = AgentStore(tmp_path / 'data' / 'agents.db')
-    monkeypatch.setattr(server, '_get_registry', lambda: registry)
-    monkeypatch.setattr(server, '_get_store', lambda *a: store)
-    cookies = {}
-    for role in ('admin', 'customer_admin', 'super_admin', 'viewer', 'client_viewer'):
-        user = registry.create_user(customer['id'], role + '@example.test', 'correct-password', role=role)
-        cookies[role] = 'sentinel_session=' + registry.create_session(user['id'], customer['id'], user['email'])
-    httpd = server.http.server.ThreadingHTTPServer(('127.0.0.1', 0), server._Handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-
-    def request(method, path, body=None, headers=(), role='admin'):
-        pairs = list(headers.items()) if isinstance(headers, dict) else list(headers)
-        if role is not None:
-            pairs.append(('Cookie', cookies[role]))
-        if isinstance(body, dict):
-            body = json.dumps(body).encode()
-            pairs.append(('Content-Type', 'application/json'))
-        if isinstance(body, str):
-            body = body.encode()
-        conn = http.client.HTTPConnection('127.0.0.1', httpd.server_port, timeout=10)
-        conn.putrequest(method, path)
-        for key, value in pairs:
-            conn.putheader(key, value)
-        conn.putheader('Content-Length', str(len(body or b'')))
-        conn.endheaders(body)
-        response = conn.getresponse()
-        result = SimpleNamespace(status=response.status,
-                                 headers=dict(response.getheaders()),
-                                 body=response.read())
-        conn.close()
-        return result
-
-    yield SimpleNamespace(request=request, origin=f'http://localhost:{httpd.server_port}',
-                          root=tmp_path, registry=registry, customer=customer,
-                          cookies=cookies, store=store)
-    httpd.shutdown()
-    httpd.server_close()
-    thread.join()
-
 
 def test_content_disposition_rejects_crlf_in_org_query(dashboard):
     # eu-ai-act-report pdf: org name with CR/LF must not split the header.
@@ -436,7 +383,7 @@ def test_record_inventory_receipt_validates_inputs(tmp_path):
 
 
 def test_ai_inventory_accept_writes_receipt(dashboard):
-    token = dashboard.customer['agent_token']
+    dashboard.store.upsert_report('receipt-dev', 'host', {})
     payload = {
         'device_id': 'receipt-dev', 'hostname': 'host',
         'platform': 'darwin', 'entries': [{
@@ -447,18 +394,18 @@ def test_ai_inventory_accept_writes_receipt(dashboard):
         }],
     }
     response = dashboard.request('POST', '/api/agent/ai-inventory', payload,
-                                 {'Authorization': 'Bearer ' + token}, role=None)
+                                 dashboard.agent_headers('receipt-dev'), role=None)
     assert response.status == 200
     rows = dashboard.store.list_inventory_receipts('receipt-dev')
     assert rows and rows[0]['tool_count'] == 1 and rows[0]['empty_snapshot'] == 0
 
 
 def test_ai_inventory_accept_empty_snapshot_receipt(dashboard):
-    token = dashboard.customer['agent_token']
+    dashboard.store.upsert_report('empty-dev', 'host', {})
     payload = {'device_id': 'empty-dev', 'hostname': 'host',
                'platform': 'darwin', 'entries': []}
     response = dashboard.request('POST', '/api/agent/ai-inventory', payload,
-                                 {'Authorization': 'Bearer ' + token}, role=None)
+                                 dashboard.agent_headers('empty-dev'), role=None)
     assert response.status == 200
     rows = dashboard.store.list_inventory_receipts('empty-dev')
     assert rows and rows[0]['tool_count'] == 0 and rows[0]['empty_snapshot'] == 1

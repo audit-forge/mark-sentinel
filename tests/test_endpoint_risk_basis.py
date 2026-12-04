@@ -219,7 +219,7 @@ def test_invalid_absent_tool_input_still_posts_snapshot(
     urlopen = Mock(return_value=response)
     monkeypatch.setattr(agent, '_urlopen', urlopen)
     config = {
-        'server': 'https://synthetic.invalid', 'token': 'synthetic-token',
+        'server': 'https://synthetic.invalid', 'device_token': 'D' * 43, 'token': 'D' * 43,
         'sanctioned_ai_tools': ['Fixture Tool'],
         'endpoint_ai_risk_contexts': {'Absent Tool': {
             'dimension_scores': {'validation_status': False}}},
@@ -229,6 +229,7 @@ def test_invalid_absent_tool_input_still_posts_snapshot(
     request, = urlopen.call_args.args
     assert request.get_method() == 'POST'
     assert request.full_url == 'https://synthetic.invalid/api/agent/ai-inventory'
+    assert request.get_header('Authorization') == 'Bearer ' + 'D' * 43
     entries = json.loads(request.data)['entries']
     if empty:
         assert entries == []

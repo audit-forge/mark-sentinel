@@ -62,7 +62,7 @@ def admin_app(monkeypatch, tmp_path):
     from fastapi.testclient import TestClient
     app = modules["app"]
     client = TestClient(app.app, base_url="https://admin.riskraven.ai", follow_redirects=False)
-    token = app.create_token("operator", "super_admin", None, "op@example.test")
+    token = app.create_user_session_token("operator", expected_password_hash="unused")
     client.cookies.set("token", token, domain="admin.riskraven.ai", path="/")
     yield app, client
     client.close()

@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.0.93 - 2026-12-03
+
+### Authentication Boundary Hardening
+- Enforce administrator and client-organization permissions on backend and central administration routes, including user management and customer-wide operations.
+- Introduce hashed per-device credentials with administrator-approved, single-use enrollment grants. Bind reports, command polling and telemetry to the authenticated customer/device and check organization/generation within storage transactions.
+- Revoke device credentials and pending grants before explicit or scheduled device removal; preserve revocation epochs against stale in-flight writes and require explicit higher-generation recovery.
+- Add durable ordinary-session revocation, password/account invalidation, and hashed standalone sessions. Existing central browser sessions require a one-time re-login.
+- Disable unsigned remote reinstall execution and shared-token pushes. Preserve signed update verification and keep bootstrap/integration credentials separate from device reporting.
+- Initialize trusted dedicated tenant storage before readiness; merge host, Docker and Kubernetes findings into one authenticated report with explicit task coverage and bounded enrollment retries.
+- Local verification: 4,503 full-root tests passed without failures/errors/skips; independent review, Ruff, JavaScript and shell syntax checks passed. Deployment requires coordinated enrollment and a rehearsed migration; see docs/AUTHENTICATION_HARDENING.md.
+
 ## 1.0.92 - 2026-12-03
 
 ### Responsive Device Views

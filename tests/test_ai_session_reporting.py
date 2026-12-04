@@ -14,6 +14,7 @@ class _Response:
 
 def test_ai_session_reporting_uses_configured_https_client(monkeypatch):
     captured = {}
+    device_token = 'D' * 43
 
     def fake_urlopen(request, timeout):
         captured['request'] = request
@@ -23,10 +24,10 @@ def test_ai_session_reporting_uses_configured_https_client(monkeypatch):
     monkeypatch.setattr(agent, '_urlopen', fake_urlopen)
     assert agent._report_ai_sessions(
         [{'tool_name': 'OpenCode', 'duration_seconds': 60}],
-        {'server': 'https://arckon.example', 'token': 'test-token'},
+        {'server': 'https://arckon.example', 'device_token': device_token, 'token': device_token},
     )
     assert captured['request'].full_url == 'https://arckon.example/api/agent/ai-sessions'
-    assert captured['request'].get_header('Authorization') == 'Bearer test-token'
+    assert captured['request'].get_header('Authorization') == f'Bearer {device_token}'
     assert captured['timeout'] == 15
 
 

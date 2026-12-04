@@ -29,6 +29,8 @@ def admin(monkeypatch, tmp_path):
         spec.loader.exec_module(module)
         modules[name] = module
     app = modules["app"]
+    monkeypatch.setattr(app, "PUBLIC_ADMIN_URL", ADMIN)
+    monkeypatch.setattr(app, "PUBLIC_DASHBOARD_URL", "https://arckon.riskraven.ai")
     app.templates = Jinja2Templates(directory=str(REPO / "admin" / "templates"))
     modules["db"].init_db()
     with app.get_conn() as conn:
@@ -45,8 +47,7 @@ def admin(monkeypatch, tmp_path):
 
 
 def set_session(app, client, user="operator", **kwargs):
-    role, customer = ("super_admin", None) if user == "operator" else ("customer_admin", "tenant")
-    token = app.create_token(user, role, customer, user + "@example.test", **kwargs)
+    token = app.create_user_session_token(user, expected_password_hash="unused", **kwargs)
     client.cookies.set("token", token, domain="admin.riskraven.ai", path="/")
     return token
 

@@ -20,8 +20,9 @@ def admin(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(REPO / "admin"))
     monkeypatch.setenv("SECRET_KEY", "browser-security-test-key-not-for-production")
     monkeypatch.setenv("DB_PATH", str(tmp_path / "admin.db"))
+    monkeypatch.setenv("CUSTOMER_DATA_ROOT", str(tmp_path))
     modules = {}
-    for name in ("db", "auth", "mailer", "monitor", "aws_marketplace", "browser_security", "app"):
+    for name in ("db", "auth", "device_auth", "mailer", "monitor", "aws_marketplace", "browser_security", "app"):
         spec = importlib.util.spec_from_file_location(name, REPO / "admin" / f"{name}.py")
         module = importlib.util.module_from_spec(spec)
         monkeypatch.setitem(sys.modules, name, module)
@@ -33,6 +34,7 @@ def admin(monkeypatch, tmp_path):
     monkeypatch.setattr(app, "AUTH_COOKIE_DOMAIN", ".riskraven.ai")
     app.templates = Jinja2Templates(directory=str(REPO / "admin" / "templates"))
     modules["db"].init_db()
+    modules["device_auth"].init_device_auth_schema()
     password_hash = app.hash_password("correct-password")
     with app.get_conn() as conn:
         conn.execute("INSERT INTO customers (id, name, created_at, agent_token, port) VALUES (?,?,?,?,?)",

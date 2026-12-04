@@ -105,6 +105,27 @@ def init_db():
                 expires_at INTEGER NOT NULL,
                 revoked_at INTEGER
             );
+            CREATE TABLE IF NOT EXISTS user_sessions (
+                jti TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);
+            CREATE TRIGGER IF NOT EXISTS revoke_user_sessions_on_update
+            AFTER UPDATE OF password_hash, active ON users
+            WHEN OLD.password_hash IS NOT NEW.password_hash OR NEW.active=0
+            BEGIN
+                DELETE FROM user_sessions WHERE user_id=OLD.id;
+                UPDATE support_sessions SET revoked_at=CAST(strftime('%s','now') AS INTEGER)
+                    WHERE actor_id=OLD.id AND revoked_at IS NULL;
+            END;
+            CREATE TRIGGER IF NOT EXISTS revoke_user_sessions_on_delete
+            AFTER DELETE ON users
+            BEGIN
+                DELETE FROM user_sessions WHERE user_id=OLD.id;
+                UPDATE support_sessions SET revoked_at=CAST(strftime('%s','now') AS INTEGER)
+                    WHERE actor_id=OLD.id AND revoked_at IS NULL;
+            END;
             CREATE TABLE IF NOT EXISTS marketplace_fulfillment_sessions (
                 id TEXT PRIMARY KEY,
                 provider TEXT NOT NULL,
@@ -165,6 +186,10 @@ def revalidate_user(user_id) -> dict:
         raise StaleSessionError("session carries no user id")
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM users WHERE id=?", (str(user_id),)).fetchone()
+        if row is not None and row["customer_id"]:
+            customer = conn.execute("SELECT active FROM customers WHERE id=?", (row["customer_id"],)).fetchone()
+            if not customer or not customer["active"]:
+                raise StaleSessionError("session customer is missing or inactive")
     if row is None or not row["active"]:
         raise StaleSessionError("session user is missing or inactive")
     columns = row.keys()
@@ -177,6 +202,20 @@ def revalidate_user(user_id) -> dict:
     }
 
 
+def revalidate_user_session(claims) -> dict:
+    jti, expires = claims.get("jti"), claims.get("exp")
+    if not isinstance(jti, str) or not jti or type(expires) is not int:
+        raise StaleSessionError("invalid ordinary session claims")
+    with get_conn() as conn:
+        session = conn.execute(
+            "SELECT 1 FROM user_sessions WHERE jti=? AND user_id=? AND expires_at=? AND expires_at>?",
+            (jti, claims["sub"], expires, int(time.time())),
+        ).fetchone()
+    if not session:
+        raise StaleSessionError("ordinary session unknown, expired or revoked")
+    return revalidate_user(claims["sub"])
+
+
 def revalidate_support_session(claims) -> dict:
     """Synthetic support subjects confer only the originating reseller's access."""
     subject = str(claims.get("sub", ""))
@@ -185,7 +224,7 @@ def revalidate_support_session(claims) -> dict:
         raise StaleSessionError("invalid support subject")
     actor = revalidate_user(parts[1])
     target_id = parts[2]
-    if (actor["role"] != "customer_admin" or not actor["customer_id"]
+    if (actor["role"] != "customer_admin" or actor.get("client_org_id") or not actor["customer_id"]
             or claims.get("customer_id") != target_id
             or claims.get("role") != "customer_admin" or not claims.get("impersonated_by")):
         raise StaleSessionError("invalid support authorization")

@@ -16,16 +16,18 @@ Usage:
 Config file (agent_config.json):
   {
     "server":           "http://10.0.1.50:7331",
-    "token":            "your-secret-token",
+    "token":            "legacy bootstrap token for signed releases only",
+    "device_enrollment_token": "optional one-shot operator enrollment grant",
+    "device_token":     "device credential persisted after enrollment",
     "target":           "~",
     "profile":          "default",
-    "interval":         7200,
-    "client_org_token": "optional — MSP client-org enrollment token from the Clients page"
+    "interval":         7200
   }
 
 Environment overrides:
   SENTINEL_SERVER       — server URL
-  SENTINEL_AGENT_TOKEN  — auth token
+  SENTINEL_AGENT_TOKEN  — legacy signed-release bootstrap token
+  SENTINEL_DEVICE_ENROLLMENT_TOKEN — one-shot operator enrollment grant
 """
 import sys
 if sys.version_info < (3, 10):
@@ -52,6 +54,7 @@ import socket
 import ssl
 import subprocess
 import tarfile
+import tempfile
 import time
 import shutil
 import threading
@@ -219,8 +222,117 @@ def load_config(path: Path | None = None) -> dict:
         cfg['server'] = os.environ['SENTINEL_SERVER']
     if os.environ.get('SENTINEL_AGENT_TOKEN'):
         cfg['token'] = os.environ['SENTINEL_AGENT_TOKEN']
+    if os.environ.get('SENTINEL_DEVICE_ENROLLMENT_TOKEN'):
+        cfg['device_enrollment_token'] = os.environ['SENTINEL_DEVICE_ENROLLMENT_TOKEN']
+    if cfg.get('device_token'):
+        cfg['token'] = cfg['device_token']
     cfg['_config_path'] = str(path)
     return cfg
+
+
+def _ensure_device_credential(config: dict) -> bool:
+    """Enroll once and commit the device credential before permitting ordinary traffic."""
+    device_token = config.get('device_token')
+    if isinstance(device_token, str) and re.fullmatch(r'[A-Za-z0-9_-]{32,256}', device_token):
+        config['token'] = device_token
+        return True
+    enrollment_token = config.get('device_enrollment_token')
+    if not isinstance(enrollment_token, str) or not enrollment_token.strip():
+        log.warning('Device credential unavailable; operator enrollment grant required; ordinary traffic disabled')
+        return False
+
+    grant_fingerprint = hashlib.sha256(enrollment_token.encode('utf-8')).hexdigest()
+    state = config.get('_device_enrollment_state', {})
+    if state.get('grant_fingerprint') != grant_fingerprint:
+        state = {'grant_fingerprint': grant_fingerprint, 'retry_at': 0,
+                 'retry_delay': 60, 'recovery_required': False}
+        config['_device_enrollment_state'] = state
+    now = time.monotonic()
+    if state['recovery_required'] or now < state['retry_at']:
+        return False
+
+    temporary_path = None
+    credential_received = False
+    try:
+        server = config.get('server', '').rstrip('/')
+        parsed = urlparse(server)
+        allow_http = os.environ.get('SENTINEL_ALLOW_HTTP_UPDATE', '').lower() in ('1', 'true', 'yes')
+        if (parsed.scheme != 'https' and not (allow_http and parsed.scheme == 'http')
+                or not parsed.hostname or parsed.username or parsed.password
+                or parsed.query or parsed.fragment):
+            raise ValueError('invalid enrollment server')
+        # Validate the existing operator-selected config before consuming a grant.
+        config_path = Path(config['_config_path'])
+        if config_path.is_symlink() or not config_path.is_file():
+            raise ValueError('invalid config path')
+        config_path = config_path.parent.resolve(strict=True) / config_path.name
+        persisted = json.loads(config_path.read_text(encoding='utf-8'))
+        if not isinstance(persisted, dict):
+            raise ValueError('invalid config')
+        device_id = _device_id()
+        req = _urlreq.Request(
+            f'{server}/api/agent/enroll', method='POST',
+            data=json.dumps({'device_id': device_id}).encode('utf-8'),
+            headers={'Authorization': f'Bearer {enrollment_token}',
+                     'Content-Type': 'application/json',
+                     'User-Agent': f'sentinel-agent/{VERSION}'})
+        opener = _urlreq.build_opener(
+            _NoRedirect(), _urlreq.HTTPSHandler(context=_HTTPS_CONTEXT))
+        with opener.open(req, timeout=30) as resp:
+            if not 200 <= resp.status < 300:
+                raise _urlerr.HTTPError(req.full_url, resp.status, 'enrollment refused', {}, None)
+            body = resp.read(65537)
+        if len(body) > 65536:
+            raise ValueError('enrollment response too large')
+        result = json.loads(body)
+        if (not isinstance(result, dict)
+                or set(result) != {'device_id', 'customer_id', 'client_org_id', 'device_token'}
+                or result['device_id'] != device_id):
+            raise ValueError('invalid enrollment response')
+        for key in ('customer_id', 'client_org_id'):
+            value = result[key]
+            if key == 'client_org_id' and value is None:
+                continue
+            if (not isinstance(value, str) or not value.strip() or len(value) > 256
+                    or any(ord(c) < 32 or ord(c) == 127 for c in value)):
+                raise ValueError('invalid enrollment scope')
+        device_token = result['device_token']
+        if not isinstance(device_token, str) or not re.fullmatch(r'[A-Za-z0-9_-]{32,256}', device_token):
+            raise ValueError('invalid device credential')
+        credential_received = True
+        persisted.update(device_token=device_token, token=device_token)
+        persisted.pop('device_enrollment_token', None)
+        fd, temporary_path = tempfile.mkstemp(prefix='.agent-enrollment-', dir=config_path.parent)
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            os.chmod(temporary_path, 0o600)
+            json.dump(persisted, handle, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, config_path)
+        temporary_path = None
+    except Exception as error:
+        retryable = (not credential_received and (
+            isinstance(error, (OSError, _urlerr.URLError))
+            and (not isinstance(error, _urlerr.HTTPError)
+                 or error.code in (429, 500, 502, 503, 504))))
+        state['recovery_required'] = not retryable
+        state['retry_at'] = time.monotonic() + state['retry_delay']
+        state['retry_delay'] = min(state['retry_delay'] * 2, 300)
+        # A lost response or failed disk commit may already have consumed the grant.
+        log.warning('Device enrollment failed; grant may be consumed; request a new admin grant; no bootstrap fallback')
+        if state['recovery_required']:
+            log.warning('Device enrollment recovery required; automatic retries stopped until operator recovery')
+        return False
+    finally:
+        if temporary_path is not None:
+            try:
+                os.unlink(temporary_path)
+            except OSError:
+                pass
+    config.update(device_token=device_token, token=device_token)
+    config.pop('device_enrollment_token', None)
+    config.pop('_device_enrollment_state', None)
+    return True
 
 
 # ── Local scan ─────────────────────────────────────────────────────────────────
@@ -305,10 +417,12 @@ def run_scan(target: str, profile: str) -> dict | None:
 
 def report_mcp(results: list, config: dict, device_id: str, hostname: str) -> bool:
     """POST MCP server discoveries to the central server."""
+    if not _ensure_device_credential(config):
+        return False
     server = config.get('server', '').rstrip('/')
     if not server:
         return True
-    token = config.get('token', '')
+    token = config['device_token']
     payload = json.dumps({
         'device_id': device_id,
         'hostname':  hostname,
@@ -338,10 +452,12 @@ def report_mcp(results: list, config: dict, device_id: str, hostname: str) -> bo
 
 def report_discovery(results: list, config: dict, device_id: str, hostname: str) -> bool:
     """POST subnet discovery results to the central server."""
+    if not _ensure_device_credential(config):
+        return False
     server = config.get('server', '').rstrip('/')
     if not server:
         return True
-    token = config.get('token', '')
+    token = config['device_token']
     payload = json.dumps({
         'device_id': device_id,
         'hostname':  hostname,
@@ -372,14 +488,15 @@ def report_discovery(results: list, config: dict, device_id: str, hostname: str)
 def report_network_assets(results: list, config: dict, device_id: str, hostname: str,
                           scan: dict | None = None) -> bool:
     """POST passive neighbor-cache observations to the separate asset inventory."""
+    if not _ensure_device_credential(config):
+        return False
     server = config.get('server', '').rstrip('/')
     if not server:
         return True
     payload = json.dumps({'device_id': device_id, 'hostname': hostname, 'results': results, 'scan': scan or {}}).encode()
     headers = {'Content-Type': 'application/json', 'Content-Length': str(len(payload)),
                'User-Agent': f'sentinel-agent/{VERSION}'}
-    if config.get('token'):
-        headers['Authorization'] = f"Bearer {config['token']}"
+    headers['Authorization'] = f"Bearer {config['device_token']}"
     try:
         req = _urlreq.Request(f'{server}/api/agent/network-assets', data=payload, headers=headers, method='POST')
         with _urlopen(req, timeout=30) as resp:
@@ -426,6 +543,8 @@ def post_access_events(events: list, config: dict) -> bool:
     by the platform collector are forwarded to the central server for
     alerting and audit. Rate limited to 100 events per batch server-side.
     """
+    if not _ensure_device_credential(config):
+        return False
     if not events:
         return True
     server = config.get('server', '').rstrip('/')
@@ -437,8 +556,7 @@ def post_access_events(events: list, config: dict) -> bool:
         'Content-Length': str(len(payload)),
         'User-Agent': f'sentinel-agent/{VERSION}',
     }
-    if config.get('token'):
-        headers['Authorization'] = f"Bearer {config['token']}"
+    headers['Authorization'] = f"Bearer {config['device_token']}"
     url = f'{server}/api/agent/access-events'
     try:
         req = _urlreq.Request(url, data=payload, headers=headers, method='POST')
@@ -536,8 +654,10 @@ def _platform_key() -> str:
 
 
 def _apply_token_update(config: dict, new_token: str) -> None:
-    """Persist a new agent token to disk and update the live config dict.
-    Called when the server signals a token rotation via check-in response or set_config."""
+    """Update legacy bootstrap configs only; device-bound rotation is not supported."""
+    if config.get('device_token'):
+        log.warning('Legacy token update rejected; device credential rotation is not supported')
+        return
     config_path = Path(config.get('_config_path', DEFAULT_CONFIG))
     try:
         existing: dict = {}
@@ -557,12 +677,14 @@ def _apply_token_update(config: dict, new_token: str) -> None:
 def report_to_server(report: dict, config: dict,
                      device_id: str, hostname: str) -> bool:
     """POST the scan report to the central Sentinel server."""
+    if not _ensure_device_credential(config):
+        return False
     server = config.get('server', '').rstrip('/')
     if not server:
         log.warning('No server configured — scan-only mode')
         return True
 
-    token = config.get('token', '')
+    token = config['device_token']
     payload_dict = {
         'device_id':     device_id,
         'hostname':      hostname,
@@ -570,8 +692,6 @@ def report_to_server(report: dict, config: dict,
         'agent_version': VERSION,
         'report':        report,
     }
-    if config.get('client_org_token'):
-        payload_dict['client_org_token'] = config['client_org_token']
     payload = json.dumps(payload_dict).encode()
 
     headers: dict[str, str] = {
@@ -630,10 +750,12 @@ def _command_log_label(command: str) -> str:
 
 def poll_for_command(config: dict, device_id: str) -> str | None:
     """Check the server for a pending on-demand command. Returns command string or None."""
+    if not _ensure_device_credential(config):
+        return None
     server = config.get('server', '').rstrip('/')
     if not server:
         return None
-    token = config.get('token', '')
+    token = config['device_token']
     url = f'{server}/api/agent/commands/{device_id}'
     headers: dict[str, str] = {'User-Agent': f'sentinel-agent/{VERSION}'}
     if token:
@@ -962,61 +1084,10 @@ def _restart_windows_service_after_update(staged: Path | None, live: Path | None
         return False
 
 
-def _reinstall_agent(config: dict) -> None:
-    """Download and run the platform installer as a privileged task.
-
-    This is the one-time bootstrap for Windows agents stuck on a version
-    whose self-update activation is broken (pre-v1.0.44). The installer
-    copies the binary directly — it does not rely on the self-update swap —
-    so it bypasses the broken activation entirely.
-
-    On Windows, the installer runs as a SYSTEM scheduled task (independent
-    of the service, so it survives service stops). On macOS/Linux, it runs
-    via sudo/systemctl restart.
-    """
-    server = config.get('server', '').rstrip('/')
-    token = config.get('token', '')
-    if not server:
-        log.error('reinstall: no server configured')
-        return
-    try:
-        if sys.platform == 'win32':
-            # Download install.ps1 from the server
-            install_url = f'{server}/install/install.ps1'
-            headers = {'Authorization': f'Bearer {token}'} if token else {}
-            install_text = _read_update_url(install_url, headers, timeout=60)
-            if not install_text:
-                log.error('reinstall: could not download install.ps1')
-                return
-            script_path = ROOT / 'reinstall-agent.ps1'
-            script_path.write_text(install_text.decode('utf-8'), encoding='utf-8')
-            # Create a SYSTEM scheduled task to run the installer
-            task_name = 'ArckonReinstall'
-            subprocess.run([
-                'schtasks.exe', '/create', '/tn', task_name,
-                '/tr', f'powershell.exe -NoProfile -ExecutionPolicy Bypass '
-                       f'-File "{script_path}" -Server "{server}" -Token "{token}"',
-                '/sc', 'ONCE', '/st', '00:00',
-                '/ru', 'SYSTEM', '/rl', 'HIGHEST', '/f',
-            ], check=True, capture_output=True, timeout=30)
-            subprocess.run(['schtasks.exe', '/run', '/tn', task_name],
-                           check=True, capture_output=True, timeout=30)
-            log.info('reinstall: Windows installer launched via SYSTEM task')
-        else:
-            # macOS/Linux: download and run install.sh using certifi-pinned HTTPS
-            install_url = f'{server}/install/install.sh'
-            install_text = _read_update_url(install_url,
-                                            {'Authorization': f'Bearer {token}'} if token else {},
-                                            timeout=60)
-            script_path = ROOT / 'reinstall-agent.sh'
-            script_path.write_bytes(install_text)
-            script_path.chmod(0o755)
-            subprocess.Popen(
-                ['bash', str(script_path), '--server', server, '--token', token],
-                start_new_session=True)
-            log.info('reinstall: installer launched')
-    except Exception as e:
-        log.error('reinstall failed: %s', e)
+def _reinstall_agent(config: dict) -> bool:
+    """Legacy unsigned installers are never downloaded or executed."""
+    log.warning('Legacy reinstall disabled; use signed self-update')
+    return False
 
 
 # ── On-device OS notification ──────────────────────────────────────────────────
@@ -1304,34 +1375,37 @@ def run_k8s_scan(context_name: str) -> dict | None:
         log.error('Could not parse K8s scan JSON: %s', e)
         return None
     # Discard reports where audit.py reported cluster unreachable (exit 1, empty results)
-    if report.get('error') or not report.get('results'):
+    if report.get('error') or not isinstance(report.get('findings', report.get('results')), list):
         log.warning('K8s scan returned no results: %s',
                     report.get('error', 'empty results — cluster may have been unreachable during scan'))
         return None
     return report
 
 
-def run_k8s_cycle(config: dict) -> bool:
-    """Detect a live K8s cluster, scan it, and report findings as a separate device."""
+def run_k8s_cycle(config: dict, *, collect_only: bool = False) -> bool | dict | None:
+    """Scan a cluster; collection returns a report, False on failure, None if absent."""
     ctx_name = _k8s_cluster_context()
     if not ctx_name:
-        return True  # no cluster reachable — not an error
+        return None if collect_only else True  # no cluster reachable
 
     from connectors.kubectl_connector import cluster_server_url
     server_url    = cluster_server_url()
-    device_id     = _k8s_device_id(server_url or ctx_name)
+    device_id     = _device_id()
     machine_host  = os.environ.get('SENTINEL_HOSTNAME', '').strip() or socket.gethostname()
-    hostname      = f'k8s:{ctx_name}@{machine_host}'
 
     log.info('K8s cluster detected: %s  Device: %s  Host: %s', ctx_name, device_id, machine_host)
     report = run_k8s_scan(ctx_name)
     if report is None:
         return False
 
+    report['scan_subject'] = {'kind': 'kubernetes', 'identifier': _k8s_device_id(server_url or ctx_name)}
+    report.setdefault('mode', 'k8s')
+    report.setdefault('profile', 'kubernetes')
+    report.setdefault('target', 'k8s:' + report['scan_subject']['identifier'])
     summary = report.get('summary', {})
     log.info('K8s scan complete — FAIL:%d WARN:%d PASS:%d',
              summary.get('fail', 0), summary.get('warn', 0), summary.get('pass', 0))
-    return report_to_server(report, config, device_id, hostname)
+    return report if collect_only else report_to_server(report, config, device_id, machine_host)
 
 
 _DOCKER_BIN = next(
@@ -1417,24 +1491,30 @@ def run_docker_security_scan() -> dict | None:
         return None
 
 
-def run_docker_cycle(config: dict) -> bool:
-    """Detect a running Docker daemon, run container security checks, report as a fleet device."""
+def run_docker_cycle(config: dict, *, collect_only: bool = False) -> bool | dict | None:
+    """Scan Docker; collection returns a report, False on failure, None if absent."""
     if not _docker_running():
-        return True  # no docker daemon — not an error
+        return None if collect_only else True  # no Docker daemon reachable
 
     machine_host = os.environ.get('SENTINEL_HOSTNAME', '').strip() or socket.gethostname()
-    device_id    = hashlib.sha256(f'docker:{_hardware_seed()}'.encode()).hexdigest()[:16]
-    hostname     = f'docker:{machine_host}'
+    device_id    = _device_id()
 
     log.info('Docker daemon detected on %s  Device: %s', machine_host, device_id)
     report = run_docker_security_scan()
     if report is None:
         return False
 
+    report['scan_subject'] = {
+        'kind': 'docker',
+        'identifier': hashlib.sha256(f'docker:{device_id}'.encode()).hexdigest()[:16],
+    }
+    report.setdefault('mode', 'docker')
+    report.setdefault('profile', 'docker')
+    report.setdefault('target', 'docker:' + report['scan_subject']['identifier'])
     summary = report.get('summary', {})
     log.info('Docker scan complete — FAIL:%d WARN:%d PASS:%d',
              summary.get('fail', 0), summary.get('warn', 0), summary.get('pass', 0))
-    return report_to_server(report, config, device_id, hostname)
+    return report if collect_only else report_to_server(report, config, device_id, machine_host)
 
 
 def run_ai_connections_cycle(config: dict) -> bool:
@@ -1588,8 +1668,10 @@ def run_ai_session_cycle(config: dict) -> bool:
 
 def _report_ai_sessions(sessions: list, config: dict) -> bool:
     """POST AI session data to the server."""
+    if not _ensure_device_credential(config):
+        return False
     server = config.get('server', '').rstrip('/')
-    token = config.get('token', '')
+    token = config['device_token']
     if not server or not token:
         return False
     url = server + '/api/agent/ai-sessions'
@@ -1658,8 +1740,10 @@ def run_endpoint_inventory_cycle(config: dict) -> bool:
 def _report_ai_inventory(entries: list, config: dict,
                          device_id: str, hostname: str) -> bool:
     """POST endpoint AI inventory snapshot to the server."""
+    if not _ensure_device_credential(config):
+        return False
     server = config.get('server', '').rstrip('/')
-    token = config.get('token', '')
+    token = config['device_token']
     if not server or not token:
         return False
     url = server + '/api/agent/ai-inventory'
@@ -1696,12 +1780,19 @@ def _merge_reports(reports: list[dict]) -> dict:
     summary = {'total_evaluated': 0, 'pass': 0, 'warn': 0, 'fail': 0, 'skip': 0,
                'has_critical_fail': False, 'critical_count': 0}
     profile_names: list[str] = []
+    modes: set[str] = set()
+    subjects: dict[str, dict] = {}
     base = reports[0] if reports else {}
     for rpt in reports:
+        modes.add(rpt.get('mode', 'config'))
+        subject = rpt.get('scan_subject')
+        if subject:
+            subjects[json.dumps(subject, sort_keys=True)] = deepcopy(subject)
         pname = rpt.get('profile', '')
         if pname and pname not in profile_names:
             profile_names.append(pname)
-        skipped_ids = {finding.get('check_id', '') for finding in rpt.get('findings', [])
+        source_findings = rpt.get('findings', rpt.get('results', []))
+        skipped_ids = {finding.get('check_id', '') for finding in source_findings
                        if finding.get('status') == 'SKIP'}
         if skipped_ids:
             summary['skip'] += len(skipped_ids)
@@ -1711,7 +1802,7 @@ def _merge_reports(reports: list[dict]) -> dict:
             skipped = source_summary.get('skip') if isinstance(source_summary, dict) else None
             if type(skipped) is int and 0 <= skipped <= 10000:
                 summary['skip'] += skipped
-        for finding in rpt.get('findings', []):
+        for finding in source_findings:
             cid = finding.get('check_id', '')
             source = deepcopy({k: v for k, v in finding.items() if k != 'occurrences'})
             # Canonical content breaks equal-rank ties without depending on scan order.
@@ -1723,6 +1814,10 @@ def _merge_reports(reports: list[dict]) -> dict:
                 selected_ranks[cid] = rank
             source['target'] = rpt.get('target', '')
             source['profile'] = pname
+            if 'mode' in rpt:
+                source['mode'] = rpt['mode']
+            if subject:
+                source['scan_subject'] = deepcopy(subject)
             key = json.dumps(source, sort_keys=True, separators=(',', ':'))
             occurrences.setdefault(cid, {})[key] = source
         for finding in rpt.get('inventory_findings', []):
@@ -1749,6 +1844,12 @@ def _merge_reports(reports: list[dict]) -> dict:
             summary['critical_count'] += 1
             summary['has_critical_fail'] = True
     merged = deepcopy(base)
+    if len(modes) > 1:
+        merged['mode'] = 'combined'
+        merged.pop('scan_subject', None)
+    if subjects:
+        merged['scan_subjects'] = [subjects[key] for key in sorted(subjects)]
+    merged.pop('results', None)
     merged['target'] = ', '.join(rpt.get('target', '') for rpt in reports if rpt.get('target'))
     merged['profile'] = ', '.join(profile_names)
     merged['findings'] = merged_findings
@@ -1767,7 +1868,7 @@ def _merge_reports(reports: list[dict]) -> dict:
     return merged
 
 
-def run_cycle(config: dict) -> bool:
+def run_cycle(config: dict, *, include_subject_scans: bool = False) -> bool:
     observed_at = int(time.time())
     targets    = _scan_targets(config)
     profiles   = [p.strip() for p in config.get('profile', 'default').split(',') if p.strip()] or ['default']
@@ -1778,30 +1879,57 @@ def run_cycle(config: dict) -> bool:
              device_id, hostname, ', '.join(targets), ', '.join(profiles))
 
     reports: list[dict] = []
+    tasks: list[dict] = []
     for target in targets:
         for profile in profiles:
-            rpt = run_scan(target, profile)
+            try:
+                rpt = run_scan(target, profile)
+            except Exception:
+                log.warning('Host scan failed; cycle coverage is partial')
+                rpt = None
+            tasks.append({'kind': 'host', 'target': target, 'profile': profile,
+                          'status': 'failed' if rpt is None else 'complete'})
             if rpt is None:
                 log.warning('Scan failed for target %s, profile %s — skipping', target, profile)
                 continue
             s = rpt.get('summary', {})
             log.info('Target %s, profile %s — FAIL:%d WARN:%d PASS:%d', target, profile,
                      s.get('fail', 0), s.get('warn', 0), s.get('pass', 0))
-            reports.append({**rpt, 'target': target, 'profile': profile})
+            rpt = {**rpt, 'target': target, 'profile': profile}
+            if include_subject_scans:
+                rpt['mode'] = 'config'
+                rpt['scan_subject'] = {'kind': 'host', 'identifier': device_id}
+            reports.append(rpt)
+
+    if include_subject_scans:
+        for kind, collect in (('kubernetes', run_k8s_cycle), ('docker', run_docker_cycle)):
+            try:
+                rpt = collect(config, collect_only=True)
+            except Exception:
+                log.warning('Subject scan failed (%s); cycle coverage is partial', kind)
+                rpt = False
+            if rpt is None:
+                continue  # no reachable subject; not a scheduled scan task
+            tasks.append({'kind': kind, 'status': 'complete' if isinstance(rpt, dict) else 'failed'})
+            if isinstance(rpt, dict):
+                reports.append(rpt)
 
     if not reports:
         return False
 
     report = _merge_reports(reports)
     report['observed_at'] = observed_at
-    expected_scans = len(targets) * len(profiles)
+    expected_scans = len(tasks)
     report['scan_coverage'].update(
         expected_scans=expected_scans,
         completed_scans=len(reports),
         failed_scans=expected_scans - len(reports),
     )
+    if include_subject_scans:
+        report['scan_tasks'] = tasks
     _notify_critical_findings(report)
-    return report_to_server(report, config, device_id, hostname)
+    delivered = report_to_server(report, config, device_id, hostname)
+    return delivered and (not include_subject_scans or len(reports) == expected_scans)
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────
@@ -2086,6 +2214,8 @@ def main() -> None:
                     help='Seconds between daemon scans (default: 7200)')
     ap.add_argument('--once',      action='store_true',
                     help='Run one scan and exit (default without --daemon)')
+    ap.add_argument('--show-device-id', action='store_true',
+                    help='Print the claimed device ID for an operator enrollment grant and exit')
     ap.add_argument('--verify-ai-session-runtime', action='store_true',
                     help=argparse.SUPPRESS)
     ap.add_argument('--verify-endpoint-inventory-runtime', action='store_true',
@@ -2097,6 +2227,10 @@ def main() -> None:
     ap.add_argument('--uninstall-service', action='store_true',
                     help='Remove the installed background service')
     args = ap.parse_args()
+
+    if args.show_device_id:
+        print(_device_id())
+        return
 
     if args.verify_endpoint_technical_runtime:
         patches = []
@@ -2189,8 +2323,10 @@ def main() -> None:
             replace(sys.modules[__name__], '_urlopen', capture)
             replace(platform, 'platform', lambda: 'runtime-fixture')
             reported = dict(entry, technical_evidence=validated)
+            fixture_token = 'F' * 43
             if not _report_ai_inventory([reported], {'server': 'https://fixture.invalid',
-                                                    'token': 'fixture'}, 'fixture', 'fixture'):
+                                                    'device_token': fixture_token,
+                                                    'token': fixture_token}, 'fixture', 'fixture'):
                 raise RuntimeError('technical fixture delivery failed')
             if payloads != [{'device_id': 'fixture', 'hostname': 'fixture',
                              'platform': 'runtime-fixture', 'entries': [reported]}]:
@@ -2263,6 +2399,8 @@ def main() -> None:
         cfg.pop('server', None)
     if args.interval:
         cfg['interval'] = args.interval
+    if cfg.get('device_token'):
+        cfg['token'] = cfg['device_token']
 
     if args.install_service:
         _install_service(args, cfg)
@@ -2271,6 +2409,7 @@ def main() -> None:
         _uninstall_service()
         return
 
+    credential_ready = _ensure_device_credential(cfg) if cfg.get('server') else False
     interval = cfg.get('interval', 7200)
     RETRY_INTERVAL = 300  # retry failed deliveries every 5 minutes
 
@@ -2322,8 +2461,9 @@ def main() -> None:
 
         # Start the protected-files access collector (if protected paths are
         # configured). Purely additive — failure doesn't affect scans.
-        _access_collector, _access_queue = start_access_collector(
+        _access_collector, _access_queue = (start_access_collector(
             cfg, device_id, os.environ.get('SENTINEL_HOSTNAME', '').strip() or socket.gethostname())
+            if credential_ready else (None, None))
         # Start the immediate access-event reporter thread so alerts fire
         # within seconds of AI access, not on the next scan cycle.
         _access_reporter = None
@@ -2339,6 +2479,15 @@ def main() -> None:
                 except Exception as e:
                     # A failed update check must never stop local security scans.
                     log.warning('Scheduled update check failed: %s', e)
+            if not credential_ready:
+                if cfg.get('server') and (cfg.get('device_enrollment_token') or cfg.get('device_token')):
+                    credential_ready = _ensure_device_credential(cfg)
+                if not credential_ready:
+                    time.sleep(POLL_INTERVAL + _random.uniform(-POLL_JITTER, POLL_JITTER))
+                    continue
+                _access_collector, _access_queue = start_access_collector(cfg, device_id, hostname)
+                if _access_queue is not None:
+                    _access_reporter = _start_access_event_reporter(_access_queue, cfg)
             if now - last_ai_session_check >= AI_SESSION_INTERVAL:
                 last_ai_session_check = now
                 try:
@@ -2356,21 +2505,13 @@ def main() -> None:
             due = (now - last_scan >= effective_interval) or (last_success < last_scan and now - last_scan >= RETRY_INTERVAL)
             if due:
                 try:
-                    ok = run_cycle(cfg)
+                    ok = run_cycle(cfg, include_subject_scans=True)
                 except Exception as e:
                     log.error('Unhandled error in scan cycle: %s', e)
                     ok = False
                 last_scan = time.time()
                 if ok:
                     last_success = last_scan
-                try:
-                    run_k8s_cycle(cfg)
-                except Exception as e:
-                    log.warning('K8s scan cycle error (non-fatal): %s', e)
-                try:
-                    run_docker_cycle(cfg)
-                except Exception as e:
-                    log.warning('Docker scan cycle error (non-fatal): %s', e)
                 try:
                     run_ai_connections_cycle(cfg)
                 except Exception as e:
@@ -2383,21 +2524,13 @@ def main() -> None:
             if cmd == 'scan_now':
                 log.info('On-demand scan triggered by server')
                 try:
-                    ok = run_cycle(cfg)
+                    ok = run_cycle(cfg, include_subject_scans=True)
                 except Exception as e:
                     log.error('Unhandled error in on-demand scan: %s', e)
                     ok = False
                 last_scan = time.time()
                 if ok:
                     last_success = last_scan
-                try:
-                    run_k8s_cycle(cfg)
-                except Exception as e:
-                    log.warning('K8s on-demand scan error (non-fatal): %s', e)
-                try:
-                    run_docker_cycle(cfg)
-                except Exception as e:
-                    log.warning('Docker on-demand scan error (non-fatal): %s', e)
                 try:
                     run_ai_connections_cycle(cfg)
                 except Exception as e:
@@ -2408,7 +2541,7 @@ def main() -> None:
                 saved_profile = cfg.get('profile', 'default')
                 cfg['profile'] = profile_override
                 try:
-                    ok = run_cycle(cfg)
+                    ok = run_cycle(cfg, include_subject_scans=True)
                 except Exception as e:
                     log.error('Profile scan failed: %s', e)
                     ok = False
@@ -2519,8 +2652,11 @@ def main() -> None:
             elif cmd and cmd.startswith('set_config:'):
                 try:
                     updates = json.loads(cmd[len('set_config:'):])
+                    if not isinstance(updates, dict):
+                        raise ValueError('invalid config update')
                     if 'token' in updates:
-                        _apply_token_update(cfg, updates['token'])
+                        log.warning('Legacy set_config token update rejected; use operator device enrollment')
+                        continue
                     if 'profile' in updates:
                         cfg['profile'] = updates['profile']
                     if 'extra_subnets' in updates:
@@ -2544,8 +2680,8 @@ def main() -> None:
                         existing.update(non_token)
                         config_path.write_text(json.dumps(existing, indent=2), encoding='utf-8')
                     log.info('Config updated by server: %s', list(updates.keys()))
-                except Exception as e:
-                    log.error('set_config failed: %s', e)
+                except Exception:
+                    log.error('set_config failed: invalid config update')
             elif cmd and cmd.startswith('set_protected_paths:'):
                 try:
                     paths = json.loads(cmd[len('set_protected_paths:'):])

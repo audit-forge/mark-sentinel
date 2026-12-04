@@ -3,6 +3,7 @@
 import http.client
 import io
 import json
+import secrets
 import threading
 import urllib.error
 from types import SimpleNamespace
@@ -42,9 +43,42 @@ def dashboard(monkeypatch, tmp_path):
     monkeypatch.setattr(server, 'ROOT', tmp_path)
     registry = CustomerRegistry(tmp_path / 'data' / 'customers.db')
     customer = registry.create_customer('Boundary Tenant')
+    monkeypatch.setenv('SENTINEL_CUSTOMER_ID', customer['id'])
     store = AgentStore(tmp_path / 'data' / 'agents.db')
     monkeypatch.setattr(server, '_get_registry', lambda: registry)
     monkeypatch.setattr(server, '_get_store', lambda *args: store)
+    auth_records = {}
+    device_tokens = {}
+
+    def agent_headers(device_id, client_org_id=None):
+        token = device_tokens.setdefault(device_id, secrets.token_urlsafe(32))
+        device = store.get_device(device_id)
+        org = client_org_id if client_org_id is not None else (device or {}).get('client_org_id')
+        auth_records[token] = {
+            'X-Customer-Id': customer['id'], 'X-Device-Id': device_id,
+            'X-Client-Org-Id': org or '', 'X-Device-Credential-Generation': '1',
+        }
+        return {'Authorization': 'Bearer ' + token}
+
+    class Authority(server.http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            authorization = self.headers.get('Authorization', '')
+            binding = auth_records.get(authorization.removeprefix('Bearer ')) if authorization.startswith('Bearer ') else None
+            accepted = self.path == '/auth/device-lookup' and binding is not None
+            self.send_response(204 if accepted else 401)
+            if accepted:
+                for key, value in binding.items():
+                    self.send_header(key, value)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    authority = server.http.server.ThreadingHTTPServer(('127.0.0.1', 0), Authority)
+    authority_thread = threading.Thread(target=lambda: authority.serve_forever(poll_interval=0.01), daemon=True)
+    authority_thread.start()
+    monkeypatch.setenv('SENTINEL_ADMIN_URL', f'http://127.0.0.1:{authority.server_port}')
+    monkeypatch.delenv('SENTINEL_TOKEN_STORE', raising=False)
     cookies = {}
     for role in ('admin', 'customer_admin', 'super_admin', 'viewer', 'client_viewer'):
         user = registry.create_user(customer['id'], role + '@example.test', 'correct-password', role=role)
@@ -75,10 +109,13 @@ def dashboard(monkeypatch, tmp_path):
         return result
 
     yield SimpleNamespace(request=request, origin=origin, root=tmp_path, registry=registry,
-                          customer=customer, cookies=cookies, store=store)
+                          customer=customer, cookies=cookies, store=store, agent_headers=agent_headers)
     httpd.shutdown()
     httpd.server_close()
     thread.join()
+    authority.shutdown()
+    authority.server_close()
+    authority_thread.join()
 
 
 @pytest.mark.parametrize('headers', [
@@ -201,9 +238,11 @@ def test_dashboard_failure_does_not_disclose_traceback(dashboard, monkeypatch):
 def test_machine_routes_keep_their_own_authentication(dashboard):
     dashboard.store.upsert_report('agent-one', 'host', {'summary': {'fail': 0, 'warn': 0, 'pass': 1}})
     payload = {'device_id': 'agent-one', 'hostname': 'host', 'results': []}
-    for token, status in [('wrong', 401), (dashboard.customer['agent_token'], 200)]:
+    for headers, status in [({}, 401), ({'Authorization': 'Bearer wrong'}, 401),
+                            ({'Authorization': 'Bearer ' + dashboard.customer['agent_token']}, 401),
+                            (dashboard.agent_headers('agent-one'), 200)]:
         response = dashboard.request('POST', '/api/agent/network-assets', payload,
-                                     {'Authorization': 'Bearer ' + token, 'Origin': 'https://evil.test'})
+                                     {**headers, 'Origin': 'https://evil.test'}, role=None)
         assert response.status == status
     response = dashboard.request('POST', '/api/cloud-assets/events', {},
                                  {'Authorization': 'Bearer wrong', 'Origin': 'https://evil.test'})
@@ -211,6 +250,22 @@ def test_machine_routes_keep_their_own_authentication(dashboard):
     response = dashboard.request('POST', '/api/cloud-assets/events', {},
                                  {'Authorization': 'Bearer ' + server._cloud_ingest_token(), 'Origin': 'https://evil.test'})
     assert response.status == 200
+
+
+def test_device_fixture_credentials_bind_planned_registration(dashboard):
+    org = dashboard.registry.create_client_org(dashboard.customer['id'], 'Enrolled Org')['id']
+    headers = dashboard.agent_headers('new-device', client_org_id=org)
+    assert len(headers['Authorization'].removeprefix('Bearer ')) == 43
+    assert dashboard.agent_headers('new-device', client_org_id=org) == headers
+    payload = {'device_id': 'new-device', 'hostname': 'host', 'report': {'findings': []},
+               'client_org_token': 'body-token-does-not-assign-org'}
+    response = dashboard.request('POST', '/api/agent/report', payload, headers, role=None)
+    assert response.status == 200
+    assert dashboard.store.get_device('new-device')['client_org_id'] == org
+    assert dashboard.agent_headers('new-device') == headers
+    assert dashboard.request('GET', '/api/agent/commands/new-device',
+                             headers={'Authorization': 'Bearer ' + secrets.token_urlsafe(32)}, role=None).status == 401
+    assert dashboard.request('GET', '/api/agent/commands/other-device', headers=headers, role=None).status == 403
 
 
 @pytest.mark.parametrize('provenance', ['Origin', 'Referer'])

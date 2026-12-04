@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 
 from db import get_conn
+from device_auth import _revoke_stale_device
 from mailer import send_alert, send_renewal_reminder
 
 MONITOR_INTERVAL = int(os.environ.get("MONITOR_INTERVAL_H", "1")) * 3600
@@ -197,9 +198,9 @@ def _send_stale_notice(customer: dict, agents: list[dict], event_type: str) -> N
                 device_lines.append(f"- {agent['hostname']} (last seen: {last_seen})")
         suffix = (
             "\n\nIf an agent reports again before its removal date, its registration is retained. "
-            "If it returns after removal, it will re-register automatically."
+            "After removal, an administrator must approve re-enrollment."
             if event_type == "warning" else
-            "\n\nIf a device returns, its installed agent will re-register automatically."
+            "\n\nAn administrator must approve re-enrollment before a removed device can return."
         )
         if not send_renewal_reminder(recipient, subject, body + "\n".join(device_lines) + suffix):
             continue
@@ -263,6 +264,12 @@ def _handle_stale_agents(customer: dict) -> None:
     removed: list[dict] = []
     for item in due:
         agent = dict(item)
+        try:
+            if not _revoke_stale_device(customer["id"], agent["device_id"], agent["last_seen"]):
+                continue
+        except Exception as exc:
+            print(f"[monitor] stale credential revocation failed for {customer['id']}: {exc}", flush=True)
+            continue
         result = _broker_request("/stale/remove", "POST", {
             "customer_id": customer["id"], "device_id": agent["device_id"], "last_seen": agent["last_seen"],
         })
