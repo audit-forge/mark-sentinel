@@ -217,6 +217,7 @@ def test_early_technical_runtime_verifies_aggregation_without_host_actions(monke
     monkeypatch.setattr(sys, 'argv', ['agent', '--verify-endpoint-technical-runtime',
                                      '--config', '/must-not-read/config.json'])
     forbidden = Mock(side_effect=AssertionError('unexpected host action'))
+    monkeypatch.setattr(agent._urlreq, 'build_opener', forbidden)
     for name in ('load_config', '_device_id', '_urlopen', 'run_cycle',
                  '_scan_ai_tool_processes', '_set_process_name'):
         monkeypatch.setattr(agent, name, forbidden)

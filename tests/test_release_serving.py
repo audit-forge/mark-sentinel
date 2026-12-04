@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import server
+from .test_device_agent_boundaries import authority, env
 
 
 def test_release_file_resolves_only_within_static_release_directory(tmp_path, monkeypatch):
@@ -16,20 +17,22 @@ def test_release_file_resolves_only_within_static_release_directory(tmp_path, mo
     assert server._release_file('/releases/current/') is None
 
 
-def test_release_route_is_agent_bearer_gated(monkeypatch):
-    handler = server._Handler.__new__(server._Handler)
+def test_release_route_is_agent_bearer_gated(env, monkeypatch):
+    handler = env.h
     handler.path = '/releases/current/manifest.json'
+    handler.headers = {'Authorization': 'Bearer ' + env.customer['agent_token']}
     served = []
-    monkeypatch.setattr(handler, '_get_agent_customer', lambda: {'id': 'customer'})
     monkeypatch.setattr(handler, '_serve_release_file', lambda path: served.append(path))
 
     handler._do_GET_inner()
 
     assert served == ['/releases/current/manifest.json']
+    assert [path for path, _ in env.authority.calls] == ['/auth/device-lookup', '/auth/agent-lookup']
 
     denied = []
-    monkeypatch.setattr(handler, '_get_agent_customer', lambda: None)
+    handler.headers = {'Authorization': 'Bearer invalid-token'}
     monkeypatch.setattr(handler, '_send', lambda status, body, content_type: denied.append(status))
     handler._do_GET_inner()
 
     assert denied == [401]
+    assert served == ['/releases/current/manifest.json']

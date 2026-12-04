@@ -35,11 +35,10 @@ def test_http_roundtrip_rejection_scope_and_legacy_clear(dashboard, monkeypatch)
     monkeypatch.setattr(server._Handler, '_store', lambda self: store)
     store.upsert_report('device-a', 'host-a', {}, client_org_id='org-a')
     store.upsert_report('device-b', 'host-b', {}, client_org_id='org-b')
-    headers = {'Authorization': 'Bearer ' + dashboard.customer['agent_token']}
 
     def post(e, device='device-a'):
         return dashboard.request('POST', '/api/agent/ai-inventory', {
-            'device_id': device, 'hostname': device, 'entries': [e]}, headers, role=None)
+            'device_id': device, 'hostname': device, 'entries': [e]}, dashboard.agent_headers(device), role=None)
 
     def get(scope='org-a'):
         response = dashboard.request('GET', '/api/fleet/ai-inventory?client_org=' + scope,
@@ -120,7 +119,7 @@ def test_http_roundtrip_rejection_scope_and_legacy_clear(dashboard, monkeypatch)
 
 def test_http_legacy_requires_explicit_integer_score_and_valid_band(dashboard):
     dashboard.store.upsert_report('legacy', 'legacy', {})
-    headers = {'Authorization': 'Bearer ' + dashboard.customer['agent_token']}
+    headers = dashboard.agent_headers('legacy')
 
     def post(e):
         return dashboard.request('POST', '/api/agent/ai-inventory', {

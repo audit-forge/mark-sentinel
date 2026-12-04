@@ -1,6 +1,7 @@
 """Rendered dashboard session guard behavior and real HTTP session expiry."""
 
 import html
+import hashlib
 import json
 import re
 import shutil
@@ -52,7 +53,8 @@ def test_auth_me_rejects_expired_legacy_cookie_in_database(dashboard):
     assert before.headers["Cache-Control"] == "no-store"
     with dashboard.registry._conn() as conn:
         updated = conn.execute(
-            "UPDATE dashboard_sessions SET expires_at=0 WHERE token=?", (token,)
+            "UPDATE dashboard_sessions SET expires_at=0 WHERE token=?",
+            (hashlib.sha256(token.encode('ascii')).hexdigest(),)
         )
         assert updated.rowcount == 1
     assert dashboard.registry.get_session(token) is None

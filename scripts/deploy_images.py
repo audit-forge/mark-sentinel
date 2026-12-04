@@ -177,16 +177,19 @@ class Engine:
         if actual != image:
             raise DeploymentError('Local image identity mismatch')
 
-    def runtime(self, name, fingerprint=None):
+    def runtime(self, name, fingerprint=None, customer_id=None):
         self.stage = name.removeprefix('sentinel-') + '.runtime'
         code = RUNTIME_CHECK
         if fingerprint:
             code += '\nimport hashlib\nassert hashlib.sha256(key).hexdigest() == ' + repr(fingerprint)
+        if customer_id is not None:
+            code += '\nimport os\nassert os.environ.get("SENTINEL_CUSTOMER_ID") == ' + repr(customer_id)
         run(['docker', 'exec', '-i', name, 'python3', '-'], input=code)
 
     def admin(self, image):
         self.stage = 'admin.recreate'
         env = dict(os.environ, ARCKON_ADMIN_IMAGE=image)
+        env.pop('SENTINEL_CUSTOMER_ID', None)
         run(self.compose + ['up', '-d', '--no-build', '--pull', 'never', '--no-deps',
                             '--force-recreate', 'user-manager'], env=env)
         self.stage = 'admin.verify'
@@ -209,14 +212,17 @@ class Engine:
         run(['docker', 'exec', 'sentinel-nginx', 'nginx', '-s', 'reload'])
 
     def tenant(self, tenant, image):
+        if not TENANT.fullmatch(tenant):
+            raise DeploymentError('Invalid customer ID')
         self.stage = tenant + '.restart'
+        # Replace inherited identity; the shell also binds Docker env to this ID.
         run(['bash', str(ROOT / 'deploy/gcp/restart_customer.sh'), tenant],
-            env=dict(os.environ, SENTINEL_IMAGE=image))
+            env=dict(os.environ, SENTINEL_IMAGE=image, SENTINEL_CUSTOMER_ID=tenant))
         self.stage = tenant + '.verify'
         info = self.inspect('sentinel-' + tenant)
         if info['Image'] != image or not info['State']['Running']:
             raise DeploymentError('Tenant image/running verification failed: ' + tenant)
-        self.runtime('sentinel-' + tenant)
+        self.runtime('sentinel-' + tenant, customer_id=tenant)
         # Brief pause after tenant restart so nginx/Cloudflare reconnection
         # completes before the public smoke check runs.
         time.sleep(5)
@@ -269,6 +275,7 @@ class Engine:
             fingerprint = host_key_check(tenant)
             self.runtime('sentinel-' + tenant, fingerprint)
         env = dict(os.environ, ARCKON_ADMIN_IMAGE=args.admin_image)
+        env.pop('SENTINEL_CUSTOMER_ID', None)
         config = json.loads(run(self.compose + ['config', '--format', 'json'], env=env))
         if config['services']['user-manager']['image'] != args.admin_image:
             raise DeploymentError('Compose must use ARCKON_ADMIN_IMAGE for user-manager.image')

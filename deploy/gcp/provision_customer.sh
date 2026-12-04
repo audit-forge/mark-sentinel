@@ -8,7 +8,11 @@
 # Usage: provision_customer.sh <customer_id> [public_ip] [tier] [expires] [max_seats] [customer_name] [port] [agent_token] [baseline_profile]
 set -euo pipefail
 
-CUSTOMER_ID="$1"
+CUSTOMER_ID="${1:-}"
+if [[ ! "$CUSTOMER_ID" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]]; then
+  echo "ERROR: invalid customer ID" >&2
+  exit 1
+fi
 PUBLIC_IP="${2:-$(curl -sf http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip -H 'Metadata-Flavor: Google' || echo '34.58.90.147')}"
 PUBLIC_ADMIN_URL="${PUBLIC_ADMIN_URL:-https://admin.riskraven.ai}"
 PUBLIC_DASHBOARD_URL="${PUBLIC_DASHBOARD_URL:-https://arckon.riskraven.ai}"
@@ -97,6 +101,7 @@ docker run -d \
    --memory 2g --memory-swap 2g \
    --cpus 1.0 \
    -e "SENTINEL_AGENT_TOKEN_FILE=/app/data/agent_token.txt" \
+   -e "SENTINEL_CUSTOMER_ID=${CUSTOMER_ID}" \
    -v "${PROXY_TOKEN_FILE}:/run/secrets/proxy_token:ro" \
    -e "SENTINEL_TRUSTED_PROXY_TOKEN_FILE=/run/secrets/proxy_token" \
    -e "SENTINEL_ADMIN_LOGOUT_URL=${PUBLIC_ADMIN_URL}/logout" \

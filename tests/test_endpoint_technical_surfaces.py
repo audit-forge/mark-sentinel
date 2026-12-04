@@ -38,7 +38,7 @@ def facts(*, adverse=True):
 def push(dashboard, entries, **extra):
     return dashboard.request('POST', '/api/agent/ai-inventory',
                              {'device_id': 'dev', 'hostname': 'host', 'entries': entries, **extra},
-                             {'Authorization': 'Bearer ' + dashboard.customer['agent_token']}, role=None)
+                             dashboard.agent_headers('dev'), role=None)
 
 
 def get(dashboard, org, suffix='', role='customer_admin'):

@@ -21,6 +21,12 @@ def dashboard(monkeypatch):
     registry.has_customers.return_value = True
     registry.get_session.return_value = None
     registry.authenticate_user.return_value = None
+    def create_session(user_id, customer_id, email, *, expected_password_hash):
+        assert (user_id, customer_id, email) == ('user', 'tenant', 'a@test')
+        if expected_password_hash != 'fixture-password-hash':
+            raise ValueError('Authentication changed')
+        return 'local-token'
+    registry.create_session.side_effect = create_session
     monkeypatch.setattr(server, '_get_registry', lambda: registry)
     monkeypatch.setattr(server, '_login_allowed', lambda ip: True)
     monkeypatch.setattr(server, '_login_failed', lambda ip: None)
@@ -204,7 +210,9 @@ def test_unsafe_returns_rejected_in_cloud_and_local(dashboard, monkeypatch, valu
     response = dashboard.request(path=path)
     assert response.status == 200
     assert b'name="next" value="/"' in response.body
-    dashboard.registry.authenticate_user.return_value = {'id': 'user', 'customer_id': 'tenant', 'email': 'a@test'}
+    dashboard.registry.authenticate_user.return_value = {
+        'id': 'user', 'customer_id': 'tenant', 'email': 'a@test',
+        '_expected_password_hash': 'fixture-password-hash'}
     dashboard.registry.create_session.return_value = 'local-token'
     response = dashboard.request('POST', '/login', urlencode({'next': value}), {'Origin': dashboard.origin})
     assert response.headers['Location'] == '/'
@@ -228,7 +236,9 @@ def test_local_form_setup_session_and_credentials_preserved(dashboard):
     response = dashboard.request(path='/login?next=/clients', headers={'Cookie': 'sentinel_session=existing'})
     assert response.headers['Location'] == '/clients'
     dashboard.registry.get_session.assert_called_with('existing')
-    dashboard.registry.authenticate_user.return_value = {'id': 'user', 'customer_id': 'tenant', 'email': 'a@test'}
+    dashboard.registry.authenticate_user.return_value = {
+        'id': 'user', 'customer_id': 'tenant', 'email': 'a@test',
+        '_expected_password_hash': 'fixture-password-hash'}
     dashboard.registry.create_session.return_value = 'local-token'
     response = dashboard.request('POST', '/login', 'email=a%40test&password=secret&next=/clients',
                                  {'Origin': dashboard.origin})
@@ -236,7 +246,8 @@ def test_local_form_setup_session_and_credentials_preserved(dashboard):
     assert response.headers['Location'] == '/clients'
     assert response.headers['Set-Cookie'] == 'sentinel_session=local-token; Path=/; HttpOnly; SameSite=Strict'
     dashboard.registry.authenticate_user.assert_called_once_with('a@test', 'secret')
-    dashboard.registry.create_session.assert_called_once_with('user', 'tenant', 'a@test')
+    dashboard.registry.create_session.assert_called_once_with(
+        'user', 'tenant', 'a@test', expected_password_hash='fixture-password-hash')
 
 
 def test_local_invalid_credentials_still_return_to_login(dashboard):
@@ -245,3 +256,16 @@ def test_local_invalid_credentials_still_return_to_login(dashboard):
     assert response.status == 302
     assert response.headers['Location'] == '/login?next=/clients&error=1'
     dashboard.registry.create_session.assert_not_called()
+
+
+def test_local_password_change_during_login_does_not_issue_cookie(dashboard):
+    dashboard.registry.authenticate_user.return_value = {
+        'id': 'user', 'customer_id': 'tenant', 'email': 'a@test',
+        '_expected_password_hash': 'stale-password-hash'}
+    response = dashboard.request('POST', '/login', 'email=a%40test&password=secret',
+                                 {'Origin': dashboard.origin})
+    assert response.status == 401
+    assert 'Set-Cookie' not in response.headers
+    assert 'Location' not in response.headers
+    dashboard.registry.create_session.assert_called_once_with(
+        'user', 'tenant', 'a@test', expected_password_hash='stale-password-hash')

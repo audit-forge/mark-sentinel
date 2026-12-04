@@ -5,7 +5,6 @@ That remains a privacy gap, not fixed by pseudonymizing new telemetry.
 Tests use only synthetic identifiers and temporary local databases/keys.
 """
 import hashlib
-import io
 import json
 import logging
 import os
@@ -19,6 +18,7 @@ import pytest
 
 import storage
 from monitors import base
+from .test_server_security_boundaries import dashboard
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -284,17 +284,13 @@ def test_new_payload_and_storage_do_not_contain_path_identifiers(tmp_path, local
 
 
 @pytest.fixture
-def access_http(tmp_path, monkeypatch, local_key):
-    """Run real HTTP parsing/auth/routing without opening any network socket."""
+def access_http(dashboard, monkeypatch, local_key):
+    """Run real HTTP parsing/auth/routing with a loopback device authority."""
     import alerts
-    import server
 
-    monkeypatch.setattr(server, 'ROOT', tmp_path)
-    registry = storage.CustomerRegistry(tmp_path / 'registry.db')
-    customer = registry.create_customer('Synthetic test tenant')
-    store = storage.AgentStore(tmp_path / 'http.db')
-    monkeypatch.setattr(server, '_get_registry', lambda: registry)
-    monkeypatch.setattr(server, '_get_store', lambda *args: store)
+    store = dashboard.store
+    store.upsert_report('test-device', 'test-host', {'findings': []})
+    headers = dashboard.agent_headers('test-device')
     config = {
         'slack_webhook': 'https://hooks.slack.com/services/T/B/test',
         'gchat_webhook': 'https://chat.googleapis.com/v1/spaces/test/messages?key=test&token=test',
@@ -311,27 +307,10 @@ def access_http(tmp_path, monkeypatch, local_key):
     monkeypatch.setattr(alerts, '_dispatch', dispatch)
 
     def request(events):
-        body = json.dumps({'events': events}).encode()
-        wire = (b'POST /api/agent/access-events HTTP/1.1\r\n'
-                b'Host: localhost\r\nConnection: close\r\n'
-                + f"Authorization: Bearer {customer['agent_token']}\r\n".encode()
-                + f'Content-Length: {len(body)}\r\nContent-Type: application/json\r\n\r\n'.encode()
-                + body)
-
-        class Socket:
-            def __init__(self):
-                self.response = bytearray()
-
-            def makefile(self, *args):
-                return io.BytesIO(wire)
-
-            def sendall(self, data):
-                self.response.extend(data)
-
-        sock = Socket()
-        server._Handler(sock, ('127.0.0.1', 12345), types.SimpleNamespace())
-        headers, response = bytes(sock.response).split(b'\r\n\r\n', 1)
-        return int(headers.split(b' ', 2)[1]), json.loads(response)
+        response = dashboard.request(
+            'POST', '/api/agent/access-events',
+            {'device_id': 'test-device', 'events': events}, headers, role=None)
+        return response.status, json.loads(response.body)
 
     return types.SimpleNamespace(request=request, store=store, sinks=sinks, dispatch=dispatch)
 
@@ -367,8 +346,11 @@ def test_http_duplicates_and_invalid_events_do_not_generate_extra_alerts(access_
     invalid['path_ext'] = '.Synthetic_Rejected'
     invalid_identifier = event('f' * 64)
     invalid_identifier.update(process='must-not-alert', parent_hash=RAW)
+    assert access_http.request([event(), {'ts': 1}, None])[0] == 403
+    assert access_http.store.get_access_events() == []
+    access_http.dispatch.assert_not_called()
     status, response = access_http.request([
-        event(), event(), invalid, invalid_identifier, {'ts': 1}, None])
+        event(), event(), invalid, invalid_identifier])
     assert status == 200
     assert response['stored'] == 2  # Repeated observations stay in the audit chain.
     assert len(access_http.store.get_access_events()) == 2

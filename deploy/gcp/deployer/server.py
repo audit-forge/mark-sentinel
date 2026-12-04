@@ -4,6 +4,8 @@ import re
 import sqlite3
 import subprocess
 import time
+import logging
+from pathlib import Path
 from hmac import compare_digest
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
@@ -25,6 +27,7 @@ _PROFILES = {
 }
 STALE_AFTER_SECONDS = 26 * 3600
 STALE_REMOVAL_SECONDS = 30 * 24 * 3600
+DATA_ROOT = os.environ.get("CUSTOMER_DATA_ROOT", "/opt/sentinel-data")
 
 
 def _read_token() -> str:
@@ -175,7 +178,15 @@ def _agent_count(customer_id: str) -> int:
 def _customer_db(customer_id: str) -> sqlite3.Connection:
     if not _CUSTOMER_ID.fullmatch(customer_id):
         raise ValueError("invalid customer ID")
-    return sqlite3.connect(f"/opt/sentinel-data/{customer_id}/agents.db", timeout=10)
+    return _existing_data_db(customer_id, "agents.db")
+
+
+def _existing_data_db(customer_id: str | None, filename: str) -> sqlite3.Connection:
+    root = Path(os.path.abspath(DATA_ROOT))
+    path = root / customer_id / filename if customer_id is not None else root / filename
+    if any(part.is_symlink() for part in (path, *path.parents)) or not path.is_file():
+        raise sqlite3.OperationalError("Cleanup database unavailable")
+    return sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=10)
 
 
 def _stale_agents(customer_id: str) -> list[dict]:
@@ -191,21 +202,75 @@ def _stale_agents(customer_id: str) -> list[dict]:
 def _remove_stale_agent(payload: object) -> bool:
     if not isinstance(payload, dict):
         raise ValueError("invalid stale-agent removal request")
-    customer_id = str(payload.get("customer_id", "")).strip()
-    device_id = str(payload.get("device_id", "")).strip()
+    customer_id = payload.get("customer_id")
+    device_id = payload.get("device_id")
     try:
         last_seen = int(payload.get("last_seen"))
     except (TypeError, ValueError) as exc:
         raise ValueError("invalid last-seen value") from exc
-    if not _CUSTOMER_ID.fullmatch(customer_id) or not device_id or len(device_id) > 255:
+    if (not isinstance(customer_id, str) or not _CUSTOMER_ID.fullmatch(customer_id)
+            or not isinstance(device_id, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,255}", device_id)):
         raise ValueError("invalid stale-agent removal request")
     cutoff = int(time.time()) - STALE_REMOVAL_SECONDS
-    with _customer_db(customer_id) as conn:
-        deleted = conn.execute(
-            "DELETE FROM devices WHERE device_id=? AND last_seen=? AND last_seen < ?",
-            (device_id, last_seen, cutoff),
-        ).rowcount
-    return bool(deleted)
+    # Commit revocation before deletion, then recheck under both write locks.
+    # Releasing both between passes preserves authority -> fleet lock order.
+    # A grant issued in that gap is revoked on the next pass, never ignored.
+    for _attempt in range(3):
+        authority = _existing_data_db(None, "sentinel.db")
+        fleet = None
+        try:
+            with authority:
+                authority.execute("BEGIN IMMEDIATE")
+                fleet = _customer_db(customer_id)
+                with fleet:
+                    fleet.execute("BEGIN IMMEDIATE")
+                    owner = fleet.execute(
+                        "SELECT NULLIF(client_org_id, ''), agent_credential_generation FROM devices WHERE device_id=? AND last_seen=? AND last_seen < ?",
+                        (device_id, last_seen, cutoff)).fetchone()
+                    if owner is None:
+                        return False
+                    tombstone = authority.execute(
+                        "SELECT active, token_hash, revoked_at, client_org_id, generation FROM device_credentials WHERE customer_id=? AND device_id=?",
+                        (customer_id, device_id)).fetchone()
+                    pending = authority.execute(
+                        "SELECT 1 FROM enrollment_grants WHERE customer_id=? AND device_id=? AND used_at IS NULL AND revoked_at IS NULL LIMIT 1",
+                        (customer_id, device_id)).fetchone()
+                    if (tombstone is not None and tombstone[0] == 0 and tombstone[1] is None
+                            and tombstone[2] is not None and tombstone[3] == owner[0] and pending is None):
+                        if type(tombstone[4]) is not int or tombstone[4] <= 0:
+                            raise sqlite3.OperationalError("Invalid revocation generation")
+                        # Require the AgentStore migration; never delete without
+                        # an atomic epoch barrier against in-flight agent writes.
+                        fleet.execute("""INSERT INTO device_credential_tombstones
+                            (device_id, revoked_generation, client_org_id) VALUES (?, ?, ?)
+                            ON CONFLICT(device_id) DO UPDATE SET
+                                revoked_generation=MAX(revoked_generation, excluded.revoked_generation),
+                                client_org_id=excluded.client_org_id""",
+                                      (device_id, max(tombstone[4], owner[1] or 0), owner[0]))
+                        fleet.execute("DELETE FROM devices WHERE device_id=?", (device_id,))
+                        # The fleet context commits while the authority lock is held.
+                        removed = True
+                    else:
+                        now = int(time.time())
+                        authority.execute("""INSERT INTO device_credentials
+                            (customer_id, device_id, active, generation, created_at, revoked_at, client_org_id)
+                            VALUES (?, ?, 0, 1, ?, ?, ?)
+                            ON CONFLICT(customer_id, device_id) DO UPDATE SET
+                                token_hash=NULL, active=0, generation=generation+1,
+                                revoked_at=excluded.revoked_at, client_org_id=excluded.client_org_id""",
+                                          (customer_id, device_id, now, now, owner[0]))
+                        authority.execute("UPDATE enrollment_grants SET revoked_at=? WHERE customer_id=? AND device_id=? AND revoked_at IS NULL",
+                                          (now, customer_id, device_id))
+                        removed = False
+            logging.getLogger(__name__).info("device_security stale_cleanup_revoked", extra={
+                "customer_id": customer_id, "device_id": device_id, "actor_id": "stale-broker"})
+            if removed:
+                return True
+        finally:
+            if fleet is not None:
+                fleet.close()
+            authority.close()
+    raise sqlite3.OperationalError("Cleanup authority changed during removal")
 
 
 class Handler(BaseHTTPRequestHandler):
