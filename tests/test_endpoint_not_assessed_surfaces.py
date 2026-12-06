@@ -109,8 +109,10 @@ def test_removed_reported_context_is_absent_and_inventory_is_escaped_neutral():
            'hostname': '<svg onload=alert(1)>', 'last_seen': 1000}
     before = copy.deepcopy(raw)
     rendered = server._build_endpoint_ai_rows([raw], 1000)
-    assert 'Not checked &middot; 0 of 3 checked' in rendered
-    assert '<details><summary>View Checks</summary>' in rendered and '<details open' not in rendered
+    assert '0 of 3 checks completed' in rendered
+    assert '<details class="endpoint-check-results"><summary>See Check Results</summary>' in rendered
+    assert '<details class="endpoint-technical-details"><summary>Technical Details</summary>' in rendered
+    assert '<details open' not in rendered and ' open>' not in rendered
     assert 'Unverified reported context' not in rendered
     assert 'Historical reported heuristic:' not in rendered
     assert 'Endpoint assessment: Not assessed' not in rendered
@@ -130,7 +132,10 @@ def test_missing_model_does_not_fabricate_evidence_or_zero():
     assert projected['assessment_status'] == 'NotAssessed'
     assert all(projected[key] is None and projected['reported_' + key] is None for key in RISK_FIELDS)
     rendered = server._build_endpoint_ai_rows([raw], 1000)
-    assert 'Not checked &middot; 0 of 3 checked' in rendered
+    assert '0 of 3 checks completed' in rendered
+    visible = rendered.split('</td>')[3].split('<details', 1)[0]
+    assert 'Waiting for a report' in visible
+    assert 'No issues detected' not in visible and 'Issues found' not in visible
     assert 'provenance unavailable' not in rendered
     assert 'color:#16A34A' not in rendered and 'color:#238636' not in rendered
     assert 'Historical reported heuristic:' not in rendered

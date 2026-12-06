@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.0.94 - 2026-12-06
+
+### Readable Technical Check Results
+- Lead with completed-check coverage and a short explanation instead of implementation terminology.
+- Show three plain-language result cards under See Check Results, distinguishing missing observations, unsupported checks, denied access, and observed issues without inventing passing results.
+- Keep rule versions, exact timestamps, source record IDs and full limitations under a separate collapsed Technical Details section.
+- UI-only maintenance release based on production 1.0.92. Authentication, agent collection, assessment rules, storage, API and CSV behavior are unchanged. The separate 1.0.93 authentication migration is not included.
+
 ## 1.0.92 - 2026-12-03
 
 ### Responsive Device Views
