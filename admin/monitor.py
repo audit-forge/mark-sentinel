@@ -222,11 +222,16 @@ def _handle_stale_agents(customer: dict) -> None:
     now = datetime.now(timezone.utc)
     warnings: list[dict] = []
     with get_conn() as conn:
+        held = {row["device_id"] for row in conn.execute(
+            "SELECT device_id, hold_reason FROM device_credentials WHERE customer_id=? AND cleanup_hold != 0",
+            (customer["id"],))}
         tracked = conn.execute(
             "SELECT device_id, last_seen, removal_due_at, removed_at FROM stale_agent_lifecycle WHERE customer_id=?",
             (customer["id"],),
         ).fetchall()
         for item in tracked:
+            if item["device_id"] in held:
+                continue
             agent = stale_by_id.get(item["device_id"])
             # Keep completed removals as an audit record. A re-reporting device
             # has a new last_seen value and begins a fresh warning cycle.
@@ -238,6 +243,8 @@ def _handle_stale_agents(customer: dict) -> None:
                 conn.execute("DELETE FROM stale_agent_notifications WHERE customer_id=? AND device_id=?",
                              (customer["id"], item["device_id"]))
         for agent in stale_agents:
+            if agent["device_id"] in held:
+                continue
             existing = conn.execute(
                 "SELECT removal_due_at, removed_at FROM stale_agent_lifecycle WHERE customer_id=? AND device_id=?",
                 (customer["id"], agent["device_id"]),
@@ -263,6 +270,8 @@ def _handle_stale_agents(customer: dict) -> None:
         ).fetchall()
     removed: list[dict] = []
     for item in due:
+        if item["device_id"] in held:
+            continue
         agent = dict(item)
         try:
             if not _revoke_stale_device(customer["id"], agent["device_id"], agent["last_seen"]):

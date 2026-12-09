@@ -67,6 +67,8 @@ def init_device_auth_schema():
                 created_at INTEGER NOT NULL,
                 revoked_at INTEGER,
                 client_org_id TEXT,
+                cleanup_hold INTEGER NOT NULL DEFAULT 0,
+                hold_reason TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (customer_id, device_id)
             );
             CREATE TABLE IF NOT EXISTS enrollment_grants (
@@ -82,6 +84,12 @@ def init_device_auth_schema():
             CREATE INDEX IF NOT EXISTS idx_enrollment_grants_device
                 ON enrollment_grants(customer_id, device_id);
         """)
+        conn.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(device_credentials)")}
+        if "cleanup_hold" not in columns:
+            conn.execute("ALTER TABLE device_credentials ADD COLUMN cleanup_hold INTEGER NOT NULL DEFAULT 0")
+        if "hold_reason" not in columns:
+            conn.execute("ALTER TABLE device_credentials ADD COLUMN hold_reason TEXT NOT NULL DEFAULT ''")
 
 
 class EnrollmentRequest(BaseModel):
@@ -256,7 +264,8 @@ def enroll_device(body: EnrollmentRequest, request: Request, response: Response)
                 VALUES (?, ?, ?, 1, 1, ?, NULL, ?)
                 ON CONFLICT(customer_id, device_id) DO UPDATE SET
                     token_hash=excluded.token_hash, active=1, generation=generation+1,
-                    revoked_at=NULL, client_org_id=excluded.client_org_id""",
+                    revoked_at=NULL, client_org_id=excluded.client_org_id,
+                    cleanup_hold=0, hold_reason=''""",
                          (cid, body.device_id, _hash(token), now, org_id))
             conn.execute("UPDATE enrollment_grants SET used_at=? WHERE token_hash=?", (now, grant_hash))
     except sqlite3.Error:
@@ -267,7 +276,8 @@ def enroll_device(body: EnrollmentRequest, request: Request, response: Response)
 
 
 @router.post("/api/device-credentials/{device_id}/revoke")
-def revoke_device(device_id: str, customer_id: str | None = None, user: dict = Depends(get_current_user)):
+def revoke_device(device_id: str, customer_id: str | None = None, hold_cleanup: bool = False,
+                  user: dict = Depends(get_current_user)):
     if not re.fullmatch(DEVICE_PATTERN, device_id):
         raise HTTPException(422, "Invalid device id")
     cid = _admin_customer(user, customer_id)
@@ -288,12 +298,16 @@ def revoke_device(device_id: str, customer_id: str | None = None, user: dict = D
                     _check_org_scope(user, grant["client_org_id"])
             now = int(time.time())
             conn.execute("""INSERT INTO device_credentials
-                (customer_id, device_id, active, generation, created_at, revoked_at, client_org_id)
-                VALUES (?, ?, 0, 1, ?, ?, ?)
+                (customer_id, device_id, active, generation, created_at, revoked_at, client_org_id,
+                 cleanup_hold, hold_reason)
+                VALUES (?, ?, 0, 1, ?, ?, ?, ?, ?)
                 ON CONFLICT(customer_id, device_id) DO UPDATE SET
                     token_hash=NULL, active=0, generation=generation+1,
-                    revoked_at=excluded.revoked_at, client_org_id=excluded.client_org_id""",
-                         (cid, device_id, now, now, org_id))
+                    revoked_at=excluded.revoked_at, client_org_id=excluded.client_org_id,
+                    cleanup_hold=MAX(cleanup_hold, excluded.cleanup_hold),
+                    hold_reason=CASE WHEN excluded.cleanup_hold=1 THEN excluded.hold_reason ELSE hold_reason END""",
+                         (cid, device_id, now, now, org_id, int(hold_cleanup),
+                          "pending_reenrollment" if hold_cleanup else ""))
             conn.execute("UPDATE enrollment_grants SET revoked_at=? WHERE customer_id=? AND device_id=? AND revoked_at IS NULL",
                           (now, cid, device_id))
             generation = conn.execute(
@@ -315,6 +329,11 @@ def _revoke_stale_device(customer_id: str, device_id: str, last_seen: int) -> bo
         raise ValueError("Invalid cleanup identity")
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        held = conn.execute(
+            "SELECT cleanup_hold, hold_reason FROM device_credentials WHERE customer_id=? AND device_id=?",
+            (customer_id, device_id)).fetchone()
+        if held is not None and held["cleanup_hold"]:
+            return False
         _, in_fleet = _device_owner(conn, customer_id, device_id)
         if not in_fleet:
             return False
@@ -350,7 +369,7 @@ def resolve_device_credential(token: str) -> dict | None:
     if not isinstance(token, str) or not re.fullmatch(TOKEN_PATTERN, token):
         return None
     with get_conn() as conn:
-        row = conn.execute("SELECT * FROM device_credentials WHERE token_hash=? AND active=1",
+        row = conn.execute("SELECT * FROM device_credentials WHERE token_hash=? AND active=1 AND cleanup_hold=0",
                            (_hash(token),)).fetchone()
         if row is None:
             return None

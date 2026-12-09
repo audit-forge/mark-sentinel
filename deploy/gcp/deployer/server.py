@@ -248,8 +248,10 @@ def _remove_stale_agent(payload: object) -> bool:
                     if owner is None:
                         return False
                     tombstone = authority.execute(
-                        "SELECT active, token_hash, revoked_at, client_org_id, generation FROM device_credentials WHERE customer_id=? AND device_id=?",
+                        "SELECT active, token_hash, revoked_at, client_org_id, generation, cleanup_hold, hold_reason FROM device_credentials WHERE customer_id=? AND device_id=?",
                         (customer_id, device_id)).fetchone()
+                    if tombstone is not None and tombstone[5]:
+                        return False
                     pending = authority.execute(
                         "SELECT 1 FROM enrollment_grants WHERE customer_id=? AND device_id=? AND used_at IS NULL AND revoked_at IS NULL LIMIT 1",
                         (customer_id, device_id)).fetchone()

@@ -139,7 +139,7 @@ def test_http_legacy_requires_explicit_integer_score_and_valid_band(dashboard):
     assert row['risk_score'] == 0 and row['risk_band'] == 'LOW'
     assert row['risk_provenance_json'] is None
     rendered = server._build_endpoint_ai_rows([row], int(time.time()))
-    assert 'Not checked &middot; 0 of 3 checked' in rendered
+    assert '0 of 3 checks completed' in rendered
     assert 'Historical reported heuristic:' not in rendered
     assert 'LOW' not in rendered and 'provenance unavailable' not in rendered
 
@@ -168,7 +168,7 @@ def test_invalid_scores_are_unknown_not_zero_or_low(score):
     row = dict(tool_name='<script>tool</script>', risk_score=score, risk_band='LOW')
     before = copy.deepcopy(row)
     rendered = server._build_endpoint_ai_rows([row], 1)
-    assert 'Not checked &middot; 0 of 3 checked' in rendered
+    assert '0 of 3 checks completed' in rendered
     assert 'LOW' not in rendered and 'width:0%' not in rendered
     assert '>0</span>' not in rendered
     assert '<script>tool</script>' not in rendered
@@ -180,7 +180,7 @@ def test_invalid_scores_are_unknown_not_zero_or_low(score):
 
 def test_absent_score_is_unknown():
     rendered = server._build_endpoint_ai_rows([{'tool_name': 'Legacy'}], 1)
-    assert 'Not checked &middot; 0 of 3 checked' in rendered
+    assert '0 of 3 checks completed' in rendered
     assert '>0</span>' not in rendered and 'LOW' not in rendered
 
 
@@ -221,7 +221,7 @@ def test_agent_model_and_row_labels_match_closed_contract(monkeypatch):
         assert 'Agent-reported:' not in rendered
         assert 'Historical reported heuristic:' not in rendered
         assert 'Endpoint assessment: Not assessed' not in rendered
-        assert 'Not checked &middot; 0 of 3 checked' in rendered
+        assert '0 of 3 checks completed' in rendered
         assert row == before
 
 

@@ -7964,11 +7964,14 @@ def _build_endpoint_ai_rows(entries: list[dict], ts_now: int,
         'credential_permissions': 'Credential permissions',
         'command_approval': 'Command approval',
     }
+    friendly_checks = {
+        'listener_binding': 'Local service access',
+        'credential_permissions': 'Credential protection',
+        'command_approval': 'Command permissions',
+    }
     status_labels = {
-        'NotAssessed': 'Not checked',
-        'Partial': 'Incomplete',
         'FindingsObserved': 'Issues found',
-        'NoFindingsObserved': 'No issues found in checked controls',
+        'NoFindingsObserved': 'No issues detected',
         'Stale': 'Results expired',
     }
     check_status_labels = {'pass': 'No issue found', 'fail': 'Issue found', 'unknown': 'Not checked'}
@@ -7998,6 +8001,50 @@ def _build_endpoint_ai_rows(entries: list[dict], ts_now: int,
         'incomplete': 'Collection incomplete',
         'insufficient_context': 'Insufficient collection context',
     }
+    friendly_results = {
+        'wildcard_binding': ('Review recommended',
+            'A service was observed listening on all local network interfaces. Review who can reach it and whether access is protected; this alone does not prove internet reachability.'),
+        'non_loopback_binding': ('Network listener observed',
+            'A service was observed listening on a network interface, not just locally. This does not prove internet reachability or missing authentication.'),
+        'loopback_only': ('Local-only listener observed',
+            'The observed service was listening locally on this computer. This does not establish whether the tool has other network access.'),
+        'other_readable_credentials': ('Review recommended',
+            'File-access information indicated that other local users could read the checked credential files. Review those permissions. File contents were not opened.'),
+        'owner_only_credentials': ('Restricted access observed',
+            'The credential files checked appeared restricted to their owner. Their contents were not opened.'),
+        'broad_command_execution': ('Review recommended',
+            'The supported settings checked permit broad command execution. Review whether that permission is intended.'),
+        'approval_required': ('Approval required',
+            'The supported command settings checked require approval before execution.'),
+        'command_denied': ('Commands denied by policy',
+            'The supported policy checked denies command execution.'),
+        'evidence_missing': ("Couldn't verify", 'No recent technical observations have been received for this tool.'),
+        'invalid_evidence': ("Couldn't verify", "The reported information didn't pass validation."),
+        'future_observation': ("Couldn't verify", "The report time couldn't be validated. Waiting for a fresh report."),
+        'observation_out_of_order': ("Couldn't verify", 'Waiting for information newer than the last accepted report.'),
+        'stale': ('Results expired', 'These results have expired. Waiting for a fresh report.'),
+        'scope_mismatch': ("Couldn't verify", 'Waiting for a fresh report in this organization.'),
+        'snapshot_mismatch': ("Couldn't verify", 'Waiting for results that match the latest device report.'),
+        'not_present': ('Not in latest report', "This tool wasn't included in the latest device report."),
+        'not_observed': ('No observation available', 'The agent did not observe the information needed for this check.'),
+        'access_denied': ('Access unavailable', "The operating system didn't allow the agent to read the information needed for this check."),
+        'unsupported': ('Not supported', "The agent doesn't support this check in the current environment."),
+        'invalid_configuration': ("Couldn't read settings", "The available configuration couldn't be interpreted safely."),
+        'collection_failed': ('Collection unavailable', "The agent couldn't collect the information needed for this check."),
+        'ambiguous_identity': ("Couldn't match the tool", "The agent couldn't reliably match this check to one process or user."),
+        'incomplete': ("Couldn't verify", 'Only part of the needed information was collected, so no conclusion is shown.'),
+        'insufficient_context': ("Couldn't verify", 'The agent did not have enough information to complete this check.'),
+    }
+    friendly_by_check = {
+        ('credential_permissions', 'insufficient_context'): ("Couldn't verify",
+            "There wasn't enough information to verify who can access the tool's stored credentials."),
+        ('credential_permissions', 'not_observed'): ("Couldn't verify",
+            "The agent couldn't inspect the access permissions of a supported credential file."),
+        ('command_approval', 'not_observed'): ('No settings observed',
+            'No supported command-approval setting was observed. This does not mean commands are unrestricted.'),
+        ('listener_binding', 'not_observed'): ('No service observed',
+            "The agent couldn't observe a supported local service for this tool."),
+    }
     def _age(ts):
         if type(ts) is not int or not 0 < ts <= ts_now:
             return 'Unknown'
@@ -8019,11 +8066,27 @@ def _build_endpoint_ai_rows(entries: list[dict], ts_now: int,
         if technical_unavailable:
             technical_html = '<div>Unavailable</div><div>Check results could not be loaded. Try again later.</div>'
         else:
-            details = ''.join(
-                '<div>' + _html.escape(check_labels.get(result['check_id'], result['check_id'])
-                                      + ': ' + check_status_labels[result['status']] + ' - '
-                                      + result_labels.get(result['code'], result['code'])) + '</div>'
-                for result in technical['results'])
+            cards = []
+            detailed_results = []
+            for result in technical['results']:
+                label, description = friendly_by_check.get(
+                    (result['check_id'], result['code']), friendly_results[result['code']])
+                diagnostic = result_labels.get(result['code'], result['code'])
+                if result['code'] == 'loopback_only' and result['metadata'].get('scope_count') == 0:
+                    label = 'No listener observed'
+                    description = ('The agent completed the local-service check without observing a listening service. '
+                                   'This does not establish whether the tool has other network access.')
+                    diagnostic = 'No listening bindings observed within collection scope'
+                cards.append(
+                    '<div role="listitem" class="endpoint-check-card" '
+                    'style="border:1px solid #E5E7EB;border-radius:6px;padding:10px;margin:8px 0">'
+                    '<div style="font-weight:600">' + _html.escape(friendly_checks[result['check_id']]) + '</div>'
+                    '<div>' + _html.escape(label) + '</div>'
+                    '<p style="margin-top:4px;font-size:12px">' + _html.escape(description) + '</p></div>')
+                detailed_results.append('<div>' + _html.escape(
+                    check_labels[result['check_id']] + ': ' + check_status_labels[result['status']]
+                    + ' - ' + diagnostic) + '</div>')
+            details = ''.join(detailed_results)
             reference = technical.get('evidence_reference')
             if (type(reference) is dict
                     and all(type(reference.get(key)) is int
@@ -8040,20 +8103,27 @@ def _build_endpoint_ai_rows(entries: list[dict], ts_now: int,
                             if type(expiry) is int and 0 <= expiry <= 253402300799 else 'Unknown')
             evaluated = technical['coverage']['evaluated']
             unknown = 3 - evaluated
-            headline = status_labels[technical['status']] + f' &middot; {evaluated} of 3 checked'
+            headline = f'{evaluated} of 3 checks completed'
+            if technical['status'] in status_labels:
+                headline = status_labels[technical['status']] + ' &middot; ' + headline
             if technical['status'] == 'FindingsObserved':
                 headline += ' &middot; ' + technical['band'].title() + ' severity'
-            if technical['status'] == 'Stale':
+                explanation = 'An issue was observed in the completed checks. Review the results below.'
+                if unknown:
+                    explanation += f' {unknown} ' + ('check needs' if unknown == 1 else 'checks need') + ' more information.'
+            elif technical['status'] == 'Stale':
                 explanation = 'Previous results expired. Waiting for a fresh agent report.'
             elif technical['status'] == 'NotAssessed':
-                reasons = dict.fromkeys(result_labels[result['code']] for result in technical['results'])
-                explanation = '. '.join(reasons) + '.'
+                explanation = "We couldn't complete these checks with the available information. See the results for the reason."
+            elif technical['status'] == 'Partial':
+                explanation = ('No issue detected in the completed check.' if evaluated == 1
+                               else f'No issues detected in the {evaluated} completed checks.')
+                explanation += f' {unknown} ' + ('check needs' if unknown == 1 else 'checks need') + ' more information.'
             else:
-                observed = [result_labels[result['code']] for result in technical['results']
-                            if result['status'] == ('fail' if technical['status'] == 'FindingsObserved' else 'pass')]
-                explanation = '. '.join(observed) + '.'
-            if unknown:
-                explanation += f' {unknown} not checked; coverage is incomplete.'
+                explanation = 'No issues were detected in these three scoped checks. This is not an overall safety result.'
+            freshness = ('Last checked: ' if technical['status'] == 'Stale' else 'Updated ') + _age(technical['observed_at'])
+            if technical['observed_at'] is None:
+                freshness = 'Waiting for a report'
             timestamps = {
                 key: datetime.fromtimestamp(technical[key], timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
                 if type(technical[key]) is int and 0 <= technical[key] <= 253402300799 else 'Unknown'
@@ -8061,16 +8131,19 @@ def _build_endpoint_ai_rows(entries: list[dict], ts_now: int,
             technical_html = (
                 '<div style="font-weight:600">' + headline + '</div>'
                 + '<div>' + _html.escape(explanation) + '</div>'
-                + '<div>Last checked: ' + _age(technical['observed_at']) + '</div>'
-                + '<details><summary>View Checks</summary>'
+                + '<div>' + freshness + '</div>'
+                + '<details class="endpoint-check-results"><summary>See Check Results</summary>'
+                + '<div role="list">' + ''.join(cards) + '</div>'
+                + '<p style="font-size:12px;margin:8px 0">Automated checks based on agent observations. These results are not a complete security or compliance assessment.</p>'
+                + '<details class="endpoint-technical-details"><summary>Technical Details</summary>'
                 + '<div>Automated &middot; agent-reported, not independently attested</div>'
                 + '<div>Rule model: ' + technical['model_version'] + '; automated, not human-reviewed.</div>'
                 + '<div>Last observation: ' + timestamps['observed_at']
                 + '; assessed: ' + timestamps['assessed_at']
                 + '; expires: ' + expiry_label + '</div>'
                 + details + ''.join('<div>' + _html.escape(text) + '</div>'
-                                    for text in technical['limitations']) + '</details>')
-        technical_html = '<div style="color:#6B7280">' + technical_html + '</div>'
+                                    for text in technical['limitations']) + '</details></details>')
+        technical_html = '<div style="color:#6B7280;min-width:260px;max-width:400px;white-space:normal;overflow-wrap:anywhere">' + technical_html + '</div>'
         gov = e.get('governance_status', 'shadow')
         gov_color, gov_label = _GOV_COLORS.get(gov, ('#6B7280', gov.title()))
         running = e.get('running', 0)

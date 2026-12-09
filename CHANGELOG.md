@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.0.95 - 2026-12-09
+
+### Coordinated Authentication Cutover
+- Combine authentication boundary hardening with the live plain-language technical check UI without reverting device, tenant, or session protections.
+- Prepare administrator-approved enrollment for the three reachable MF Dynamics agents. Keep the unavailable Pix laptop blocked pending re-enrollment while preserving its account, device identity, and retained history.
+- Preserve blocked devices through an explicit cleanup hold, separate from credential validity; only successful approved re-enrollment releases that hold.
+- Publish the new agent catalog only after backend deployment succeeds, retaining a recoverable catalog journal if activation fails after server success.
+- Require migration rehearsal, signed platform artifacts, synchronized gateway/broker/host helpers, and verified credential persistence before declaring rollout complete.
+
+## 1.0.94 - 2026-12-06
+
+### Readable Technical Check Results
+- Lead with completed-check coverage and a short explanation instead of implementation terminology.
+- Show three plain-language result cards under See Check Results, distinguishing missing observations, unsupported checks, denied access, and observed issues without inventing passing results.
+- Keep rule versions, exact timestamps, source record IDs and full limitations under a separate collapsed Technical Details section.
+- UI-only maintenance release based on production 1.0.92. Authentication, agent collection, assessment rules, storage, API and CSV behavior are unchanged. The separate 1.0.93 authentication migration is not included.
+
 ## 1.0.93 - 2026-12-03
 
 ### Authentication Boundary Hardening

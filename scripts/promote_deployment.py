@@ -355,6 +355,8 @@ def recover_catalog(state):
     require(set(value['previous']) == set(catalog_links(manifest['version'])))
     quarantined = state / 'failed-revisions' / (manifest['revision'] + '.json')
     if not quarantined.exists() and succeeded(state / 'successful.json', manifest):
+        verify_catalog(CATALOG_ROOT / ('v' + manifest['version']), manifest['version'])
+        replace_links(catalog_links(manifest['version']))
         served_catalog(manifest)
         save(state / 'applied.json', manifest)
     else:
@@ -431,15 +433,16 @@ def poll(args):
             transaction = state / 'catalog-transaction.json'
             save(transaction, {'manifest': manifest, 'previous': previous})
             try:
-                replace_links(catalog_links(manifest['version']))
-                served_catalog(manifest)
                 run([sys.executable, str(ROOT / 'scripts/deploy_images.py'),
                      '--tenant-image', manifest['images']['tenant']['id'],
                      '--admin-image', manifest['images']['admin']['id'],
                      '--revision', revision, '--state-dir', str(state)])
                 require(succeeded(successful, manifest))
-                served_catalog(manifest)
             except Exception:
+                # Engine may publish success before its command exits with an
+                # error. Never downgrade that backend or discard recovery intent.
+                if succeeded(successful, manifest):
+                    raise
                 try:
                     failed.mkdir(mode=0o700, exist_ok=True)
                     sync_directory(state)
@@ -449,6 +452,11 @@ def poll(args):
                     transaction.unlink()
                     sync_directory(state)
                 raise
+            # Activation failures after backend success are recoverable, not
+            # failed deployments. Keep the transaction until publication is durable.
+            verify_catalog(CATALOG_ROOT / ('v' + manifest['version']), manifest['version'])
+            replace_links(catalog_links(manifest['version']))
+            served_catalog(manifest)
             save(state / 'applied.json', manifest)
             transaction.unlink()
             sync_directory(state)
