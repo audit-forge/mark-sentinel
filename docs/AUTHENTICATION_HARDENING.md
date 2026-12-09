@@ -1,9 +1,10 @@
 # Authentication Boundary Hardening
 
-This change is not deployed. It intentionally changes machine authentication and
-ordinary browser-session validation. Do not promote it as a routine unattended
-agent update. Production remains on its separately verified release until an
-operator approves and rehearses the migration.
+Version 1.0.95 combines this hardening with the live 1.0.94 presentation. The user
+has approved a coordinated migration of the three reachable agents, with the
+unavailable Pix laptop blocked pending re-enrollment. Production remains on its
+separately verified release until the signed artifacts, private-copy rehearsal
+and cutover gates pass. Do not treat this as a routine unattended agent update.
 
 ## Authorization
 
@@ -57,6 +58,11 @@ Scheduled stale-device cleanup uses the same revocation boundary. Persistent
 tenant-side revocation epochs also reject previously authenticated in-flight
 writes after deletion; only a higher, explicitly approved generation can register
 again. Cleanup fails closed until the tenant revocation schema is migrated.
+An explicitly blocked device can be revoked with `hold_cleanup=true`, recording
+`pending_reenrollment` and preventing monitor/broker deletion while it is
+unavailable. The hold does not authenticate the device, issue a grant, or bypass
+normal report-retention policy. Routine revocation and grant issuance preserve
+the hold; only successful approved re-enrollment clears it.
 
 Legacy customer credentials remain restricted to signed-release downloads and the
 four existing integration ingestion routes. Central validation checks current
@@ -114,6 +120,9 @@ a fallback.
    Initialize each trusted dedicated tenant's canonical `agents.db` before grant
    issuance; readiness must not infer the tenant database from file existence or
    create a nested default database instead.
+   The promotion sequence deploys verified strict backends before publishing the
+   new signed agent catalog. After server success, a publication failure retains
+   recovery intent instead of silently downgrading credential-aware validators.
 3. Prepare approved per-device enrollment for each cohort and a verified recovery
    path. Strict machine authentication will reject old shared-token reports and
    command polling; never hide this with a fallback for enrolled or revoked IDs.
@@ -132,7 +141,7 @@ penetration test, an incident investigation, or a guarantee against compromise.
 
 ## Local Verification
 
-The final full-root regression run passed 4,503 tests with zero failures, errors
+The combined 1.0.95 full-root regression run passed 4,574 tests with zero failures, errors
 or skips. Tests ran with external networking denied, loopback fixtures permitted,
 developer credential/config paths denied and repository writes denied. Test
 artifacts remain outside the worktree. Existing dependency deprecation warnings

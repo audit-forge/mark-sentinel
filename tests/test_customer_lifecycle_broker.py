@@ -124,7 +124,7 @@ def test_lifecycle_broker_only_removes_a_device_that_stayed_stale(tmp_path, monk
     broker = _load_broker()
     monkeypatch.setattr(broker, "DATA_ROOT", str(tmp_path))
     with sqlite3.connect(tmp_path / "sentinel.db") as conn:
-        conn.execute("CREATE TABLE device_credentials (customer_id TEXT, device_id TEXT, token_hash TEXT, active INTEGER, generation INTEGER, created_at INTEGER, revoked_at INTEGER, client_org_id TEXT, PRIMARY KEY(customer_id, device_id))")
+        conn.execute("CREATE TABLE device_credentials (customer_id TEXT, device_id TEXT, token_hash TEXT, active INTEGER, generation INTEGER, created_at INTEGER, revoked_at INTEGER, client_org_id TEXT, cleanup_hold INTEGER NOT NULL DEFAULT 0, hold_reason TEXT NOT NULL DEFAULT '', PRIMARY KEY(customer_id, device_id))")
         conn.execute("CREATE TABLE enrollment_grants (customer_id TEXT, device_id TEXT, used_at INTEGER, revoked_at INTEGER)")
     database = tmp_path / "agents.db"
     with sqlite3.connect(database) as conn:

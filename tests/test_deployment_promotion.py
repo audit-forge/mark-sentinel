@@ -119,7 +119,7 @@ def host(release, tmp_path, monkeypatch):
             return subprocess.CompletedProcess(argv, 0, stdout=argv[-1] + '\n')
         if len(argv) > 1 and argv[1] == '/opt/sentinel/scripts/deploy_images.py':
             value = manifest(release)
-            promotion.served_catalog(value)
+            assert live_links() != promotion.catalog_links(value['version'])
             promotion.save(state / 'successful.json', {
                 'status': 'succeeded', 'revision': value['revision'],
                 'tenant_image': value['images']['tenant']['id'],
@@ -550,7 +550,7 @@ def test_engine_failure_quarantines_revision_restores_catalog_and_allows_newer(r
 
     def failure(argv, **kwargs):
         if 'deploy_images.py' in ' '.join(argv):
-            promotion.served_catalog(value)
+            assert live_links() == before
             raise subprocess.CalledProcessError(1, argv)
         return original(argv, **kwargs)
 
@@ -584,7 +584,7 @@ def test_success_requires_current_served_catalog_integrity(release, host):
     assert not mutations(host[1])
 
 
-def test_partial_catalog_switch_crash_recovers_previous_links(release, host, monkeypatch):
+def test_partial_catalog_switch_crash_recovers_new_links(release, host, monkeypatch):
     before = live_links()
     original = promotion.replace_links
 
@@ -598,11 +598,9 @@ def test_partial_catalog_switch_crash_recovers_previous_links(release, host, mon
     assert live_links() != before
     assert (host[0].state_dir / 'catalog-transaction.json').exists()
     monkeypatch.setattr(promotion, 'replace_links', original)
-    promotion.save(host[0].state_dir / 'transaction.json', {'status': 'deploying'})
     host[1].clear()
-    with pytest.raises(ValueError):
-        promotion.poll(host[0])
-    assert live_links() == before
+    promotion.poll(host[0])
+    assert live_links() == promotion.catalog_links(manifest(release)['version'])
     assert not mutations(host[1])
     assert not (host[0].state_dir / 'catalog-transaction.json').exists()
 
@@ -623,11 +621,9 @@ def test_quarantine_survives_crash_during_catalog_rollback(release, host, monkey
     original_replace = promotion.replace_links
 
     def failure(argv, **kwargs):
-        result = original_run(argv, **kwargs)
         if 'deploy_images.py' in ' '.join(argv):
-            # Even a matching engine success marker cannot override quarantine.
             raise subprocess.CalledProcessError(1, argv)
-        return result
+        return original_run(argv, **kwargs)
 
     def interrupted_rollback(links):
         if links == before:
@@ -641,6 +637,12 @@ def test_quarantine_survives_crash_during_catalog_rollback(release, host, monkey
         promotion.poll(host[0])
     assert (host[0].state_dir / 'failed-revisions' / ('a' * 40 + '.json')).exists()
     assert (host[0].state_dir / 'catalog-transaction.json').exists()
+    # A pre-existing quarantine remains authoritative even with a success marker.
+    value = manifest(release)
+    promotion.save(host[0].state_dir / 'successful.json', {
+        'status': 'succeeded', 'revision': value['revision'],
+        'tenant_image': value['images']['tenant']['id'],
+        'admin_image': value['images']['admin']['id']})
     monkeypatch.setattr(promotion, 'replace_links', original_replace)
     host[1].clear()
     with pytest.raises(ValueError):
