@@ -18,7 +18,7 @@ def test_windows_scan_prefers_packaged_audit_executable(monkeypatch, tmp_path):
         captured['command'] = command
         return Result()
 
-    monkeypatch.setattr(agent.subprocess, 'run', fake_run)
+    monkeypatch.setattr(agent, '_run_scanner', fake_run)
 
     # os.access is platform-dependent in this test; only the chosen command matters.
     monkeypatch.setattr(agent.os, 'access', lambda path, mode: Path(path).name == 'audit.exe')

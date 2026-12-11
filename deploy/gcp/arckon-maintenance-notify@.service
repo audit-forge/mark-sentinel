@@ -1,0 +1,16 @@
+[Unit]
+Description=Arckon host maintenance failure notification for %i
+After=docker.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/opt/sentinel/venv/bin/python -I -B /opt/sentinel/scripts/notify_host_maintenance.py --unit %i
+TimeoutStartSec=60
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/arckon-maintenance
+ProtectHome=yes
+PrivateTmp=true

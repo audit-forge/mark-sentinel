@@ -1,0 +1,25 @@
+[Unit]
+Description=Arckon approved online per-database GCS recovery backup
+After=network-online.target docker.service
+Wants=network-online.target
+OnFailure=arckon-maintenance-notify@%n.service
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/opt/sentinel/venv/bin/python -I -B /opt/sentinel/scripts/recovery_backup_job.py
+TimeoutStartSec=25min
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/arckon-recovery /opt/sentinel-data /opt/arckon-maintenance/run.lock /opt/arckon-deploy/poll.lock /opt/arckon-deploy/deploy.lock
+# Sources remain read-only. Missing/inaccessible required WAL/SHM fails closed.
+# Sources need SQLite WAL -shm coordination file write access; the job
+# only reads database content, never modifies .db files.
+ProtectHome=yes
+PrivateTmp=true
+Nice=10
+IOSchedulingClass=idle
+# Parent must preprovision private state/lock files and update notifier whitelist.
+# No ConditionPathExists: missing approval must fail after explicit enablement.
