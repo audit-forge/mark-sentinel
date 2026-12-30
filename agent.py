@@ -490,31 +490,31 @@ def report_mcp(results: list, config: dict, device_id: str, hostname: str) -> bo
     if not server:
         return True
     token = config['device_token']
-    payload = json.dumps({
-        'device_id': device_id,
-        'hostname':  hostname,
-        'results':   results,
-    }).encode()
-    headers: dict[str, str] = {
-        'Content-Type':   'application/json',
-        'Content-Length': str(len(payload)),
-        'User-Agent':     f'sentinel-agent/{VERSION}',
-    }
+    headers: dict[str, str] = {'Content-Type': 'application/json',
+                               'User-Agent': f'sentinel-agent/{VERSION}'}
     if token:
         headers['Authorization'] = f'Bearer {token}'
     url = f'{server}/api/agent/mcp'
-    try:
-        req = _urlreq.Request(url, data=payload, headers=headers, method='POST')
-        with _urlopen(req, timeout=30) as resp:
-            if 200 <= resp.status < 300:
-                log.info('MCP report accepted (%d servers)', len(results))
-                return True
-            log.warning('MCP report: server returned HTTP %s', resp.status)
-    except _urlerr.URLError as e:
-        log.warning('MCP report connection error: %s', e.reason)
-    except Exception as e:
-        log.warning('MCP report error: %s', e)
-    return False
+    batches = [results[i:i + 10] for i in range(0, len(results), 10)] or [[]]
+    for batch in batches:
+        payload = json.dumps({'device_id': device_id, 'hostname': hostname, 'results': batch}).encode()
+        if len(payload) > 1024 * 1024:
+            log.warning('MCP report batch exceeds server limit')
+            return False
+        try:
+            req = _urlreq.Request(url, data=payload, headers=headers, method='POST')
+            with _urlopen(req, timeout=30) as resp:
+                if not 200 <= resp.status < 300:
+                    log.warning('MCP report: server returned HTTP %s', resp.status)
+                    return False
+        except _urlerr.URLError as e:
+            log.warning('MCP report connection error: %s', e.reason)
+            return False
+        except Exception as e:
+            log.warning('MCP report error: %s', e)
+            return False
+    log.info('MCP report accepted (%d servers)', len(results))
+    return True
 
 
 def report_discovery(results: list, config: dict, device_id: str, hostname: str) -> bool:

@@ -260,9 +260,140 @@ def test_scope_is_derived_only_from_device_and_id_filter_cannot_widen_it(store):
     assert store.get_endpoint_technical_assessments(inventory_ids=[]) == {}
 
 
+def test_agent_registry_is_scoped_to_current_device_organization(store):
+    ingest(store, device='a', org='org-a')
+    ingest(store, device='b', org='org-b')
+    a_rows = store.list_agent_identity_registry('org-a')
+    b_rows = store.list_agent_identity_registry('org-b')
+    assert len(a_rows) == len(b_rows) == 1
+    assert a_rows[0]['device_id'] == 'a'
+    assert b_rows[0]['device_id'] == 'b'
+    assert not store.update_agent_identity_registry(
+        b_rows[0]['id'], owner='attacker', purpose='', approval_status='approved',
+        changed_by='attacker', client_org_id='org-a')
+    store.set_device_client_org('a', 'org-b')
+    assert store.list_agent_identity_registry('org-a') == []
+
+
+def test_registry_approval_does_not_survive_reassignment_or_device_deletion(store):
+    ingest(store, device='a', org='org-a')
+    row = store.list_agent_identity_registry('org-a')[0]
+    assert store.update_agent_identity_registry(row['id'], owner='owner', purpose='work',
+                                                approval_status='approved', changed_by='admin',
+                                                client_org_id='org-a')
+    store.set_device_client_org('a', 'org-b')
+    store.set_device_client_org('a', 'org-a')
+    assert store.list_agent_identity_registry('org-a') == []
+    ingest(store, device='a', org='org-a')
+    row = store.list_agent_identity_registry('org-a')[0]
+    assert (row['owner'], row['purpose'], row['approval_status']) == ('', '', 'unapproved')
+    store.delete_device('a')
+    store.upsert_report('a', 'host', {}, client_org_id='org-a')
+    assert store.list_agent_identity_registry('org-a') == []
+
+
+def test_registry_marks_tools_absent_on_empty_canonical_snapshot(store):
+    ingest(store, device='a', org='org-a')
+    assert len(store.list_agent_identity_registry('org-a')) == 1
+    ingest(store, [], device='a', org='org-a')
+    assert store.list_agent_identity_registry('org-a') == []
+
+
+def test_reported_category_cannot_spoof_mcp_record_kind(store):
+    tool = entry()
+    tool.update(tool_category='mcp_server', install_path='/private/tool', source='cli_tool')
+    ingest(store, [tool], device='a', org='org-a')
+    row = store.list_agent_identity_registry('org-a')[0]
+    assert row['record_kind'] == 'endpoint_tool'
+    assert row['endpoint_location']['install_path'] == '/private/tool'
+    assert row['endpoint_location']['source'] == 'cli_tool'
+
+
+def test_registry_requires_review_when_approved_tool_reappears(store):
+    ingest(store, device='a', org='org-a')
+    identity = store.list_agent_identity_registry('org-a')[0]
+    assert store.update_agent_identity_registry(identity['id'], owner='owner', purpose='work',
+        approval_status='approved', changed_by='admin', client_org_id='org-a')
+    ingest(store, [], device='a', org='org-a')
+    ingest(store, device='a', org='org-a')
+    assert store.list_agent_identity_registry('org-a')[0]['approval_status'] == 'under_review'
+
+
+def test_registry_audit_survives_deletion_and_expires_after_one_year(store):
+    ingest(store, device='a', org='org-a')
+    identity = store.list_agent_identity_registry('org-a')[0]
+    assert store.update_agent_identity_registry(identity['id'], owner='owner', purpose='work',
+        approval_status='approved', changed_by='admin', client_org_id='org-a')
+    store.delete_device('a')
+    with store._conn() as conn:
+        rows = conn.execute('SELECT * FROM agent_identity_registry_audit_archive').fetchall()
+        assert len(rows) == 3
+        assert all(row['client_org_id'] == 'org-a' and row['device_id'] == 'a' for row in rows)
+        archived_at = rows[0]['archived_at']
+        conn.execute('UPDATE agent_identity_registry_audit_archive SET legal_hold=1 WHERE id=?', (rows[0]['id'],))
+    assert store.prune_agent_registry_audit(now=archived_at + 365 * 86400) == 0
+    assert store.prune_agent_registry_audit(now=archived_at + 1 + 365 * 86400) == 2
+    with store._conn() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM agent_identity_registry_audit_archive').fetchone()[0] == 1
+
+
+def test_org_audit_hold_protects_events_archived_after_hold(store):
+    ingest(store, device='a', org='org-a')
+    identity = store.list_agent_identity_registry('org-a')[0]
+    assert store.update_agent_identity_registry(identity['id'], owner='owner', purpose='',
+        approval_status='approved', changed_by='admin', client_org_id='org-a')
+    assert store.set_agent_registry_audit_hold('org-a', True, 'admin')
+    store.delete_device('a')
+    with store._conn() as conn:
+        rows = conn.execute('SELECT * FROM agent_identity_registry_audit_archive').fetchall()
+        assert len(rows) == 2
+        archived_at = rows[0]['archived_at']
+    assert store.prune_agent_registry_audit(now=archived_at + 366 * 86400) == 0
+    assert len(store.list_agent_registry_audit('org-a')) == 3
+    assert store.list_agent_registry_audit('org-b') == []
+    assert store.set_agent_registry_audit_hold('org-a', False, 'admin')
+    assert store.prune_agent_registry_audit(now=archived_at + 366 * 86400) == 2
+    assert len(store.list_agent_registry_audit('org-a')) == 2
+
+
+def test_direct_device_deletion_archives_audit_even_with_foreign_keys_disabled(store):
+    ingest(store, device='a', org='org-a')
+    row = store.list_agent_identity_registry('org-a')[0]
+    assert store.update_agent_identity_registry(row['id'], owner='owner', purpose='',
+        approval_status='approved', changed_by='admin', client_org_id='org-a')
+    assert store.set_agent_registry_audit_hold('org-a', True, 'admin')
+    with sqlite3.connect(store._path) as conn:
+        assert conn.execute('PRAGMA foreign_keys').fetchone()[0] == 0
+        conn.execute('DELETE FROM devices WHERE device_id=?', ('a',))
+        assert conn.execute('SELECT COUNT(*) FROM agent_identity_registry_audit').fetchone()[0] == 0
+        assert conn.execute('SELECT COUNT(*) FROM agent_identity_registry_audit_archive').fetchone()[0] == 2
+    store.upsert_report('a', 'host', {}, client_org_id='org-a')
+    assert store.list_agent_identity_registry('org-a') == []
+    assert len(store.list_agent_registry_audit('org-a')) == 3
+
+
+def test_registry_schema_upgrades_intermediate_database_idempotently(store):
+    with store._conn() as conn:
+        conn.execute('DROP TRIGGER archive_agent_registry_audit_before_delete')
+        conn.execute('DROP TRIGGER reset_agent_registry_on_org_change')
+        conn.execute('DROP INDEX idx_agent_registry_archive_retention')
+        conn.execute('ALTER TABLE mcp_servers DROP COLUMN server_version')
+        conn.execute('ALTER TABLE agent_identity_registry DROP COLUMN is_current')
+        conn.execute('ALTER TABLE agent_identity_registry_audit_archive DROP COLUMN archived_at')
+        conn.execute('ALTER TABLE agent_identity_registry_audit_archive DROP COLUMN legal_hold')
+    upgraded = AgentStore(store._path)
+    upgraded = AgentStore(store._path)
+    with upgraded._conn() as conn:
+        assert 'server_version' in {row['name'] for row in conn.execute('PRAGMA table_info(mcp_servers)')}
+        assert 'is_current' in {row['name'] for row in conn.execute('PRAGMA table_info(agent_identity_registry)')}
+        archive_cols = {row['name'] for row in conn.execute('PRAGMA table_info(agent_identity_registry_audit_archive)')}
+        assert {'archived_at', 'legal_hold'} <= archive_cols
+
+
 def test_unknown_device_never_scores_before_or_after_first_report(store):
     store.upsert_endpoint_ai_inventory('unknown', 'host', [entry()], record_snapshot=True)
     with store._conn() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM agent_identity_registry').fetchone()[0] == 0
         assert conn.execute('SELECT COUNT(*) FROM endpoint_ai_technical_assessments').fetchone()[0] == 0
         assert conn.execute('SELECT COUNT(*) FROM endpoint_ai_snapshots').fetchone()[0] == 1
         assert conn.execute('SELECT COUNT(*) FROM inventory_receipts').fetchone()[0] == 1

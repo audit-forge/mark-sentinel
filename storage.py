@@ -16,7 +16,7 @@ import time
 import os
 import re
 import tempfile
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 from connectors.endpoint_ai_risk import NOT_ASSESSED, unassessed_risk_counts
@@ -27,6 +27,7 @@ from connectors.device_risk_summary import (
 
 
 _DB_NAME_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,128}\.(db|sqlite3?)")
+MCP_REGISTRY_FRESHNESS_SECONDS = 24 * 60 * 60
 
 
 class AccessEventPrivacyError(RuntimeError):
@@ -249,6 +250,7 @@ class AgentStore:
                     host                TEXT NOT NULL,
                     port                INTEGER NOT NULL DEFAULT 0,
                     server_name         TEXT NOT NULL DEFAULT '',
+                    server_version      TEXT NOT NULL DEFAULT '',
                     tools_json          TEXT NOT NULL DEFAULT '[]',
                     auth_status         TEXT NOT NULL DEFAULT 'unknown',
                     source              TEXT NOT NULL DEFAULT 'network',
@@ -549,6 +551,115 @@ class AgentStore:
                 CREATE INDEX IF NOT EXISTS idx_endpoint_ai_governance_audit_org
                     ON endpoint_ai_governance_audit(client_org_id, id DESC);
 
+                CREATE TABLE IF NOT EXISTS agent_identity_registry (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_org_id TEXT NOT NULL DEFAULT '',
+                    device_id TEXT NOT NULL,
+                    identity_key TEXT NOT NULL,
+                    agent_name TEXT NOT NULL,
+                    agent_type TEXT NOT NULL DEFAULT '',
+                    agent_version TEXT NOT NULL DEFAULT '',
+                    owner TEXT NOT NULL DEFAULT '',
+                    purpose TEXT NOT NULL DEFAULT '',
+                    endpoint_location_json TEXT NOT NULL DEFAULT '{}',
+                    mcp_servers_json TEXT NOT NULL DEFAULT '[]',
+                    credential_metadata_json TEXT NOT NULL DEFAULT '{}',
+                    risk_tier TEXT NOT NULL DEFAULT 'NotAssessed',
+                    approval_status TEXT NOT NULL DEFAULT 'unapproved'
+                        CHECK (approval_status IN ('unapproved', 'under_review', 'approved')),
+                    evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+                    is_current INTEGER NOT NULL DEFAULT 1,
+                    observation_revision INTEGER NOT NULL DEFAULT 1,
+                    first_seen INTEGER NOT NULL,
+                    last_seen INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    UNIQUE(client_org_id, device_id, identity_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_identity_registry_org_seen
+                    ON agent_identity_registry(client_org_id, last_seen DESC);
+                CREATE TABLE IF NOT EXISTS agent_identity_registry_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    registry_id INTEGER NOT NULL REFERENCES agent_identity_registry(id) ON DELETE CASCADE,
+                    field_name TEXT NOT NULL,
+                    old_value TEXT NOT NULL DEFAULT '',
+                    new_value TEXT NOT NULL DEFAULT '',
+                    changed_by TEXT NOT NULL,
+                    changed_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS agent_identity_registry_audit_archive (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_org_id TEXT NOT NULL,
+                    device_id TEXT NOT NULL,
+                    identity_key TEXT NOT NULL,
+                    field_name TEXT NOT NULL,
+                    old_value TEXT NOT NULL,
+                    new_value TEXT NOT NULL,
+                    changed_by TEXT NOT NULL,
+                    changed_at INTEGER NOT NULL,
+                    archived_at INTEGER NOT NULL,
+                    legal_hold INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS agent_registry_audit_holds (
+                    client_org_id TEXT PRIMARY KEY,
+                    changed_by TEXT NOT NULL,
+                    changed_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS agent_registry_audit_hold_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_org_id TEXT NOT NULL,
+                    enabled INTEGER NOT NULL,
+                    changed_by TEXT NOT NULL,
+                    changed_at INTEGER NOT NULL
+                );
+                DROP TRIGGER IF EXISTS archive_agent_registry_audit_before_delete;
+                CREATE TRIGGER archive_agent_registry_audit_before_delete
+                BEFORE DELETE ON agent_identity_registry
+                BEGIN
+                    INSERT INTO agent_identity_registry_audit
+                        (registry_id, field_name, old_value, new_value, changed_by, changed_at)
+                    SELECT OLD.id, 'approval_status', 'approved', 'under_review', 'system:mcp-expired',
+                           CAST(strftime('%s','now') AS INTEGER)
+                    WHERE OLD.identity_key LIKE 'mcp-server:%' AND OLD.approval_status='approved'
+                      AND (OLD.last_seen < CAST(strftime('%s','now') AS INTEGER) - 86400
+                           OR OLD.last_seen > CAST(strftime('%s','now') AS INTEGER));
+                    INSERT INTO agent_identity_registry_audit_archive
+                        (client_org_id, device_id, identity_key, field_name, old_value,
+                         new_value, changed_by, changed_at, archived_at)
+                    SELECT OLD.client_org_id, OLD.device_id, OLD.identity_key, field_name,
+                           old_value, new_value, changed_by, changed_at, CAST(strftime('%s','now') AS INTEGER)
+                    FROM agent_identity_registry_audit WHERE registry_id=OLD.id;
+                    DELETE FROM agent_identity_registry_audit WHERE registry_id=OLD.id;
+                END;
+                CREATE TRIGGER IF NOT EXISTS retire_agent_registry_before_device_delete
+                BEFORE DELETE ON devices
+                BEGIN
+                    DELETE FROM agent_identity_registry WHERE device_id=OLD.device_id;
+                    DELETE FROM mcp_servers WHERE reporter_device_id=OLD.device_id;
+                END;
+                DROP TRIGGER IF EXISTS reset_agent_registry_on_org_change;
+                CREATE TRIGGER reset_agent_registry_on_org_change
+                AFTER UPDATE OF client_org_id ON devices
+                WHEN COALESCE(OLD.client_org_id, '') != COALESCE(NEW.client_org_id, '')
+                BEGIN
+                    INSERT INTO agent_identity_registry_audit
+                        (registry_id, field_name, old_value, new_value, changed_by, changed_at)
+                    SELECT id, 'approval_status', approval_status, 'unapproved', 'system:device-reassignment',
+                           CAST(strftime('%s','now') AS INTEGER)
+                    FROM agent_identity_registry WHERE device_id=OLD.device_id AND approval_status != 'unapproved';
+                    INSERT INTO agent_identity_registry_audit
+                        (registry_id, field_name, old_value, new_value, changed_by, changed_at)
+                    SELECT id, 'owner', owner, '', 'system:device-reassignment', CAST(strftime('%s','now') AS INTEGER)
+                    FROM agent_identity_registry WHERE device_id=OLD.device_id AND owner != '';
+                    INSERT INTO agent_identity_registry_audit
+                        (registry_id, field_name, old_value, new_value, changed_by, changed_at)
+                    SELECT id, 'purpose', purpose, '', 'system:device-reassignment', CAST(strftime('%s','now') AS INTEGER)
+                    FROM agent_identity_registry WHERE device_id=OLD.device_id AND purpose != '';
+                    UPDATE agent_identity_registry SET owner='', purpose='', approval_status='unapproved', is_current=0,
+                        observation_revision=observation_revision+1
+                    WHERE device_id=OLD.device_id;
+                    DELETE FROM mcp_servers WHERE reporter_device_id=OLD.device_id;
+                END;
+
                 CREATE TABLE IF NOT EXISTS etmf_documents (
                     id              INTEGER PRIMARY KEY AUTOINCREMENT,
                     study_id        TEXT NOT NULL,
@@ -664,6 +775,24 @@ class AgentStore:
                 conn.execute("ALTER TABLE endpoint_ai_inventory ADD COLUMN technical_observed_at INTEGER")
             if 'technical_expires_at' not in ai_cols:
                 conn.execute("ALTER TABLE endpoint_ai_inventory ADD COLUMN technical_expires_at INTEGER")
+            mcp_cols = {r[1] for r in conn.execute("PRAGMA table_info(mcp_servers)")}
+            if 'server_version' not in mcp_cols:
+                conn.execute("ALTER TABLE mcp_servers ADD COLUMN server_version TEXT NOT NULL DEFAULT ''")
+            registry_cols = {r[1] for r in conn.execute("PRAGMA table_info(agent_identity_registry)")}
+            if 'is_current' not in registry_cols:
+                conn.execute("ALTER TABLE agent_identity_registry ADD COLUMN is_current INTEGER NOT NULL DEFAULT 1")
+            if 'observation_revision' not in registry_cols:
+                conn.execute("ALTER TABLE agent_identity_registry ADD COLUMN observation_revision INTEGER NOT NULL DEFAULT 1")
+            archive_cols = {r[1] for r in conn.execute("PRAGMA table_info(agent_identity_registry_audit_archive)")}
+            if 'archived_at' not in archive_cols:
+                conn.execute("ALTER TABLE agent_identity_registry_audit_archive ADD COLUMN archived_at INTEGER NOT NULL DEFAULT 0")
+            if 'legal_hold' not in archive_cols:
+                conn.execute("ALTER TABLE agent_identity_registry_audit_archive ADD COLUMN legal_hold INTEGER NOT NULL DEFAULT 0")
+            # Unknown legacy deletion times receive a full year from migration,
+            # rather than being deleted early or retained indefinitely.
+            conn.execute('UPDATE agent_identity_registry_audit_archive SET archived_at=? WHERE archived_at<=0',
+                         (int(time.time()),))
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_registry_archive_retention ON agent_identity_registry_audit_archive(archived_at, legal_hold)")
 
             cols = {r[1] for r in conn.execute("PRAGMA table_info(devices)")}
             if 'ip_address' not in cols:
@@ -775,6 +904,7 @@ class AgentStore:
 
         # Prune old reports per retention policy (env var or default 90 days)
         self.prune_old_reports(int(os.environ.get('SENTINEL_RETAIN_DAYS', '90')))
+        self.prune_agent_registry_audit()
 
     def _assert_agent_scope(self, conn, did, trusted_scope, allow_new=False):
         """Check the authority binding while holding the SQLite write transaction."""
@@ -1434,7 +1564,9 @@ class AgentStore:
             conn.execute("DELETE FROM commands WHERE device_id = ?", (device_id,))
             conn.execute("DELETE FROM network_assets WHERE reporter_device_id = ?", (device_id,))
             conn.execute("DELETE FROM endpoint_ai_inventory WHERE device_id = ?", (device_id,))
+            conn.execute("DELETE FROM agent_identity_registry WHERE device_id = ?", (device_id,))
             conn.execute("DELETE FROM endpoint_ai_snapshots WHERE device_id = ?", (device_id,))
+            conn.execute("DELETE FROM mcp_servers WHERE reporter_device_id = ?", (device_id,))
             conn.execute("DELETE FROM devices WHERE device_id = ?", (device_id,))
             return cur.rowcount > 0
 
@@ -1509,6 +1641,10 @@ class AgentStore:
         with self._lock, self._conn() as conn:
             conn.execute('BEGIN IMMEDIATE')
             self._assert_agent_scope(conn, device_id, trusted_scope)
+            device = conn.execute('SELECT client_org_id, platform FROM devices WHERE device_id=?',
+                                  (device_id,)).fetchone()
+            assessment_org = device['client_org_id'] if device else None
+            registry_org = assessment_org or ''
             snapshot_id = None
             if record_snapshot:
                 names = [entry['tool_name'] for entry in entries]
@@ -1525,12 +1661,18 @@ class AgentStore:
                 snapshot_id = conn.execute("""INSERT INTO endpoint_ai_snapshots
                     (device_id, received_at, payload_digest) VALUES (?, ?, ?)""",
                     (device_id, now, digest)).lastrowid
-                device = conn.execute('SELECT client_org_id FROM devices WHERE device_id=?',
-                                      (device_id,)).fetchone()
-                org = device['client_org_id'] if device else None
             conn.execute("""UPDATE endpoint_ai_inventory
                 SET last_snapshot_id=?, present_in_snapshot=0 WHERE device_id=?""",
                 (snapshot_id, device_id))
+            current_registry_ids = set()
+            if record_snapshot:
+                current_registry_ids = {r['id'] for r in conn.execute(
+                    """SELECT id FROM agent_identity_registry WHERE device_id=? AND client_org_id=?
+                       AND identity_key LIKE 'endpoint-tool:%' AND is_current=1""",
+                    (device_id, registry_org))}
+                conn.execute("""UPDATE agent_identity_registry SET is_current=0
+                    WHERE device_id=? AND client_org_id=? AND identity_key LIKE 'endpoint-tool:%'""",
+                    (device_id, registry_org))
             seen_names = set()
             evidence_by_name = {}
             for e in entries:
@@ -1566,6 +1708,42 @@ class AgentStore:
                     SET last_snapshot_id=?, present_in_snapshot=?
                     WHERE device_id=? AND tool_name=?""",
                     (snapshot_id, int(record_snapshot), device_id, tool_name))
+                inventory_id = conn.execute("""SELECT id FROM endpoint_ai_inventory
+                                             WHERE device_id=? AND tool_name=?""",
+                                            (device_id, tool_name)).fetchone()['id']
+                location = json.dumps({
+                    'hostname': hostname, 'platform': device['platform'] if device else '',
+                    'source': e.get('source', ''), 'install_path': e.get('install_path', ''),
+                }, separators=(',', ':'))
+                evidence = json.dumps([
+                    {'kind': 'endpoint_ai_inventory', 'id': inventory_id},
+                    *([{'kind': 'endpoint_ai_snapshot', 'id': snapshot_id}] if snapshot_id else []),
+                ], separators=(',', ':'))
+                previous = conn.execute('''SELECT id, agent_type, endpoint_location_json, approval_status
+                    FROM agent_identity_registry WHERE client_org_id=? AND device_id=? AND identity_key=?''',
+                    (registry_org, device_id, 'endpoint-tool:' + tool_name)).fetchone()
+                if (previous and previous['approval_status'] == 'approved'
+                        and ((record_snapshot and previous['id'] not in current_registry_ids)
+                             or previous['agent_type'] != e.get('tool_category', '')
+                             or previous['endpoint_location_json'] != location)):
+                    conn.execute('''INSERT INTO agent_identity_registry_audit
+                        (registry_id, field_name, old_value, new_value, changed_by, changed_at)
+                        VALUES (?, 'approval_status', 'approved', 'under_review', 'system:endpoint-change', ?)''',
+                        (previous['id'], now))
+                    conn.execute("UPDATE agent_identity_registry SET approval_status='under_review' WHERE id=?",
+                                 (previous['id'],))
+                conn.execute("""INSERT INTO agent_identity_registry
+                    (client_org_id, device_id, identity_key, agent_name, agent_type,
+                     endpoint_location_json, evidence_refs_json, first_seen, last_seen, updated_at)
+                    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ?
+                    ON CONFLICT(client_org_id, device_id, identity_key) DO UPDATE SET
+                     agent_name=excluded.agent_name, agent_type=excluded.agent_type,
+                     endpoint_location_json=excluded.endpoint_location_json,
+                     evidence_refs_json=excluded.evidence_refs_json,
+                     last_seen=excluded.last_seen, updated_at=excluded.updated_at, is_current=1,
+                     observation_revision=observation_revision+1""",
+                    (registry_org, device_id, 'endpoint-tool:' + tool_name, tool_name,
+                     e.get('tool_category', ''), location, evidence, now, now, now, int(device is not None)))
                 evidence_by_name[tool_name] = e.get('technical_evidence')
             # Mark tools not in this snapshot as not running
             if seen_names:
@@ -1617,7 +1795,7 @@ class AgentStore:
                         (inventory_id, snapshot_id, client_org_id, model_version,
                          status, score, coverage, observed_at, evidence_json, assessment_json)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (row['id'], snapshot_id, org, MODEL_VERSION, assessment['status'],
+                        (row['id'], snapshot_id, assessment_org, MODEL_VERSION, assessment['status'],
                          assessment['score'], assessment['coverage']['evaluated'], observed_at,
                          json.dumps(evidence, separators=(',', ':')),
                          json.dumps(assessment, separators=(',', ':'))))
@@ -1934,6 +2112,142 @@ class AgentStore:
         """Delete all endpoint AI inventory entries for a device (used on device removal)."""
         with self._lock, self._conn() as conn:
             conn.execute("DELETE FROM endpoint_ai_inventory WHERE device_id=?", (device_id,))
+            conn.execute("DELETE FROM agent_identity_registry WHERE device_id=? AND identity_key LIKE 'endpoint-tool:%'", (device_id,))
+
+    def list_agent_identity_registry(self, client_org_id: str | None = None,
+                                     limit: int = 200, offset: int = 0) -> list[dict]:
+        query = '''SELECT r.* FROM agent_identity_registry r
+                   JOIN devices d ON d.device_id=r.device_id
+                    AND COALESCE(d.client_org_id, '')=r.client_org_id WHERE r.is_current=1'''
+        params: list = []
+        if client_org_id is not None:
+            query += ' AND r.client_org_id=?'
+            params.append(client_org_id)
+        query += ' ORDER BY r.last_seen DESC, r.agent_name ASC, r.id ASC LIMIT ? OFFSET ?'
+        params.extend([max(1, min(limit, 500)), max(0, offset)])
+        with self._lock, self._conn() as conn:
+            rows = [dict(row) for row in conn.execute(query, params).fetchall()]
+            now = int(time.time())
+        for row in rows:
+            row['record_kind'] = 'mcp_server' if row['identity_key'].startswith('mcp-server:') else 'endpoint_tool'
+            row['observation_stale'] = bool(row['record_kind'] == 'mcp_server' and
+                (row['last_seen'] > now or row['last_seen'] < now - MCP_REGISTRY_FRESHNESS_SECONDS))
+            if row['observation_stale'] and row['approval_status'] == 'approved':
+                row['approval_status'] = 'under_review'
+            for field, fallback in (('endpoint_location_json', {}), ('mcp_servers_json', []),
+                                    ('credential_metadata_json', {}), ('evidence_refs_json', [])):
+                row[field.removesuffix('_json')] = json.loads(row.pop(field, '')) if row.get(field) else fallback
+        return rows
+
+    def prune_agent_registry_audit(self, *, now: int | None = None) -> int:
+        """Remove unheld audit events one year after the associated identity was deleted."""
+        cutoff = (int(time.time()) if now is None else now) - 365 * 86400
+        with self._lock, self._conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            return conn.execute('''DELETE FROM agent_identity_registry_audit_archive
+                WHERE archived_at>0 AND archived_at<? AND legal_hold=0
+                  AND NOT EXISTS (SELECT 1 FROM agent_registry_audit_holds h
+                                  WHERE h.client_org_id=agent_identity_registry_audit_archive.client_org_id)''',
+                                (cutoff,)).rowcount
+
+    def set_agent_registry_audit_hold(self, client_org_id: str, enabled: bool, changed_by: str) -> bool:
+        """Set an organization-wide hold, serialized with archive pruning."""
+        if not isinstance(client_org_id, str) or type(enabled) is not bool or not changed_by:
+            raise ValueError('invalid legal hold')
+        now = int(time.time())
+        with self._lock, self._conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            existing = conn.execute('SELECT 1 FROM agent_registry_audit_holds WHERE client_org_id=?',
+                                    (client_org_id,)).fetchone() is not None
+            if existing == enabled:
+                return False
+            if enabled:
+                conn.execute('INSERT INTO agent_registry_audit_holds VALUES (?, ?, ?)',
+                             (client_org_id, changed_by, now))
+            else:
+                conn.execute('DELETE FROM agent_registry_audit_holds WHERE client_org_id=?', (client_org_id,))
+            conn.execute('''INSERT INTO agent_registry_audit_hold_events
+                (client_org_id, enabled, changed_by, changed_at) VALUES (?, ?, ?, ?)''',
+                         (client_org_id, int(enabled), changed_by, now))
+            return True
+
+    def list_agent_registry_audit(self, client_org_id: str, limit: int = 200, offset: int = 0) -> list[dict]:
+        """Read live and archived events only for a single explicit organization."""
+        if not isinstance(client_org_id, str):
+            raise ValueError('explicit organization required')
+        with self._lock, self._conn() as conn:
+            rows = conn.execute('''SELECT * FROM (
+                    SELECT r.client_org_id, r.device_id, r.identity_key, a.field_name,
+                           a.old_value, a.new_value, a.changed_by, a.changed_at, 0 AS archived
+                    FROM agent_identity_registry_audit a
+                    JOIN agent_identity_registry r ON r.id=a.registry_id WHERE r.client_org_id=?
+                    UNION ALL
+                    SELECT client_org_id, device_id, identity_key, field_name,
+                           old_value, new_value, changed_by, changed_at, 1 AS archived
+                    FROM agent_identity_registry_audit_archive WHERE client_org_id=?
+                    UNION ALL
+                    SELECT client_org_id, '', '', 'legal_hold', '',
+                           CASE enabled WHEN 1 THEN 'enabled' ELSE 'released' END,
+                           changed_by, changed_at, 0 FROM agent_registry_audit_hold_events WHERE client_org_id=?
+                ) ORDER BY changed_at DESC, device_id, identity_key LIMIT ? OFFSET ?''',
+                (client_org_id, client_org_id, client_org_id, max(1, min(limit, 500)), max(0, offset))).fetchall()
+            return [dict(row) for row in rows]
+
+    def agent_registry_audit_hold_active(self, client_org_id: str) -> bool:
+        with self._lock, self._conn() as conn:
+            return conn.execute('SELECT 1 FROM agent_registry_audit_holds WHERE client_org_id=?',
+                                (client_org_id,)).fetchone() is not None
+
+    def expire_stale_mcp_approvals(self, *, now: int | None = None) -> int:
+        """Audit and invalidate approvals whose MCP observation is no longer fresh."""
+        with self._lock, self._conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            now = int(time.time()) if now is None else now
+            condition = '''identity_key LIKE 'mcp-server:%' AND is_current=1 AND approval_status='approved'
+                           AND (last_seen<? OR last_seen>?)'''
+            params = (now - MCP_REGISTRY_FRESHNESS_SECONDS, now)
+            conn.execute('''INSERT INTO agent_identity_registry_audit
+                (registry_id, field_name, old_value, new_value, changed_by, changed_at)
+                SELECT id, 'approval_status', 'approved', 'under_review', 'system:mcp-expired', ?
+                FROM agent_identity_registry WHERE ''' + condition, (now, *params))
+            return conn.execute("UPDATE agent_identity_registry SET approval_status='under_review', updated_at=?, observation_revision=observation_revision+1 WHERE "
+                                + condition, (now, *params)).rowcount
+
+    def update_agent_identity_registry(self, registry_id: int, *, owner: str, purpose: str,
+                                       approval_status: str, changed_by: str,
+                                       client_org_id: str | None = None,
+                                       expected_revision: int | None = None) -> bool:
+        if approval_status not in ('unapproved', 'under_review', 'approved'):
+            raise ValueError('invalid approval status')
+        if len(owner) > 256 or len(purpose) > 1024 or not changed_by:
+            raise ValueError('invalid registry update')
+        with self._lock, self._conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            now = int(time.time())
+            query = '''SELECT r.owner, r.purpose, r.approval_status
+                       FROM agent_identity_registry r JOIN devices d ON d.device_id=r.device_id
+                        AND COALESCE(d.client_org_id, '')=r.client_org_id WHERE r.id=? AND r.is_current=1
+                        AND (r.identity_key NOT LIKE 'mcp-server:%' OR r.last_seen BETWEEN ? AND ?)'''
+            params: list = [registry_id, now - MCP_REGISTRY_FRESHNESS_SECONDS, now]
+            if client_org_id is not None:
+                query += ' AND r.client_org_id=?'
+                params.append(client_org_id)
+            if expected_revision is not None:
+                query += ' AND r.observation_revision=?'
+                params.append(expected_revision)
+            previous = conn.execute(query, params).fetchone()
+            if not previous:
+                return False
+            conn.execute('''UPDATE agent_identity_registry SET owner=?, purpose=?, approval_status=?,
+                         updated_at=?, observation_revision=observation_revision+1 WHERE id=?''',
+                         (owner, purpose, approval_status, now, registry_id))
+            for field, value in (('owner', owner), ('purpose', purpose), ('approval_status', approval_status)):
+                if previous[field] != value:
+                    conn.execute('''INSERT INTO agent_identity_registry_audit
+                        (registry_id, field_name, old_value, new_value, changed_by, changed_at)
+                        VALUES (?, ?, ?, ?, ?, ?)''',
+                                 (registry_id, field, previous[field], value, changed_by, now))
+            return True
 
     def upsert_shadow_device(self, reporter_device_id: str, reporter_hostname: str,
                              host: str, port: int, service: str, models: list,
@@ -3224,34 +3538,98 @@ class AgentStore:
         }
 
     def upsert_mcp_server(self, reporter_device_id: str, reporter_hostname: str,
-                          host: str, port: int, server_name: str, tools: list,
-                          auth_status: str = 'unknown', source: str = 'network',
-                          process_info: str = '', *, trusted_scope=None) -> None:
-        now = int(time.time())
-        with self._lock, self._conn() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            self._assert_agent_scope(conn, reporter_device_id, trusted_scope)
+                           host: str, port: int, server_name: str, tools: list,
+                           auth_status: str = 'unknown', source: str = 'network',
+                           process_info: str = '', server_version: str = '', *, trusted_scope=None,
+                           _batch_conn=None) -> None:
+        with (self._lock if _batch_conn is None else nullcontext()), (self._conn() if _batch_conn is None else nullcontext(_batch_conn)) as conn:
+            if _batch_conn is None:
+                conn.execute('BEGIN IMMEDIATE')
+                self._assert_agent_scope(conn, reporter_device_id, trusted_scope)
+            now = int(time.time())
+            previous_mcp = conn.execute('''SELECT auth_status FROM mcp_servers
+                WHERE reporter_device_id=? AND host=? AND port=? AND source=?''',
+                (reporter_device_id, host, port, source)).fetchone()
             conn.execute("""
                 INSERT INTO mcp_servers
-                    (reporter_device_id, reporter_hostname, host, port, server_name,
+                    (reporter_device_id, reporter_hostname, host, port, server_name, server_version,
                      tools_json, auth_status, source, process_info, first_seen, last_seen, dismissed)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                 ON CONFLICT(reporter_device_id, host, port, source) DO UPDATE SET
-                    reporter_hostname = excluded.reporter_hostname,
-                    server_name  = CASE WHEN excluded.server_name != '' THEN excluded.server_name ELSE server_name END,
+                     reporter_hostname = excluded.reporter_hostname,
+                     server_name  = CASE WHEN excluded.server_name != '' THEN excluded.server_name ELSE server_name END,
+                     server_version = excluded.server_version,
                     tools_json   = excluded.tools_json,
                     auth_status  = excluded.auth_status,
                     process_info = excluded.process_info,
                     last_seen    = excluded.last_seen,
                     dismissed    = 0
-            """, (reporter_device_id, reporter_hostname, host, port, server_name,
+            """, (reporter_device_id, reporter_hostname, host, port, server_name, server_version,
                   json.dumps(tools), auth_status, source, process_info, now, now))
+            device = conn.execute('SELECT client_org_id, platform FROM devices WHERE device_id=?',
+                                  (reporter_device_id,)).fetchone()
+            # Process-only observations all use localhost:0 and cannot identify
+            # a specific server. Do not attach a reusable approval to that slot.
+            if device and source != 'process':
+                mcp_id = conn.execute('''SELECT id FROM mcp_servers WHERE reporter_device_id=?
+                    AND host=? AND port=? AND source=?''',
+                                      (reporter_device_id, host, port, source)).fetchone()['id']
+                org = device['client_org_id'] or ''
+                identity_key = f'mcp-server:{host}:{port}:{source}'
+                existing = conn.execute('''SELECT id, agent_name, agent_version, mcp_servers_json,
+                    approval_status, last_seen FROM agent_identity_registry
+                    WHERE client_org_id=? AND device_id=? AND identity_key=?''',
+                    (org, reporter_device_id, identity_key)).fetchone()
+                next_name = server_name or host
+                if existing and existing['approval_status'] == 'approved':
+                    old_tools = json.loads(existing['mcp_servers_json'])
+                    previous_tools = old_tools[0].get('tools', []) if old_tools else []
+                    if (existing['last_seen'] > now or existing['last_seen'] < now - MCP_REGISTRY_FRESHNESS_SECONDS
+                            or next_name != existing['agent_name']
+                            or server_version != existing['agent_version']
+                            or previous_mcp is None or auth_status != previous_mcp['auth_status']
+                            or tools != previous_tools):
+                        conn.execute('''INSERT INTO agent_identity_registry_audit
+                            (registry_id, field_name, old_value, new_value, changed_by, changed_at)
+                            VALUES (?, 'approval_status', 'approved', 'under_review', 'system:mcp-change', ?)''',
+                            (existing['id'], now))
+                        conn.execute("UPDATE agent_identity_registry SET approval_status='under_review' WHERE id=?",
+                                     (existing['id'],))
+                location = json.dumps({'hostname': reporter_hostname, 'platform': device['platform'],
+                                       'host': host, 'port': port, 'source': source}, separators=(',', ':'))
+                conn.execute('''INSERT INTO agent_identity_registry
+                    (client_org_id, device_id, identity_key, agent_name, agent_type, agent_version,
+                     endpoint_location_json, mcp_servers_json, evidence_refs_json, first_seen, last_seen, updated_at)
+                    VALUES (?, ?, ?, ?, 'mcp_server', ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(client_org_id, device_id, identity_key) DO UPDATE SET
+                     agent_name=excluded.agent_name,
+                     agent_version=excluded.agent_version,
+                     endpoint_location_json=excluded.endpoint_location_json,
+                     mcp_servers_json=excluded.mcp_servers_json, evidence_refs_json=excluded.evidence_refs_json,
+                     last_seen=excluded.last_seen, updated_at=excluded.updated_at, is_current=1,
+                     observation_revision=observation_revision+1''',
+                    (org, reporter_device_id, identity_key, next_name,
+                     server_version, location, json.dumps([{'id': mcp_id, 'tools': tools, 'auth_status': auth_status}]),
+                     json.dumps([{'kind': 'mcp_server', 'id': mcp_id}]), now, now, now))
+
+    def upsert_mcp_batch(self, reporter_device_id: str, reporter_hostname: str,
+                         results: list[dict], *, trusted_scope=None) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            self._assert_agent_scope(conn, reporter_device_id, trusted_scope)
+            for result in results:
+                self.upsert_mcp_server(reporter_device_id, reporter_hostname,
+                    result['host'].strip(), result.get('port', 0), result.get('server_name', '').strip(),
+                    result.get('tools', []), result.get('auth_status', 'unknown').strip(),
+                    'process' if result.get('source') == 'mcp_process' else 'network',
+                    result.get('process_info', '').strip(), result.get('server_version', '').strip(),
+                    _batch_conn=conn)
 
     def list_mcp_servers(self) -> list[dict]:
         with self._lock, self._conn() as conn:
             rows = conn.execute("""
                 SELECT id, reporter_device_id, reporter_hostname, host, port,
-                       server_name, tools_json, auth_status, source, process_info,
+                       server_name, server_version, tools_json, auth_status, source, process_info,
                        first_seen, last_seen
                 FROM mcp_servers
                 WHERE dismissed = 0

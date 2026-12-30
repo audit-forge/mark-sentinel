@@ -781,6 +781,10 @@ def _probe_mcp_http(host: str, port: int) -> dict | None:
                         continue
                     info  = result.get('serverInfo', {})
                     caps  = result.get('capabilities', {})
+                    if (not isinstance(info, dict) or not isinstance(caps, dict)
+                            or any(not isinstance(info.get(key, ''), str) or len(info.get(key, '')) > limit
+                                   for key, limit in (('name', 256), ('version', 128)))):
+                        continue
                     tools: list[str] = []
                     if isinstance(caps.get('tools'), dict):
                         try:
@@ -795,10 +799,13 @@ def _probe_mcp_http(host: str, port: int) -> dict | None:
                                 tools = [t.get('name', '') for t in
                                          tdata.get('result', {}).get('tools', [])
                                          if t.get('name')]
+                                if len(tools) > 100 or any(not isinstance(t, str) or len(t) > 256 for t in tools):
+                                    tools = []
                         except Exception:
                             pass
                     return {
                         'server_name': info.get('name', ''),
+                        'server_version': info.get('version', ''),
                         'tools':       tools,
                         'auth_status': 'none',
                     }
@@ -859,6 +866,7 @@ async def _discover_mcp_async(hosts: list[str]) -> list[dict]:
                     'host':         host,
                     'port':         port,
                     'server_name':  info.get('server_name', ''),
+                    'server_version': info.get('server_version', ''),
                     'tools':        info.get('tools', []),
                     'auth_status':  info.get('auth_status', 'unknown'),
                     'process_info': '',
@@ -909,6 +917,7 @@ def _scan_mcp_k8s() -> list[dict]:
                     'host':         f'{ns}/{name}',
                     'port':         probe_port,
                     'server_name':  info.get('server_name', '') or f'k8s:{ns}/{name}',
+                    'server_version': info.get('server_version', ''),
                     'tools':        info.get('tools', []),
                     'auth_status':  info.get('auth_status', 'unknown'),
                     'process_info': f'Kubernetes {svc_type} service ({cluster_ip}:{port_num})',

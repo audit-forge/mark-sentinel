@@ -1524,6 +1524,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             scoped_reads = self._CLIENT_VIEWER_ALLOWED_EXACT | {
                 '/api/fleet/risk-register', '/api/fleet/risk-register/csv',
                 '/api/fleet/ai-inventory', '/api/fleet/ai-inventory/summary',
+                '/api/fleet/agent-registry',
+                '/api/fleet/agent-registry/audit',
                 '/api/fleet/network-assets.csv', '/api/fleet/network-assets/scans',
                 '/api/fleet/report', '/api/spend/by-client-org', '/api/spend/by-api-key',
             }
@@ -1884,6 +1886,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             '/api/fleet/network-assets/scans': self._api_fleet_network_asset_scans,
             '/api/fleet/mcp':        self._api_fleet_mcp,
             '/api/fleet/mcp/report': self._api_fleet_mcp_report,
+            '/api/fleet/agent-registry': self._api_agent_identity_registry,
+            '/api/fleet/agent-registry/audit': self._api_agent_registry_audit,
             '/api/fleet/eu-ai-act-report': self._api_eu_ai_act_report,
             '/api/fleet/aibom':            self._api_fleet_aibom,
             '/api/fleet/aibom.json':       self._api_fleet_aibom_json,
@@ -2054,6 +2058,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                         '/api/fleet/mcp/discover/all', '/api/fleet/ai-inventory/governance',
                         '/api/fleet/reinstall/all'}
         scoped_prefixes = ('/api/fleet/scan/', '/api/fleet/update/', '/api/fleet/remove/',
+                           '/api/fleet/agent-registry/',
                            '/api/fleet/discover/', '/api/fleet/network-assets/discover/',
                            '/api/fleet/network-assets/active-discover/')
         if self._scoped_client_org() is not None and path not in scoped_exact and not path.startswith(scoped_prefixes):
@@ -2180,6 +2185,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._api_fleet_mcp_discover_all()
         elif path.startswith('/api/fleet/mcp/dismiss/'):
             self._api_fleet_mcp_dismiss(path[len('/api/fleet/mcp/dismiss/'):])
+        elif path == '/api/fleet/agent-registry/audit-hold':
+            self._api_agent_registry_audit_hold()
+        elif path.startswith('/api/fleet/agent-registry/'):
+            self._api_update_agent_identity_registry(
+                path[len('/api/fleet/agent-registry/'):])
         elif path == '/api/users/add':
             self._api_users_add()
         elif path.startswith('/api/users/deactivate/'):
@@ -4013,8 +4023,8 @@ load();
     def _api_agent_mcp(self):
         """POST /api/agent/mcp — receive MCP server findings from an agent."""
         length = _content_length(self.headers)
-        if not length:
-            self._json({'error': 'empty body'}, 400)
+        if not length or length > 1024 * 1024:
+            self._json({'error': 'invalid body size'}, 400)
             return
         try:
             data = json.loads(self.rfile.read(length))
@@ -4028,37 +4038,34 @@ load();
         principal = self._require_agent_device(device_id)
         if principal is None:
             return
-        reporter_host = data.get('hostname',   '').strip()
+        reporter_host = data.get('hostname', '')
         results       = data.get('results',    [])
-        if not device_id or not isinstance(results, list):
+        if (not device_id or not isinstance(reporter_host, str) or len(reporter_host) > 255
+                or not isinstance(results, list) or len(results) > 100):
             self._json({'error': 'missing fields'}, 400)
             return
+        reporter_host = reporter_host.strip()
         if not self._agent_batch_matches(results, device_id):
             return
-        store = _get_store(principal['id'])
-        stored  = 0
         for r in results:
-            host         = str(r.get('host', '')).strip()
-            port         = r.get('port', 0)
-            server_name  = str(r.get('server_name', '')).strip()
-            tools        = r.get('tools', [])
-            auth_status  = str(r.get('auth_status', 'unknown')).strip()
-            source       = 'process' if r.get('source') == 'mcp_process' else 'network'
-            process_info = str(r.get('process_info', '')).strip()
-            if not host:
-                continue
-            if not isinstance(tools, list):
-                tools = []
-            try:
-                store.upsert_mcp_server(
-                    device_id, reporter_host, host, int(port), server_name,
-                    tools, auth_status, source, process_info,
-                    trusted_scope=(principal['client_org_id'], principal['credential_generation']),
-                )
-            except AgentScopeMismatch:
-                self._json({'error': 'forbidden'}, 403)
+            if (not isinstance(r, dict) or not isinstance(r.get('host'), str)
+                    or not r['host'].strip() or len(r['host']) > 255
+                    or type(r.get('port', 0)) is not int or not 0 <= r.get('port', 0) <= 65535
+                    or any(not isinstance(r.get(k, ''), str) or len(r.get(k, '')) > limit
+                           for k, limit in (('server_name', 256), ('server_version', 128),
+                                            ('auth_status', 32), ('source', 32), ('process_info', 1024)))
+                    or not isinstance(r.get('tools', []), list) or len(r.get('tools', [])) > 100
+                    or any(not isinstance(tool, str) or len(tool) > 256 for tool in r.get('tools', []))):
+                self._json({'error': 'invalid MCP finding'}, 400)
                 return
-            stored += 1
+        store = _get_store(principal['id'])
+        try:
+            store.upsert_mcp_batch(device_id, reporter_host, results,
+                trusted_scope=(principal['client_org_id'], principal['credential_generation']))
+        except AgentScopeMismatch:
+            self._json({'error': 'forbidden'}, 403)
+            return
+        stored = len(results)
         log.info('agent mcp: %s reported %d MCP servers', device_id, stored)
         self._json({'status': 'accepted', 'stored': stored})
 
@@ -4069,6 +4076,121 @@ load();
             self._json({'servers': servers, 'count': len(servers)})
         except Exception as e:
             self._json({'error': str(e)}, 500)
+
+    def _api_agent_identity_registry(self):
+        """GET /api/fleet/agent-registry — tenant-scoped agent identities."""
+        user = self._session_user()
+        if not user or user.get('role') not in ('admin', 'customer_admin', 'super_admin'):
+            self._json({'error': 'forbidden'}, 403)
+            return
+        try:
+            from urllib.parse import parse_qs
+            params = parse_qs(urlparse(self.path).query)
+            limit = int(params.get('limit', ['100'])[0])
+            offset = int(params.get('offset', ['0'])[0])
+            if not 1 <= limit <= 200 or not 0 <= offset <= 1000000:
+                raise ValueError('invalid pagination')
+            items = self._agent_registry_store().list_agent_identity_registry(
+                client_org_id=self._scoped_client_org(), limit=limit + 1, offset=offset)
+            self._json({'items': items[:limit], 'next_offset': offset + limit if len(items) > limit else None,
+                        'coverage': 'reported_observations_only'})
+        except _TenantScopeError:
+            self._json({'error': 'invalid client-org scope'}, 403)
+        except (ValueError, TypeError):
+            self._json({'error': 'invalid pagination'}, 400)
+        except Exception:
+            self._json({'error': 'agent registry unavailable'}, 503)
+
+    def _agent_registry_store(self):
+        # The legacy top-level database has no reliable customer ownership when
+        # the dedicated tenant binding is missing. Never expose it as a registry.
+        if os.environ.get('SENTINEL_CUSTOMER_ID') is None and (ROOT / 'data' / 'agents.db').exists():
+            raise RuntimeError('registry store lacks dedicated customer binding')
+        return self._store()
+
+    def _agent_registry_audit_scope(self):
+        user = self._session_user()
+        if not user or user.get('role') not in ('admin', 'customer_admin', 'super_admin'):
+            raise _TenantScopeError('administrator required')
+        scope = self._scoped_client_org()
+        if scope is None:
+            raise _TenantScopeError('explicit client organization required')
+        if scope:
+            org = _get_registry().get_client_org(scope)
+            if not org or org.get('customer_id') != user.get('customer_id'):
+                raise _TenantScopeError('invalid client organization')
+        return user, scope
+
+    def _api_agent_registry_audit(self):
+        try:
+            _, scope = self._agent_registry_audit_scope()
+            from urllib.parse import parse_qs
+            params = parse_qs(urlparse(self.path).query)
+            limit, offset = int(params.get('limit', ['100'])[0]), int(params.get('offset', ['0'])[0])
+            if not 1 <= limit <= 200 or not 0 <= offset <= 1000000:
+                raise ValueError('invalid pagination')
+            store = self._agent_registry_store()
+            events = store.list_agent_registry_audit(scope, limit=limit + 1, offset=offset)
+            self._json({'events': events[:limit], 'next_offset': offset + limit if len(events) > limit else None,
+                        'hold_active': store.agent_registry_audit_hold_active(scope)})
+        except _TenantScopeError:
+            self._json({'error': 'forbidden or explicit scope required'}, 403)
+        except (ValueError, TypeError):
+            self._json({'error': 'invalid pagination'}, 400)
+        except Exception:
+            self._json({'error': 'agent registry unavailable'}, 503)
+
+    def _api_agent_registry_audit_hold(self):
+        try:
+            user, scope = self._agent_registry_audit_scope()
+            length = _content_length(self.headers)
+            if not length or length > 1024:
+                raise ValueError('invalid body')
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict) or set(body) != {'enabled'} or type(body['enabled']) is not bool:
+                raise ValueError('invalid hold')
+            actor = user.get('email') or str(user.get('id', 'unknown'))
+            changed = self._agent_registry_store().set_agent_registry_audit_hold(scope, body['enabled'], actor)
+            self._json({'ok': True, 'changed': changed})
+        except _TenantScopeError:
+            self._json({'error': 'forbidden or explicit scope required'}, 403)
+        except (ValueError, TypeError):
+            self._json({'error': 'invalid hold request'}, 400)
+        except Exception:
+            self._json({'error': 'agent registry unavailable'}, 503)
+
+    def _api_update_agent_identity_registry(self, identity_id: str):
+        """POST /api/fleet/agent-registry/<id> — update operator-owned fields only."""
+        user = self._session_user()
+        if not user or user.get('role') not in ('admin', 'customer_admin', 'super_admin'):
+            self._json({'error': 'forbidden'}, 403)
+            return
+        try:
+            registry_id = int(identity_id.strip('/'))
+            if not 0 < registry_id <= 9223372036854775807:
+                raise ValueError
+            length = _content_length(self.headers)
+            if not length or length > 4096:
+                raise ValueError
+            body = json.loads(self.rfile.read(length))
+            if (not isinstance(body, dict) or set(body) != {'owner', 'purpose', 'approval_status', 'observation_revision'}
+                    or not all(isinstance(body[key], str)
+                               for key in ('owner', 'purpose', 'approval_status'))
+                    or type(body['observation_revision']) is not int
+                    or not 0 < body['observation_revision'] <= 9223372036854775807):
+                raise ValueError
+            actor = user.get('email') or str(user.get('id', 'unknown'))
+            changed = self._agent_registry_store().update_agent_identity_registry(
+                registry_id, owner=body['owner'].strip(), purpose=body['purpose'].strip(),
+                approval_status=body['approval_status'], changed_by=actor,
+                client_org_id=self._scoped_client_org(), expected_revision=body['observation_revision'])
+            self._json({'ok': changed}, 200 if changed else 409)
+        except _TenantScopeError:
+            self._json({'error': 'invalid client-org scope'}, 403)
+        except (ValueError, TypeError, json.JSONDecodeError):
+            self._json({'error': 'invalid registry update'}, 400)
+        except Exception:
+            self._json({'error': 'agent registry unavailable'}, 503)
 
     def _api_fleet_mcp_discover_all(self):
         """POST /api/fleet/mcp/discover/all — push discover_mcp to every agent."""
@@ -8936,6 +9058,7 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
       <div id="fleet-section" style="display:block">
         <button class="sb-item" id="nav-shadow" onclick="navTo('shadow')">&#9888; Shadow AI</button>
         <button class="sb-item" id="nav-endpoint-ai" onclick="navTo('endpoint-ai')">&#129302; Endpoint AI</button>
+        <button class="sb-item" id="nav-agent-registry" onclick="navTo('agent-registry')">Agent Registry</button>
         <button class="sb-item" id="nav-network-assets" onclick="navTo('network-assets')">&#127760; Network Inventory</button>
         <button class="sb-item" id="nav-inventory" onclick="navTo('inventory')">&#129302; AI Asset Inventory</button>
         <button class="sb-item" id="nav-spend" onclick="navTo('spend')">&#128176; AI Spend</button>
@@ -9148,6 +9271,25 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
   <p style="font-size:12px;color:#6B7280">Running counts reflect stored last reports, including stale entries, not real-time activity. Row freshness uses server time: reports older than 900 seconds show Unknown (stale); missing, invalid, or future report times show Unknown.</p>
   {governance_audit_html}
    </div>
+
+    <div class="page" id="page-agent-registry" data-can-edit="{1 if current_user_role in ('admin', 'customer_admin', 'super_admin') else 0}">
+      <div class="sec-hdr">Agent Identity Registry</div>
+      <p>Based on reported observations only; coverage is incomplete. MCP observations older than 24 hours require review. Approval does not verify identity or security posture.</p>
+      <p id="agent-registry-status" role="status">Select this page to load the registry.</p>
+      <div style="overflow-x:auto"><table class="dev-table"><thead><tr><th>Identity</th><th>Type / version</th><th>Endpoint</th><th>Observation</th><th>Owner</th><th>Purpose</th><th>Approval</th><th>Last seen</th><th>Action</th></tr></thead><tbody id="agent-registry-rows"></tbody></table></div>
+      <button type="button" id="agent-registry-prev" onclick="loadAgentRegistry(Math.max(0, agentRegistryOffset-100))">Previous</button>
+      <button type="button" id="agent-registry-next" onclick="loadAgentRegistry(agentRegistryNext)">Next</button>
+      <div id="agent-registry-audit-controls" hidden style="margin-top:20px">
+        <div class="sec-hdr">Audit and Legal Hold</div>
+        <p>Choose a client organization before managing its audit history or legal hold.</p>
+        <button type="button" onclick="loadAgentRegistryAudit(0)">View audit history</button>
+        <button type="button" onclick="setAgentRegistryHold(true)">Place legal hold</button>
+        <button type="button" onclick="setAgentRegistryHold(false)">Release legal hold</button>
+        <p id="agent-registry-audit-status" role="status"></p>
+        <ol id="agent-registry-audit-events"></ol>
+        <button type="button" id="agent-registry-audit-next" onclick="loadAgentRegistryAudit(agentRegistryAuditNext)" disabled>Next audit page</button>
+      </div>
+    </div>
 
     <div class="page" id="page-etmf">
     <div id="etmf-section" style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:8px">
@@ -10301,6 +10443,114 @@ function toggleSbSection(id) {{
   }}
 }}
 
+let agentRegistryOffset = 0;
+let agentRegistryNext = null;
+let agentRegistryRequest = 0;
+const agentRegistryCanEdit = document.getElementById('page-agent-registry').dataset.canEdit === '1';
+document.getElementById('agent-registry-audit-controls').hidden = !agentRegistryCanEdit;
+let agentRegistryAuditNext = null;
+let agentRegistryAuditRequest = 0;
+let agentRegistryHoldBusy = false;
+function agentRegistryUrl(path) {{
+  const url = new URL(path, window.location.origin);
+  const org = new URL(window.location.href).searchParams.get('client_org');
+  if (org !== null) url.searchParams.set('client_org', org);
+  return url;
+}}
+async function loadAgentRegistry(offset) {{
+  const requestId = ++agentRegistryRequest;
+  const status = document.getElementById('agent-registry-status');
+  const rows = document.getElementById('agent-registry-rows');
+  status.textContent = 'Loading registry...';
+  try {{
+    const url = agentRegistryUrl('/api/fleet/agent-registry');
+    url.searchParams.set('limit', '100'); url.searchParams.set('offset', String(offset));
+    const response = await fetch(url);
+    if (!response.ok) throw new Error('Registry unavailable');
+    const result = await response.json();
+    if (!Array.isArray(result.items)) throw new Error('Invalid registry response');
+    if (requestId !== agentRegistryRequest) return;
+    rows.replaceChildren(); agentRegistryOffset = offset; agentRegistryNext = result.next_offset;
+    for (const item of result.items) {{
+      const tr = document.createElement('tr');
+      const mcpAuth = item.record_kind === 'mcp_server' ? ' / auth: ' + (item.mcp_servers?.[0]?.auth_status || 'unknown') : '';
+      const location = item.endpoint_location || {{}};
+      const tools = item.mcp_servers?.[0]?.tools;
+      const observation = item.record_kind === 'mcp_server'
+        ? ['host: ' + (location.host || 'unknown'), 'port: ' + (location.port ?? 'unknown'),
+           'tools: ' + (Array.isArray(tools) ? tools.join(', ') : 'unknown')].join(' | ')
+        : ['source: ' + (location.source || 'unknown'), 'path: ' + (location.install_path || 'unknown')].join(' | ');
+      const values = [item.agent_name, [item.record_kind, 'reported category: ' + item.agent_type,
+        item.agent_version || 'version unknown'].join(' / ') + mcpAuth,
+        location.hostname || item.device_id, observation, item.owner || 'Unassigned',
+        item.purpose || 'Not specified', item.approval_status + (item.observation_stale ? ' (stale observation)' : ''), item.last_seen ? new Date(item.last_seen*1000).toISOString() : 'Unknown'];
+      for (const value of values) {{ const td = document.createElement('td'); td.textContent = String(value ?? 'Unknown'); tr.appendChild(td); }}
+      const actions = document.createElement('td');
+      if (agentRegistryCanEdit && !item.observation_stale) {{
+        const button = document.createElement('button'); button.type = 'button'; button.textContent = 'Review';
+        button.addEventListener('click', () => reviewAgentIdentity(item)); actions.appendChild(button);
+      }}
+      tr.appendChild(actions); rows.appendChild(tr);
+    }}
+    status.textContent = result.items.length ? 'Showing reported observations; some agents may be missing.' : 'No current records. This does not prove there are no agents.';
+    document.getElementById('agent-registry-prev').disabled = offset === 0;
+    document.getElementById('agent-registry-next').disabled = result.next_offset === null;
+  }} catch (_) {{ if (requestId === agentRegistryRequest) {{ rows.replaceChildren(); status.textContent = 'Registry unavailable. Results are not shown.'; }} }}
+}}
+async function reviewAgentIdentity(item) {{
+  const owner = prompt('Owner', item.owner || ''); if (owner === null) return;
+  const purpose = prompt('Business purpose', item.purpose || ''); if (purpose === null) return;
+  const approval = prompt('Status: unapproved, under_review, or approved', item.approval_status); if (approval === null) return;
+  if (!['unapproved', 'under_review', 'approved'].includes(approval)) {{ alert('Invalid status'); return; }}
+  try {{
+    const response = await fetch(agentRegistryUrl('/api/fleet/agent-registry/' + encodeURIComponent(item.id)), {{
+      method: 'POST', headers: {{'Content-Type': 'application/json'}},
+      body: JSON.stringify({{owner: owner, purpose: purpose, approval_status: approval, observation_revision: item.observation_revision}})
+    }});
+    if (!response.ok) throw new Error('Update failed');
+    await loadAgentRegistry(agentRegistryOffset);
+  }} catch (_) {{ alert('Registry update failed. No changes are confirmed.'); }}
+}}
+async function loadAgentRegistryAudit(offset) {{
+  if (agentRegistryHoldBusy) return;
+  const requestId = ++agentRegistryAuditRequest;
+  const status = document.getElementById('agent-registry-audit-status');
+  status.textContent = 'Loading audit history; legal-hold state unknown.';
+  try {{
+    const url = agentRegistryUrl('/api/fleet/agent-registry/audit');
+    url.searchParams.set('limit', '100'); url.searchParams.set('offset', String(offset));
+    const response = await fetch(url);
+    if (!response.ok) throw new Error('Audit unavailable');
+    const result = await response.json();
+    if (!Array.isArray(result.events)) throw new Error('Invalid audit response');
+    if (requestId !== agentRegistryAuditRequest) return;
+    const list = document.getElementById('agent-registry-audit-events'); list.replaceChildren();
+    for (const event of result.events) {{
+      const li = document.createElement('li');
+      li.textContent = [event.changed_at, event.device_id, event.identity_key, event.field_name,
+        event.old_value, event.new_value, event.changed_by].join(' | ');
+      list.appendChild(li);
+    }}
+    agentRegistryAuditNext = result.next_offset;
+    document.getElementById('agent-registry-audit-next').disabled = result.next_offset === null;
+    status.textContent = 'Legal hold: ' + (result.hold_active ? 'active' : 'not active');
+  }} catch (_) {{ if (requestId === agentRegistryAuditRequest) status.textContent = 'Audit unavailable; legal-hold state unknown.'; }}
+}}
+async function setAgentRegistryHold(enabled) {{
+  if (agentRegistryHoldBusy) return;
+  if (!confirm(enabled ? 'Place a legal hold on this organization registry audit?' : 'Release this organization legal hold? Expired records may be deleted.')) return;
+  agentRegistryHoldBusy = true;
+  agentRegistryAuditRequest++;
+  document.getElementById('agent-registry-audit-status').textContent = 'Updating legal hold; state unknown.';
+  try {{
+    const response = await fetch(agentRegistryUrl('/api/fleet/agent-registry/audit-hold'), {{
+      method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{enabled: enabled}})
+    }});
+    if (!response.ok) throw new Error('Hold update failed');
+    agentRegistryHoldBusy = false;
+    await loadAgentRegistryAudit(0);
+  }} catch (_) {{ agentRegistryHoldBusy = false; document.getElementById('agent-registry-audit-status').textContent = 'Hold update failed; legal-hold state unknown.'; }}
+}}
 function navTo(page) {{
   document.querySelectorAll('.page').forEach(function(n) {{ n.classList.remove('active'); }});
   document.querySelectorAll('.sb-item').forEach(function(n) {{ n.classList.remove('sb-active'); }});
@@ -10323,6 +10573,7 @@ function navTo(page) {{
   if (page === 'users') {{ loadUsers(); loadCustomerInfo(); }}
   if (page === 'alerts') {{ loadActiveIssues(); loadAlertEvents(); }}
    if (page === 'network-assets') {{ loadNetworkAssetScans(); }}
+   if (page === 'agent-registry') {{ loadAgentRegistry(0); }}
    if (page === 'spend') {{ loadSpend(); }}
     if (page === 'ai-optimization') {{ loadAIOptimization(); }}
     if (page === 'protected-files') {{ loadProtectedPaths(); loadAccessEvents(); loadPFAuditLog(); loadPFChainStatus(); }}
@@ -10345,6 +10596,10 @@ function navTo(page) {{
     }}
   }}
 }}
+setInterval(function() {{
+  const registry = document.getElementById('page-agent-registry');
+  if (!document.hidden && registry?.classList.contains('active')) loadAgentRegistry(agentRegistryOffset);
+}}, 30000);
 setInterval(function() {{
   const alertsPage = document.getElementById('page-alerts');
   if (document.hidden || !alertsPage?.classList.contains('active')) return;
@@ -14592,6 +14847,8 @@ def main():
         except Exception as _re:
             log.error('client org report scheduler error: %s', _re)
 
+    audit_prune_days = {}
+
     def _schedule_ticker():
         import time as _t
         while True:
@@ -14602,6 +14859,11 @@ def main():
                 for cid in cids:
                     try:
                         _st = _get_store(cid)
+                        _st.expire_stale_mcp_approvals()
+                        today = datetime.now(timezone.utc).date()
+                        if audit_prune_days.get(cid) != today:
+                            _st.prune_agent_registry_audit()
+                            audit_prune_days[cid] = today
                         for sched in _st.get_due_schedules():
                             device_id = sched.get('device_id', 'all')
                             if device_id == 'all':
