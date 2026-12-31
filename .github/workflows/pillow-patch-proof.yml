@@ -141,6 +141,62 @@ jobs:
               python -m pip check
             '
 
+  macos-consumer-test:
+    name: Proof only - macOS separate runner
+    needs: proof
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: pillow-unapproved-proof-macos-15
+          path: ${{ runner.temp }}/pillow-macos-proof
+      - name: Verify wheel and test in an isolated Python environment
+        env:
+          PROOF_DIR: ${{ runner.temp }}/pillow-macos-proof
+          PYTHONNOUSERSITE: '1'
+          PIP_CONFIG_FILE: /dev/null
+          PIP_INDEX_URL: https://pypi.org/simple
+        run: |
+          unset PYTHONPATH PYTHONHOME DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH PIP_EXTRA_INDEX_URL PIP_FIND_LINKS
+          mkdir "$RUNNER_TEMP/pillow-macos-home"
+          export HOME="$RUNNER_TEMP/pillow-macos-home"
+          python -c "import hashlib,json,os,pathlib; p=pathlib.Path(os.environ['PROOF_DIR']); wheels=list(p.glob('pillow-*.whl')); assert len(wheels)==1; c=json.loads((p/'completion.json').read_text()); assert c['approved'] is False and c['status']=='proof_complete_unapproved'; assert hashlib.sha256(wheels[0].read_bytes()).hexdigest()==c['wheel_sha256']"
+          python -m venv "$RUNNER_TEMP/pillow-macos-venv"
+          PYTHON="$RUNNER_TEMP/pillow-macos-venv/bin/python"
+          "$PYTHON" -m pip install --no-deps "$PROOF_DIR"/pillow-*.whl
+          "$PYTHON" -m pip install fpdf2==2.8.8
+          "$PYTHON" - <<'PY'
+          import pathlib
+          import subprocess
+          import PIL
+
+          package = pathlib.Path(PIL.__file__).parent
+          binaries = [path for path in package.rglob('*') if path.suffix in ('.so', '.dylib')]
+          if not binaries:
+              raise RuntimeError('Pillow native binaries not found')
+          for binary in binaries:
+              ids = subprocess.check_output(['otool', '-D', str(binary)], text=True).splitlines()[1:] if binary.suffix == '.dylib' else []
+              lines = subprocess.check_output(['otool', '-L', str(binary)], text=True).splitlines()[1:]
+              for line in lines:
+                  dependency = line.strip().split(' ', 1)[0]
+                  if dependency in ids:
+                      continue
+                  if dependency.startswith('/') and not dependency.startswith(('/usr/lib/', '/System/Library/')):
+                      raise RuntimeError(f'Unexpected absolute dependency: {binary}: {dependency}')
+          PY
+          "$PYTHON" -c "from scripts.pillow_patch_proof import SMOKE; exec(SMOKE)"
+          "$PYTHON" -c "from scripts.pillow_patch_proof import REGRESSION; exec(REGRESSION)" divide
+          "$PYTHON" -c "from scripts.pillow_patch_proof import REGRESSION; exec(REGRESSION)" modulo
+          "$PYTHON" -m pip check
+
   windows-clean-test:
     name: Proof only - Windows clean runner
     needs: proof
