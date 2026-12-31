@@ -43,6 +43,15 @@ jobs:
         shell: pwsh
         run: |
           vcpkg install zlib:x64-windows libjpeg-turbo:x64-windows
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install failed: $LASTEXITCODE" }
+          $prefix = 'C:\vcpkg\installed\x64-windows'
+          foreach ($file in @('include\zlib.h', 'include\jpeglib.h', 'lib\libz.lib')) {
+            if (-not (Test-Path (Join-Path $prefix $file) -PathType Leaf)) {
+              throw "Missing expected vcpkg dependency: $file"
+            }
+          }
+          # Pillow searches for zlib.lib, while vcpkg's zlib 1.4 supplies libz.lib.
+          Copy-Item (Join-Path $prefix 'lib\libz.lib') (Join-Path $prefix 'lib\zlib.lib')
           echo "INCLUDE=C:\vcpkg\installed\x64-windows\include" >> $env:GITHUB_ENV
           echo "LIB=C:\vcpkg\installed\x64-windows\lib" >> $env:GITHUB_ENV
       - name: Run non-deploying proof
