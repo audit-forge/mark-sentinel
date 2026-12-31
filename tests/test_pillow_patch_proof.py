@@ -151,6 +151,9 @@ class ImageMath:
 
                 repairs = [args for args in calls if 'repair' in args]
                 self.assertEqual(len(repairs), 0 if scenario == 'invalid_dll_dir' else 2)
+                for directory in ('raw-first', 'raw-second'):
+                    with zipfile.ZipFile(evidence / directory / name) as archive:
+                        self.assertEqual(archive.read('payload'), b'raw')
                 if scenario != 'success':
                     self.assertFalse((evidence / 'completion.json').exists())
                     continue

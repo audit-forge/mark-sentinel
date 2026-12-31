@@ -231,6 +231,10 @@ def main():
             'other_archive_difference': not raw_identical and not raw_differences,
         }, indent=2) + '\n', encoding='utf-8')
         if os.name == 'nt':
+            for raw, name in ((wheel, 'raw-first'), (second_wheel, 'raw-second')):
+                destination = evidence / name
+                destination.mkdir()
+                shutil.copyfile(raw, destination / raw.name)
             dll_dir = Path(env.get('PILLOW_PROOF_DLL_DIR', ''))
             if not dll_dir.is_absolute() or not dll_dir.is_dir():
                 raise RuntimeError('PILLOW_PROOF_DLL_DIR must identify the Windows release DLL directory')
