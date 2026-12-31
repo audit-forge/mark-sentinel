@@ -75,17 +75,21 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          architecture: x64
-      - name: Install Linux build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libjpeg-dev zlib1g-dev libtiff-dev libwebp-dev
-      - name: Run non-deploying proof
+      - name: Run non-deploying proof in Linux release base
         env:
-          PILLOW_PROOF_EVIDENCE_DIR: ${{ runner.temp }}/pillow-proof-${{ github.run_id }}-${{ github.run_attempt }}-ubuntu-24.04
-          PILLOW_PROOF_ENFORCE_TARGETS: '1'
-        run: python scripts/pillow_patch_proof.py
+          PROOF_NAME: pillow-proof-${{ github.run_id }}-${{ github.run_attempt }}-ubuntu-24.04
+        run: |
+          IMAGE=python:3.12.4-slim@sha256:a3e58f9399353be051735f09be0316bfdeab571a5c6a24fd78b92df85bcb2d85
+          docker pull --platform linux/amd64 "$IMAGE"
+          docker image inspect "$IMAGE" --format '{{.Id}} {{json .RepoDigests}}'
+          docker run --rm --platform linux/amd64 \
+            -v "$GITHUB_WORKSPACE:/repo:ro" -v "$RUNNER_TEMP:/evidence" -w /repo \
+            -e PILLOW_PROOF_EVIDENCE_DIR="/evidence/$PROOF_NAME" -e PILLOW_PROOF_ENFORCE_TARGETS=1 \
+            "$IMAGE" sh -eu -c '
+              apt-get update
+              apt-get install -y --no-install-recommends build-essential patchelf libjpeg-dev zlib1g-dev libtiff-dev libwebp-dev
+              python scripts/pillow_patch_proof.py
+            '
       - name: Upload unsigned proof evidence (not a release)
         if: always()
         uses: actions/upload-artifact@v4
@@ -113,11 +117,12 @@ jobs:
           PROOF_DIR: ${{ runner.temp }}/pillow-linux-proof
         run: |
           python3 -c "import hashlib,json,os,pathlib; p=pathlib.Path(os.environ['PROOF_DIR']); wheels=list(p.glob('pillow-*.whl')); assert len(wheels)==1; c=json.loads((p/'completion.json').read_text()); assert c['approved'] is False and c['status']=='proof_complete_unapproved'; assert hashlib.sha256(wheels[0].read_bytes()).hexdigest()==c['wheel_sha256']"
-          docker pull --platform linux/amd64 python:3.12.4-slim
-          docker image inspect python:3.12.4-slim --format '{{.Id}} {{json .RepoDigests}}'
+          IMAGE=python:3.12.4-slim@sha256:a3e58f9399353be051735f09be0316bfdeab571a5c6a24fd78b92df85bcb2d85
+          docker pull --platform linux/amd64 "$IMAGE"
+          docker image inspect "$IMAGE" --format '{{.Id}} {{json .RepoDigests}}'
           docker run --rm --platform linux/amd64 \
             -v "$PROOF_DIR:/proof:ro" -v "$GITHUB_WORKSPACE:/repo:ro" \
-            -w /repo python:3.12.4-slim sh -eu -c '
+            -w /repo "$IMAGE" sh -eu -c '
               set -- /proof/pillow-*.whl
               test "$#" -eq 1
               test -f "$1"

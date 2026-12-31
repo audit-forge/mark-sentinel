@@ -156,6 +156,7 @@ def main():
     (evidence / "STATUS.txt").write_text(
         "PROOF ONLY: Pillow is UNAPPROVED, including if pip-audit skips it.\n"
         "Audit success is not a clean bill of health. No deployment is authorized.\n"
+        "Python audit and SBOM do not cover bundled native libraries.\n"
         "These artifacts are NOT signed release artifacts.\n"
         "Run only on a disposable runner: build tools execute code and have network access.\n"
         f"Source commit: {COMMIT}\nExpected source SHA-256: {SOURCE_SHA256}\n",
@@ -205,6 +206,10 @@ def main():
             run([sys.executable, "-m", "pip", "install", "pybind11", "setuptools>=77",
                  "delvewheel==1.13.4"], env)
             wheel_cmd.append("--no-build-isolation")
+        elif platform.system() == 'Linux':
+            if not shutil.which('patchelf', path=env.get('PATH', os.defpath)):
+                raise RuntimeError('Linux wheel repair requires the native patchelf executable on PATH')
+            run([sys.executable, '-m', 'pip', 'install', 'auditwheel==6.8.2'], env)
         wheel_cmd.append(archive)
         run(wheel_cmd, env)
         wheels = list(wheelhouse.glob("*.whl"))
@@ -247,6 +252,19 @@ def main():
             second_wheel = root / 'repaired-rebuild' / second_wheel.name
             if not wheel.is_file() or not second_wheel.is_file():
                 raise RuntimeError('Wheel repair did not produce the expected wheels')
+        elif platform.system() == 'Linux':
+            repaired = []
+            for raw, name in ((wheel, 'repaired'), (second_wheel, 'repaired-rebuild')):
+                destination = root / name
+                destination.mkdir()
+                run([sys.executable, '-m', 'auditwheel', 'repair', '-w', destination, raw], env)
+                outputs = list(destination.glob('*.whl'))
+                if len(outputs) != 1 or not outputs[0].name.lower().startswith('pillow-'):
+                    raise RuntimeError('Wheel repair must produce exactly one Pillow wheel per output')
+                repaired.append(outputs[0])
+            if repaired[0].name != repaired[1].name:
+                raise RuntimeError('Repaired wheel names differ')
+            wheel, second_wheel = repaired
         (evidence / "wheel-sha256.txt").write_text(f"{sha256(wheel)}  {wheel.name}\n", encoding="utf-8")
         shutil.copyfile(wheel, evidence / wheel.name)
         identical = sha256(wheel) == sha256(second_wheel)

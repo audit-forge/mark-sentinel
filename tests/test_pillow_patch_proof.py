@@ -173,6 +173,94 @@ class ImageMath:
                 self.assertEqual(len(installs), 1)
                 self.assertEqual(installs[0][-1].parent.name, 'repaired')
 
+    def test_linux_repaired_wheel_flow(self):
+        scenarios = ('success', 'missing_patchelf', 'missing_output', 'multiple_outputs',
+                     'wrong_output', 'different_names', 'different_contents', 'audit_failure')
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temp:
+                evidence = Path(temp) / 'evidence'
+                raw_name = 'pillow-test-linux_x86_64.whl'
+                repaired_name = 'pillow-test-manylinux_x86_64.whl'
+                calls = []
+
+                def write_wheel(path, payload):
+                    with zipfile.ZipFile(path, 'w') as archive:
+                        archive.writestr('payload', payload)
+
+                def fake_run(args, env, **kwargs):
+                    calls.append(args)
+                    if 'wheel' in args and '--wheel-dir' in args:
+                        write_wheel(Path(args[args.index('--wheel-dir') + 1]) / raw_name, 'raw')
+                    elif 'auditwheel' in args:
+                        destination = Path(args[args.index('-w') + 1])
+                        second = destination.name == 'repaired-rebuild'
+                        if scenario == 'missing_output' and second:
+                            return
+                        name = repaired_name
+                        if scenario == 'different_names' and second:
+                            name = 'pillow-test-other.whl'
+                        if scenario == 'wrong_output' and second:
+                            name = 'other-test.whl'
+                        payload = 'different' if scenario == 'different_contents' and second else 'repaired'
+                        write_wheel(destination / name, payload)
+                        if scenario == 'multiple_outputs' and second:
+                            write_wheel(destination / 'pillow-extra.whl', payload)
+                    elif 'cyclonedx_py' in args:
+                        Path(args[args.index('--output-file') + 1]).write_text('{}')
+
+                linux_os = Mock(wraps=os)
+                linux_os.name = 'posix'
+                linux_os.environ = dict(os.environ, PILLOW_PROOF_EVIDENCE_DIR=str(evidence))
+                linux_os.environ.pop('PILLOW_PROOF_ENFORCE_TARGETS', None)
+                audit_error = RuntimeError('audit failed') if scenario == 'audit_failure' else None
+                with patch.object(proof, 'os', linux_os), \
+                     patch.object(proof.platform, 'system', return_value='Linux'), \
+                     patch.object(proof.shutil, 'which', return_value=None if scenario == 'missing_patchelf'
+                                  else '/usr/bin/patchelf'), \
+                     patch.object(proof.urllib.request, 'urlopen', return_value=io.BytesIO(b'source')), \
+                     patch.object(proof, 'verify_source'), \
+                     patch.object(proof, 'run', side_effect=fake_run), \
+                     patch.object(proof, 'audit', return_value='audited', side_effect=audit_error) as audit:
+                    if scenario == 'success':
+                        proof.main()
+                    else:
+                        messages = {'missing_patchelf': 'patchelf', 'missing_output': 'exactly one',
+                                    'multiple_outputs': 'exactly one', 'wrong_output': 'exactly one',
+                                    'different_names': 'names differ', 'different_contents': 'rebuild differs',
+                                    'audit_failure': 'audit failed'}
+                        with self.assertRaisesRegex(RuntimeError, messages[scenario]):
+                            proof.main()
+
+                if scenario == 'missing_patchelf':
+                    self.assertFalse(calls)
+                else:
+                    self.assertIn([sys.executable, '-m', 'pip', 'install', 'auditwheel==6.8.2'], calls)
+                    repairs = [args for args in calls if 'auditwheel' in args]
+                    self.assertEqual(len(repairs), 2)
+                    self.assertEqual([args[:4] for args in repairs],
+                                     [[sys.executable, '-m', 'auditwheel', 'repair']] * 2)
+                    self.assertEqual([args[args.index('-w') + 1].name for args in repairs],
+                                     ['repaired', 'repaired-rebuild'])
+                    self.assertEqual([args[-1].parent.name for args in repairs], ['wheels', 'wheels-rebuild'])
+                if scenario != 'success':
+                    self.assertFalse((evidence / 'completion.json').exists())
+                    if scenario == 'different_contents':
+                        audit.assert_called_once()
+                    continue
+                installed = [args[-1] for args in calls if 'install' in args and '--no-deps' in args]
+                self.assertEqual(len(installed), 1)
+                self.assertEqual(installed[0].name, repaired_name)
+                self.assertEqual(installed[0].parent.name, 'repaired')
+                with zipfile.ZipFile(evidence / repaired_name) as archive:
+                    self.assertEqual(archive.read('payload'), b'repaired')
+                digest = hashlib.sha256((evidence / repaired_name).read_bytes()).hexdigest()
+                self.assertEqual((evidence / 'wheel-sha256.txt').read_text(), f'{digest}  {repaired_name}\n')
+                self.assertEqual(json.loads((evidence / 'completion.json').read_text())['wheel_sha256'], digest)
+                self.assertIn('MATCH', (evidence / 'reproducibility.txt').read_text())
+                self.assertTrue(any(args[1:3] == ['-c', proof.SMOKE] for args in calls))
+                self.assertEqual([args[-1] for args in calls if proof.REGRESSION in args], ['divide', 'modulo'])
+                audit.assert_called_once()
+
     def test_audit_preserves_skip_and_nonzero_status(self):
         for code in (0, 1):
             with self.subTest(code=code), tempfile.TemporaryDirectory() as temp:
