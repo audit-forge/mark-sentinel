@@ -85,7 +85,7 @@ def build_environment(source):
                "TEMP", "TMP", "TMPDIR", "PATHEXT", "COMSPEC", "PROGRAMFILES",
                "PROGRAMFILES(X86)", "PROGRAMDATA", "SDKROOT", "DEVELOPER_DIR",
                "LANG", "LC_ALL", "LD_LIBRARY_PATH", "PROCESSOR_ARCHITECTURE",
-               "INCLUDE", "LIB", "LIBPATH"}
+               "INCLUDE", "LIB", "LIBPATH", "CL"}
     env = {k: v for k, v in source.items() if k.upper() in allowed}
     env.update(PIP_CONFIG_FILE=os.devnull, PIP_INDEX_URL="https://pypi.org/simple",
                PIP_DISABLE_PIP_VERSION_CHECK="1", PYTHONNOUSERSITE="1", SOURCE_DATE_EPOCH="1795746231")
