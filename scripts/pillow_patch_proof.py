@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+import zipfile
 
 COMMIT = "f1d7ae17507a9131ee5f7599dd045a6ef4d40e08"
 SOURCE_SHA256 = "df52016021bf423b62e56a09d5feb303d3ff429c320df4b2dbe7dff6bff25e05"
@@ -44,6 +45,13 @@ if __version__ != "13.1.0.dev0" or version("Pillow") != "13.1.0.dev0":
 image = BytesIO()
 Image.new("RGB", (2, 2), "red").save(image, format="PNG")
 image.seek(0)
+jpeg = BytesIO()
+Image.new("RGB", (2, 2), "red").save(jpeg, format="JPEG")
+jpeg.seek(0)
+with Image.open(jpeg) as decoded:
+    decoded.load()
+    if decoded.size != (2, 2):
+        raise AssertionError("invalid JPEG dimensions")
 pdf = FPDF()
 pdf.add_page()
 pdf.set_font("helvetica", size=12)
@@ -75,6 +83,18 @@ def create_evidence(path):
     return path
 
 
+def compare_wheel_contents(first, second):
+    """Identify changed wheel members without treating metadata differences as success."""
+    def entries(path):
+        with zipfile.ZipFile(path) as archive:
+            return {item.filename: (hashlib.sha256(archive.read(item)).hexdigest(),
+                                    item.date_time, item.external_attr)
+                    for item in archive.infolist()}
+
+    left, right = entries(first), entries(second)
+    return sorted(name for name in left.keys() | right.keys() if left.get(name) != right.get(name))
+
+
 def run(args, env, **kwargs):
     return subprocess.run([str(arg) for arg in args], env=env, check=True, **kwargs)
 
@@ -85,7 +105,7 @@ def build_environment(source):
                "TEMP", "TMP", "TMPDIR", "PATHEXT", "COMSPEC", "PROGRAMFILES",
                "PROGRAMFILES(X86)", "PROGRAMDATA", "SDKROOT", "DEVELOPER_DIR",
                "LANG", "LC_ALL", "LD_LIBRARY_PATH", "PROCESSOR_ARCHITECTURE",
-               "INCLUDE", "LIB", "LIBPATH", "CL"}
+               "INCLUDE", "LIB", "LIBPATH", "CL", "PILLOW_PROOF_DLL_DIR"}
     env = {k: v for k, v in source.items() if k.upper() in allowed}
     env.update(PIP_CONFIG_FILE=os.devnull, PIP_INDEX_URL="https://pypi.org/simple",
                PIP_DISABLE_PIP_VERSION_CHECK="1", PYTHONNOUSERSITE="1", SOURCE_DATE_EPOCH="1795746231")
@@ -182,7 +202,8 @@ def main():
         wheel_cmd = [sys.executable, "-m", "pip", "wheel", "--no-cache-dir", "--no-deps",
                      "--wheel-dir", wheelhouse]
         if os.name == 'nt':
-            run([sys.executable, "-m", "pip", "install", "pybind11", "setuptools>=77"], env)
+            run([sys.executable, "-m", "pip", "install", "pybind11", "setuptools>=77",
+                 "delvewheel==1.13.4"], env)
             wheel_cmd.append("--no-build-isolation")
         wheel_cmd.append(archive)
         run(wheel_cmd, env)
@@ -190,8 +211,6 @@ def main():
         if len(wheels) != 1 or not wheels[0].name.lower().startswith("pillow-"):
             raise RuntimeError("Expected exactly one Pillow wheel")
         wheel = wheels[0]
-        (evidence / "wheel-sha256.txt").write_text(f"{sha256(wheel)}  {wheel.name}\n", encoding="utf-8")
-        shutil.copyfile(wheel, evidence / wheel.name)
         second_wheelhouse = root / "wheels-rebuild"
         second_wheelhouse.mkdir()
         rebuild_cmd = [sys.executable, "-m", "pip", "wheel", "--no-cache-dir", "--no-deps",
@@ -203,9 +222,37 @@ def main():
         second_wheels = list(second_wheelhouse.glob("*.whl"))
         if len(second_wheels) != 1 or second_wheels[0].name != wheel.name:
             raise RuntimeError("Rebuild did not produce the same wheel name")
-        identical = sha256(wheel) == sha256(second_wheels[0])
+        second_wheel = second_wheels[0]
+        raw_identical = sha256(wheel) == sha256(second_wheel)
+        raw_differences = compare_wheel_contents(wheel, second_wheel)
+        (evidence / 'raw-wheel-differences.json').write_text(json.dumps({
+            'first_sha256': sha256(wheel), 'second_sha256': sha256(second_wheel),
+            'changed_members': raw_differences,
+            'other_archive_difference': not raw_identical and not raw_differences,
+        }, indent=2) + '\n', encoding='utf-8')
+        if os.name == 'nt':
+            dll_dir = Path(env.get('PILLOW_PROOF_DLL_DIR', ''))
+            if not dll_dir.is_absolute() or not dll_dir.is_dir():
+                raise RuntimeError('PILLOW_PROOF_DLL_DIR must identify the Windows release DLL directory')
+            for raw, name in ((wheel, 'repaired'), (second_wheel, 'repaired-rebuild')):
+                destination = root / name
+                destination.mkdir()
+                run([sys.executable, '-m', 'delvewheel', 'repair', '--add-path', dll_dir,
+                     '--wheel-dir', destination, raw], env)
+            wheel = root / 'repaired' / wheel.name
+            second_wheel = root / 'repaired-rebuild' / second_wheel.name
+            if not wheel.is_file() or not second_wheel.is_file():
+                raise RuntimeError('Wheel repair did not produce the expected wheels')
+        (evidence / "wheel-sha256.txt").write_text(f"{sha256(wheel)}  {wheel.name}\n", encoding="utf-8")
+        shutil.copyfile(wheel, evidence / wheel.name)
+        identical = sha256(wheel) == sha256(second_wheel)
+        differences = compare_wheel_contents(wheel, second_wheel)
+        (evidence / 'wheel-differences.json').write_text(
+            json.dumps({'changed_members': differences,
+                        'other_archive_difference': not identical and not differences}, indent=2) + '\n',
+            encoding='utf-8')
         (evidence / "reproducibility.txt").write_text(
-            f"First: {sha256(wheel)}\nSecond: {sha256(second_wheels[0])}\n"
+            f"First: {sha256(wheel)}\nSecond: {sha256(second_wheel)}\n"
             f"Same-host rebuild: {'MATCH' if identical else 'DIFFER'}\n"
             "Build dependencies and system libraries are not fully pinned.\n", encoding="utf-8")
         environment = root / "venv"

@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+import zipfile
+from unittest.mock import Mock, patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "pillow_patch_proof.py"
 spec = importlib.util.spec_from_file_location("pillow_patch_proof", SCRIPT)
@@ -89,6 +91,82 @@ class ImageMath:
                 proof.verify_source(source, "0" * 64)
             with self.assertRaises(ValueError):
                 proof.verify_source(source, expected[:-1])
+
+    def test_wheel_comparison_reports_changed_added_and_removed_members(self):
+        with tempfile.TemporaryDirectory() as temp:
+            first, second = Path(temp) / 'first.whl', Path(temp) / 'second.whl'
+            with zipfile.ZipFile(first, 'w') as archive:
+                archive.writestr('same', b'same')
+                archive.writestr('changed', b'old')
+                archive.writestr('removed', b'old')
+            with zipfile.ZipFile(second, 'w') as archive:
+                archive.writestr('same', b'same')
+                archive.writestr('changed', b'new')
+                archive.writestr('added', b'new')
+            self.assertEqual(proof.compare_wheel_contents(first, second),
+                             ['added', 'changed', 'removed'])
+
+    def test_windows_repaired_wheel_flow(self):
+        for scenario in ('success', 'invalid_dll_dir', 'missing_repaired_wheel'):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                evidence = root / 'evidence'
+                dll_dir = root / 'dlls'
+                dll_dir.mkdir()
+                name = 'pillow-test.whl'
+                calls = []
+
+                def fake_run(args, env, **kwargs):
+                    calls.append(args)
+                    if 'wheel' in args and '--wheel-dir' in args:
+                        destination = Path(args[args.index('--wheel-dir') + 1]) / name
+                        with zipfile.ZipFile(destination, 'w') as archive:
+                            archive.writestr('payload', 'raw')
+                    elif 'repair' in args:
+                        destination = Path(args[args.index('--wheel-dir') + 1]) / name
+                        if scenario != 'missing_repaired_wheel' or destination.parent.name == 'repaired':
+                            with zipfile.ZipFile(destination, 'w') as archive:
+                                archive.writestr('payload', 'repaired')
+                    elif 'cyclonedx_py' in args:
+                        Path(args[args.index('--output-file') + 1]).write_text('{}')
+
+                windows_os = Mock(wraps=os)
+                windows_os.name = 'nt'
+                windows_os.environ = dict(os.environ, PILLOW_PROOF_EVIDENCE_DIR=str(evidence),
+                                          PILLOW_PROOF_DLL_DIR=str(dll_dir if scenario != 'invalid_dll_dir'
+                                                                   else root / 'missing'))
+                windows_os.environ.pop('PILLOW_PROOF_ENFORCE_TARGETS', None)
+                with patch.object(proof, 'os', windows_os), \
+                     patch.object(proof.urllib.request, 'urlopen', return_value=io.BytesIO(b'source')), \
+                     patch.object(proof, 'verify_source'), \
+                     patch.object(proof, 'run', side_effect=fake_run), \
+                     patch.object(proof, 'audit', return_value='audited'):
+                    if scenario == 'success':
+                        proof.main()
+                    else:
+                        message = ('PILLOW_PROOF_DLL_DIR' if scenario == 'invalid_dll_dir'
+                                   else 'Wheel repair did not produce')
+                        with self.assertRaisesRegex(RuntimeError, message):
+                            proof.main()
+
+                repairs = [args for args in calls if 'repair' in args]
+                self.assertEqual(len(repairs), 0 if scenario == 'invalid_dll_dir' else 2)
+                if scenario != 'success':
+                    self.assertFalse((evidence / 'completion.json').exists())
+                    continue
+                self.assertEqual([args[args.index('--add-path') + 1] for args in repairs],
+                                 [dll_dir, dll_dir])
+                self.assertEqual([args[-1].parent.name for args in repairs], ['wheels', 'wheels-rebuild'])
+                with zipfile.ZipFile(evidence / name) as archive:
+                    self.assertEqual(archive.read('payload'), b'repaired')
+                digest = hashlib.sha256((evidence / name).read_bytes()).hexdigest()
+                self.assertEqual((evidence / 'wheel-sha256.txt').read_text(), f'{digest}  {name}\n')
+                self.assertEqual(json.loads((evidence / 'completion.json').read_text())['wheel_sha256'], digest)
+                self.assertEqual(json.loads((evidence / 'wheel-differences.json').read_text())['changed_members'], [])
+                self.assertEqual(json.loads((evidence / 'raw-wheel-differences.json').read_text())['changed_members'], [])
+                installs = [args for args in calls if '--no-deps' in args and 'install' in args]
+                self.assertEqual(len(installs), 1)
+                self.assertEqual(installs[0][-1].parent.name, 'repaired')
 
     def test_audit_preserves_skip_and_nonzero_status(self):
         for code in (0, 1):
