@@ -127,3 +127,17 @@ def test_local_binary_build_requires_wheelhouse():
     assert 'ARCKON_PILLOW_WHEELHOUSE' in text
     assert '--build-context "pillow_wheelhouse=$ARCKON_PILLOW_WHEELHOUSE"' in text
     assert text.index('exit 1') < text.index('docker buildx build')
+
+
+def test_every_job_that_installs_the_wheel_pins_cpython_312():
+    """The reviewed wheels are cp312-only; the helper refuses any other interpreter."""
+    for name, jobs in (('release.yml', ('validate-release', 'release-linux', 'release-macos', 'release-windows')),
+                       ('deploy.yml', ('build-and-deploy',))):
+        for job_name in jobs:
+            job = _workflow(name)['jobs'][job_name]
+            pinned = [s for s in _steps(job) if str(s.get('uses', '')).startswith('actions/setup-python@')
+                      and s['with']['python-version'] == '3.12']
+            assert pinned, f'{name}:{job_name} must pin Python 3.12 before installing the wheel'
+            first_python = min(i for i, s in enumerate(_steps(job))
+                               if str(s.get('uses', '')).startswith('actions/setup-python@'))
+            assert first_python < _install(job), f'{name}:{job_name} sets up Python after the wheel install'

@@ -92,6 +92,13 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
 
+      # ubuntu-latest's default Python is no longer 3.12; pin it so the host packaging
+      # environment matches the CPython 3.12 wheel and every other release job.
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.12'
+
       # UNAPPROVED custom Pillow build: the wheel is hash-verified on the runner and
       # again inside the compiler container. There is no fallback to PyPI Pillow.
       - name: Authenticate to private wheelhouse
