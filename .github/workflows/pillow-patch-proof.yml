@@ -1,0 +1,50 @@
+name: Pillow source build proof (unapproved)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/auth-cutover-v1.0.95]
+    paths:
+      - .github/workflows/pillow-patch-proof.yml
+      - scripts/pillow_patch_proof.py
+      - tests/test_pillow_patch_proof.py
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    name: Proof only - ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+        if: runner.os != 'macOS'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+        if: runner.os == 'macOS'
+      - name: Run non-deploying proof
+        env:
+          PILLOW_PROOF_EVIDENCE_DIR: ${{ runner.temp }}/pillow-proof-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.os }}
+          PILLOW_PROOF_ENFORCE_TARGETS: '1'
+        run: python scripts/pillow_patch_proof.py
+      - name: Upload unsigned proof evidence (not a release)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pillow-unapproved-proof-${{ matrix.os }}
+          path: ${{ runner.temp }}/pillow-proof-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.os }}/
+          if-no-files-found: error
+          retention-days: 7
