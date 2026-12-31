@@ -87,7 +87,9 @@ jobs:
             -e PILLOW_PROOF_EVIDENCE_DIR="/evidence/$PROOF_NAME" -e PILLOW_PROOF_ENFORCE_TARGETS=1 \
             "$IMAGE" sh -eu -c '
               apt-get update
-              apt-get install -y --no-install-recommends build-essential patchelf libjpeg-dev zlib1g-dev libtiff-dev libwebp-dev
+              apt-get install -y --no-install-recommends build-essential libjpeg-dev zlib1g-dev libtiff-dev libwebp-dev
+              python -m pip install patchelf==0.17.2.4
+              patchelf --version
               python scripts/pillow_patch_proof.py
             '
       - name: Upload unsigned proof evidence (not a release)
