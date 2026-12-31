@@ -177,7 +177,8 @@ def main():
         wheel_cmd = [sys.executable, "-m", "pip", "wheel", "--no-cache-dir", "--no-deps",
                      "--wheel-dir", wheelhouse]
         if os.name == 'nt':
-            wheel_cmd += ["--config-settings", "zlib=vendor", "jpeg=vendor"]
+            wheel_cmd += ["--config-settings", "zlib=vendor",
+                          "--config-settings", "jpeg=vendor"]
         wheel_cmd.append(archive)
         run(wheel_cmd, env)
         wheels = list(wheelhouse.glob("*.whl"))
@@ -191,7 +192,8 @@ def main():
         rebuild_cmd = [sys.executable, "-m", "pip", "wheel", "--no-cache-dir", "--no-deps",
                        "--wheel-dir", second_wheelhouse]
         if os.name == 'nt':
-            rebuild_cmd += ["--config-settings", "zlib=vendor", "jpeg=vendor"]
+            rebuild_cmd += ["--config-settings", "zlib=vendor",
+                            "--config-settings", "jpeg=vendor"]
         rebuild_cmd.append(archive)
         run(rebuild_cmd, env)
         second_wheels = list(second_wheelhouse.glob("*.whl"))
