@@ -12,6 +12,16 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
     python -c "from pathlib import Path; import re, subprocess, sys; requirements = Path('requirements.txt').read_text(); Path('requirements-compiler.txt').write_text('\n'.join(line for line in requirements.splitlines() if not re.match(r'^presidio[-_]analyzer(?:[=<>!~;\\s]|$)', line.strip(), re.I)) + '\n'); subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '-r', 'requirements-compiler.txt'], check=True)" && \
     pip install --no-cache-dir "nuitka[onefile]" ordered-set zstandard
 
+# UNAPPROVED custom Pillow build (GHSA-rr9w-vmjp-9cg9 fix). The wheel is supplied
+# only through the named build context "pillow_wheelhouse" and is hash-verified
+# again here, after every other install. A build without that context fails; there
+# is deliberately no fallback to the PyPI Pillow.
+COPY scripts/verified_pillow_wheel.py /tmp/verified_pillow_wheel.py
+RUN --mount=type=bind,from=pillow_wheelhouse,target=/pillow-wheelhouse \
+    python /tmp/verified_pillow_wheel.py linux /pillow-wheelhouse --install && \
+    python -m pip check && \
+    rm /tmp/verified_pillow_wheel.py
+
 # Copy source files while preserving Python package directories. A multi-source
 # COPY into ./ flattens directory contents and breaks Nuitka package discovery.
 COPY audit.py arckon_version.py outbound_http.py crypto.py ./

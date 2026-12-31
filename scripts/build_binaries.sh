@@ -11,6 +11,14 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST="$REPO_ROOT/dist"
 mkdir -p "$DIST"
 
+# The build installs a hash-verified custom Pillow wheel (UNAPPROVED; see
+# docs/PILLOW_NATIVE_PROOF_REVIEW.md). There is no fallback to the PyPI Pillow.
+# Set ARCKON_PILLOW_WHEELHOUSE to a directory containing the reviewed linux wheel.
+if [ -z "${ARCKON_PILLOW_WHEELHOUSE:-}" ] || [ ! -d "$ARCKON_PILLOW_WHEELHOUSE" ]; then
+  echo "ERROR: set ARCKON_PILLOW_WHEELHOUSE to a directory with the verified Pillow wheel." >&2
+  exit 1
+fi
+
 echo "==> Building linux/amd64 binaries via Docker buildx..."
 
 # Use a temporary builder container with Nuitka to cross-compile for linux/amd64.
@@ -19,6 +27,7 @@ echo "==> Building linux/amd64 binaries via Docker buildx..."
 
 docker buildx build \
   --platform linux/amd64 \
+  --build-context "pillow_wheelhouse=$ARCKON_PILLOW_WHEELHOUSE" \
   --file "$REPO_ROOT/scripts/Dockerfile.build" \
   --output "type=local,dest=$DIST" \
   "$REPO_ROOT"

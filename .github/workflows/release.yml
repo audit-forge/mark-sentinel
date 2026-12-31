@@ -15,6 +15,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      id-token: write
     env:
       SECRET_KEY: release-validation-synthetic-key-not-for-production
     steps:
@@ -42,6 +43,29 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt -r admin/requirements.txt pytest httpx pip-audit
 
+      # UNAPPROVED custom Pillow build (GHSA-rr9w-vmjp-9cg9 fix): fetched from the
+      # private wheelhouse, hash-verified, and installed AFTER all requirements so
+      # the test suite runs against it. This does not replace or relax the audit.
+      - name: Authenticate to private wheelhouse
+        id: wheelhouse-auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.ARCKON_WHEELHOUSE_PROVIDER }}
+          service_account: ${{ vars.ARCKON_WHEELHOUSE_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_lifetime: 300s
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Fetch and install verified Pillow wheel
+        env:
+          WHEELHOUSE_TOKEN: ${{ steps.wheelhouse-auth.outputs.access_token }}
+          WHEELHOUSE_BUCKET: ${{ vars.ARCKON_WHEELHOUSE_BUCKET }}
+        run: |
+          python scripts/fetch_verified_pillow_wheel.py linux "$RUNNER_TEMP/pillow-wheelhouse"
+          python scripts/verified_pillow_wheel.py linux "$RUNNER_TEMP/pillow-wheelhouse" --install
+          python -m pip check
+
       - name: Audit server and admin dependencies
         run: pip-audit -r requirements.txt -r admin/requirements.txt
 
@@ -55,12 +79,34 @@ jobs:
     # Native Nuitka builds are intentionally allowed enough time to compile
     # and execute the extracted artifact smoke test.
     timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout tagged source
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
+
+      # UNAPPROVED custom Pillow build: the wheel is hash-verified on the runner and
+      # again inside the compiler container. There is no fallback to PyPI Pillow.
+      - name: Authenticate to private wheelhouse
+        id: wheelhouse-auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.ARCKON_WHEELHOUSE_PROVIDER }}
+          service_account: ${{ vars.ARCKON_WHEELHOUSE_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_lifetime: 300s
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Fetch verified Pillow wheel
+        env:
+          WHEELHOUSE_TOKEN: ${{ steps.wheelhouse-auth.outputs.access_token }}
+          WHEELHOUSE_BUCKET: ${{ vars.ARCKON_WHEELHOUSE_BUCKET }}
+        run: python scripts/fetch_verified_pillow_wheel.py linux "$RUNNER_TEMP/pillow-wheelhouse"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -69,6 +115,7 @@ jobs:
         run: |
           docker buildx build \
             --platform linux/amd64 \
+            --build-context pillow_wheelhouse="$RUNNER_TEMP/pillow-wheelhouse" \
             --file scripts/Dockerfile.build \
             --output type=local,dest=dist \
             .
@@ -84,6 +131,8 @@ jobs:
           test "$VERSION" = "$(python -c 'from arckon_version import VERSION; print(VERSION)')"
           ARTIFACT="arckon-agent-${VERSION}-linux-amd64.tar.gz"
           python -m pip install -r requirements.txt 'nuitka[onefile]' zstandard ordered-set
+          python scripts/verified_pillow_wheel.py linux "$RUNNER_TEMP/pillow-wheelhouse" --install
+          python -m pip check
           python -c "from pathlib import Path; from scripts.package_release import package_release; package_release(Path('.'), Path('$ARTIFACT'), 'linux', build=False)"
           python scripts/create_release.py "$ARTIFACT" \
             --version "$VERSION" \
@@ -133,6 +182,9 @@ jobs:
     if: github.ref_type == 'tag'
     runs-on: macos-latest
     timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout tagged source
         uses: actions/checkout@v4
@@ -149,6 +201,28 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install nuitka[onefile] zstandard ordered-set
+
+      # UNAPPROVED custom Pillow build, installed after all dependencies; no fallback.
+      - name: Authenticate to private wheelhouse
+        id: wheelhouse-auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.ARCKON_WHEELHOUSE_PROVIDER }}
+          service_account: ${{ vars.ARCKON_WHEELHOUSE_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_lifetime: 300s
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Fetch and install verified Pillow wheel
+        shell: bash
+        env:
+          WHEELHOUSE_TOKEN: ${{ steps.wheelhouse-auth.outputs.access_token }}
+          WHEELHOUSE_BUCKET: ${{ vars.ARCKON_WHEELHOUSE_BUCKET }}
+        run: |
+          python scripts/fetch_verified_pillow_wheel.py macos "$RUNNER_TEMP/pillow-wheelhouse"
+          python scripts/verified_pillow_wheel.py macos "$RUNNER_TEMP/pillow-wheelhouse" --install
+          python -m pip check
 
       - name: Package macOS release artifact
         id: package
@@ -218,6 +292,9 @@ jobs:
     if: github.ref_type == 'tag'
     runs-on: windows-latest
     timeout-minutes: 150
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout tagged source
         uses: actions/checkout@v4
@@ -234,6 +311,28 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install nuitka[onefile] zstandard ordered-set
+
+      # UNAPPROVED custom Pillow build, installed after all dependencies; no fallback.
+      - name: Authenticate to private wheelhouse
+        id: wheelhouse-auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.ARCKON_WHEELHOUSE_PROVIDER }}
+          service_account: ${{ vars.ARCKON_WHEELHOUSE_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_lifetime: 300s
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Fetch and install verified Pillow wheel
+        shell: bash
+        env:
+          WHEELHOUSE_TOKEN: ${{ steps.wheelhouse-auth.outputs.access_token }}
+          WHEELHOUSE_BUCKET: ${{ vars.ARCKON_WHEELHOUSE_BUCKET }}
+        run: |
+          python scripts/fetch_verified_pillow_wheel.py windows "$RUNNER_TEMP/pillow-wheelhouse"
+          python scripts/verified_pillow_wheel.py windows "$RUNNER_TEMP/pillow-wheelhouse" --install
+          python -m pip check
 
       - name: Package Windows release artifact
         id: package

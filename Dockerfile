@@ -22,6 +22,16 @@ RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir --upgrade setuptools wheel && \
     pip install --no-cache-dir -r requirements.txt
 
+# UNAPPROVED custom Pillow build (GHSA-rr9w-vmjp-9cg9 fix). The wheel is supplied
+# only through the named build context "pillow_wheelhouse" (see deploy.yml) and is
+# hash-verified here, after the requirements install. A build without that context
+# fails; there is deliberately no fallback to the PyPI Pillow.
+COPY scripts/verified_pillow_wheel.py /tmp/verified_pillow_wheel.py
+RUN --mount=type=bind,from=pillow_wheelhouse,target=/pillow-wheelhouse \
+    python /tmp/verified_pillow_wheel.py linux /pillow-wheelhouse --install && \
+    python -m pip check && \
+    rm /tmp/verified_pillow_wheel.py
+
 # Copy all source (server.py and supporting server-side modules)
 COPY . .
 
