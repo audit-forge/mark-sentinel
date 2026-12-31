@@ -38,8 +38,11 @@ class ProofTests(unittest.TestCase):
 
     def test_build_environment_does_not_forward_credentials(self):
         env = proof.build_environment({'PATH': '/bin', 'ARCKON_RELEASE_SIGNING_KEY': 'secret',
-                                       'AWS_SECRET_ACCESS_KEY': 'secret', 'PIP_INDEX_URL': 'https://evil.test'})
+                                       'AWS_SECRET_ACCESS_KEY': 'secret', 'PIP_INDEX_URL': 'https://evil.test',
+                                       'INCLUDE': 'C:\\vcpkg\\include', 'LIB': 'C:\\vcpkg\\lib'})
         self.assertEqual(env['PATH'], '/bin')
+        self.assertEqual(env['INCLUDE'], 'C:\\vcpkg\\include')
+        self.assertEqual(env['LIB'], 'C:\\vcpkg\\lib')
         self.assertNotIn('ARCKON_RELEASE_SIGNING_KEY', env)
         self.assertNotIn('AWS_SECRET_ACCESS_KEY', env)
         self.assertEqual(env['PIP_INDEX_URL'], 'https://pypi.org/simple')
