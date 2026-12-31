@@ -38,16 +38,6 @@ jobs:
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libjpeg-dev zlib1g-dev libtiff-dev libwebp-dev
-      - name: Install Windows build dependencies
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          vcpkg install zlib:x64-windows libjpeg-turbo:x64-windows
-          $vcpkgRoot = "C:\vcpkg"
-          $incPath = "$vcpkgRoot\installed\x64-windows\include"
-          $libPath = "$vcpkgRoot\installed\x64-windows\lib"
-          echo "INCLUDE=$incPath" >> $env:GITHUB_ENV
-          echo "LIB=$libPath" >> $env:GITHUB_ENV
       - name: Run non-deploying proof
         env:
           PILLOW_PROOF_EVIDENCE_DIR: ${{ runner.temp }}/pillow-proof-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.os }}
