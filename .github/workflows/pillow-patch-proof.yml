@@ -70,6 +70,40 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  linux-release-base-test:
+    name: Proof only - Linux release base
+    needs: proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: pillow-unapproved-proof-ubuntu-24.04
+          path: ${{ runner.temp }}/pillow-linux-proof
+      - name: Verify proof wheel and test in release base image
+        env:
+          PROOF_DIR: ${{ runner.temp }}/pillow-linux-proof
+        run: |
+          python3 -c "import hashlib,json,os,pathlib; p=pathlib.Path(os.environ['PROOF_DIR']); wheels=list(p.glob('pillow-*.whl')); assert len(wheels)==1; c=json.loads((p/'completion.json').read_text()); assert c['approved'] is False and c['status']=='proof_complete_unapproved'; assert hashlib.sha256(wheels[0].read_bytes()).hexdigest()==c['wheel_sha256']"
+          docker pull --platform linux/amd64 python:3.12.4-slim
+          docker image inspect python:3.12.4-slim --format '{{.Id}} {{json .RepoDigests}}'
+          docker run --rm --platform linux/amd64 \
+            -v "$PROOF_DIR:/proof:ro" -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -w /repo python:3.12.4-slim sh -eu -c '
+              set -- /proof/pillow-*.whl
+              test "$#" -eq 1
+              test -f "$1"
+              python -m pip install --no-deps "$1"
+              python -m pip install fpdf2==2.8.8
+              python -c "from scripts.pillow_patch_proof import SMOKE; exec(SMOKE)"
+              python -c "from scripts.pillow_patch_proof import REGRESSION; exec(REGRESSION)" divide
+              python -c "from scripts.pillow_patch_proof import REGRESSION; exec(REGRESSION)" modulo
+              python -m pip check
+            '
+
   windows-clean-test:
     name: Proof only - Windows clean runner
     needs: proof
