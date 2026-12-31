@@ -54,6 +54,7 @@ jobs:
           Copy-Item (Join-Path $prefix 'lib\libz.lib') (Join-Path $prefix 'lib\zlib.lib')
           echo "INCLUDE=C:\vcpkg\installed\x64-windows\include" >> $env:GITHUB_ENV
           echo "LIB=C:\vcpkg\installed\x64-windows\lib" >> $env:GITHUB_ENV
+          echo "LINK=/Brepro" >> $env:GITHUB_ENV
           echo "PILLOW_PROOF_DLL_DIR=C:\vcpkg\installed\x64-windows\bin" >> $env:GITHUB_ENV
       - name: Run non-deploying proof
         env:
