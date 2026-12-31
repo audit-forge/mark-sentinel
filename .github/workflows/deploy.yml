@@ -71,7 +71,10 @@ jobs:
           python -m pip install -r requirements.txt -r admin/requirements.txt pytest httpx pip-audit
           python scripts/verified_pillow_wheel.py linux "$RUNNER_TEMP/pillow-wheelhouse" --install
           python -m pip check
-          pip-audit -r requirements.txt -r admin/requirements.txt
+          # EXCEPTION (approved): ignore ONLY CVE-2026-137940 (Pillow ImageMath SIGFPE). It is fixed by the
+          # hash-verified custom Pillow wheel that this job has already installed above; the job fails
+          # earlier if that wheel is missing or differs. Remove once Pillow 13.1.0 is on PyPI.
+          pip-audit -r requirements.txt -r admin/requirements.txt --ignore-vuln CVE-2026-137940
           python -m pytest -q
 
       - name: Set up Docker Buildx

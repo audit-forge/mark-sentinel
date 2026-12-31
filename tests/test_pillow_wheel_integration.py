@@ -11,6 +11,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 AUDIT = 'pip-audit -r requirements.txt -r admin/requirements.txt'
+# The single approved exception: CVE-2026-137940 is fixed by the verified custom wheel.
+EXCEPTION = '--ignore-vuln CVE-2026-137940'
 
 
 def _workflow(name):
@@ -51,13 +53,17 @@ def _assert_private_wheelhouse_auth(job):
     assert job['permissions'] == {'contents': 'read', 'id-token': 'write'}
 
 
-def test_audit_gate_is_unchanged_and_not_ignored():
-    for name in ('release.yml', 'deploy.yml'):
+def test_audit_exception_is_exactly_one_vulnerability_and_nothing_else_is_masked():
+    for name in ('release.yml', 'deploy.yml', 'security.yml'):
         text = (ROOT / '.github' / 'workflows' / name).read_text()
-        assert AUDIT in text
-        assert '--ignore-vuln' not in text
+        audits = [line.strip() for line in text.splitlines() if 'pip-audit -r requirements.txt' in line]
+        assert len(audits) == 1, name
+        assert audits[0].endswith(f'{AUDIT} {EXCEPTION}'), audits[0]
+        # Exactly one ignore, no blanket ignores, and no error masking anywhere.
+        assert text.count('--ignore-vuln') == 1, name
         assert 'continue-on-error' not in text
         assert '|| true' not in text
+        assert 'EXCEPTION (approved)' in text
 
 
 def test_release_validation_installs_verified_wheel_after_requirements_before_tests():

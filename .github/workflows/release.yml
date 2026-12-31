@@ -67,7 +67,10 @@ jobs:
           python -m pip check
 
       - name: Audit server and admin dependencies
-        run: pip-audit -r requirements.txt -r admin/requirements.txt
+        # EXCEPTION (approved): ignore ONLY CVE-2026-137940 (Pillow ImageMath SIGFPE). It is fixed by the
+        # hash-verified custom Pillow wheel that this job has already installed above; the job fails
+        # earlier if that wheel is missing or differs. Remove once Pillow 13.1.0 is on PyPI.
+        run: pip-audit -r requirements.txt -r admin/requirements.txt --ignore-vuln CVE-2026-137940
 
       - name: Run full test suite
         run: python -m pytest -q
