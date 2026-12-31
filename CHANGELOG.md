@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.1.0 - 2026-12-31
+
+### Agent Identity Registry
+- Add a customer- and organization-scoped registry and dashboard for reported endpoint AI tools and MCP server observations, with operator-managed ownership, purpose, and approval.
+- Keep reported identities and categories distinct from verified identity; stale MCP observations require review, and approval does not establish security or compliance.
+- Record approval and ownership changes, preserve audit events after device removal, and support organization-scoped legal holds on the one-year post-deletion retention period.
+- Bound MCP ingestion and use transaction-scoped device credentials, observation revisions, and reassignment safeguards to protect registry updates.
+- Coverage depends on fresh agent reports. Historical inventory is not automatically backfilled; credential identity and risk tier remain unassessed where evidence is unavailable.
+
 ## 1.0.95 - 2026-12-09
 
 ### Coordinated Authentication Cutover
