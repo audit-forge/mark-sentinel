@@ -180,7 +180,11 @@ def main():
         wheelhouse = root / "wheels"
         wheelhouse.mkdir()
         wheel_cmd = [sys.executable, "-m", "pip", "wheel", "--no-cache-dir", "--no-deps",
-                     "--wheel-dir", wheelhouse, archive]
+                     "--wheel-dir", wheelhouse]
+        if os.name == 'nt':
+            run([sys.executable, "-m", "pip", "install", "pybind11", "setuptools>=77"], env)
+            wheel_cmd.append("--no-build-isolation")
+        wheel_cmd.append(archive)
         run(wheel_cmd, env)
         wheels = list(wheelhouse.glob("*.whl"))
         if len(wheels) != 1 or not wheels[0].name.lower().startswith("pillow-"):
@@ -191,7 +195,10 @@ def main():
         second_wheelhouse = root / "wheels-rebuild"
         second_wheelhouse.mkdir()
         rebuild_cmd = [sys.executable, "-m", "pip", "wheel", "--no-cache-dir", "--no-deps",
-                       "--wheel-dir", second_wheelhouse, archive]
+                       "--wheel-dir", second_wheelhouse]
+        if os.name == 'nt':
+            rebuild_cmd.append("--no-build-isolation")
+        rebuild_cmd.append(archive)
         run(rebuild_cmd, env)
         second_wheels = list(second_wheelhouse.glob("*.whl"))
         if len(second_wheels) != 1 or second_wheels[0].name != wheel.name:
