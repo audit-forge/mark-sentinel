@@ -210,6 +210,8 @@ def main():
             if not shutil.which('patchelf', path=env.get('PATH', os.defpath)):
                 raise RuntimeError('Linux wheel repair requires the native patchelf executable on PATH')
             run([sys.executable, '-m', 'pip', 'install', 'auditwheel==6.8.2'], env)
+        elif platform.system() == 'Darwin':
+            run([sys.executable, '-m', 'pip', 'install', 'delocate==0.13.0'], env)
         wheel_cmd.append(archive)
         run(wheel_cmd, env)
         wheels = list(wheelhouse.glob("*.whl"))
@@ -258,6 +260,20 @@ def main():
                 destination = root / name
                 destination.mkdir()
                 run([sys.executable, '-m', 'auditwheel', 'repair', '-w', destination, raw], env)
+                outputs = list(destination.glob('*.whl'))
+                if len(outputs) != 1 or not outputs[0].name.lower().startswith('pillow-'):
+                    raise RuntimeError('Wheel repair must produce exactly one Pillow wheel per output')
+                repaired.append(outputs[0])
+            if repaired[0].name != repaired[1].name:
+                raise RuntimeError('Repaired wheel names differ')
+            wheel, second_wheel = repaired
+        elif platform.system() == 'Darwin':
+            repaired = []
+            for raw, name in ((wheel, 'repaired'), (second_wheel, 'repaired-rebuild')):
+                destination = root / name
+                destination.mkdir()
+                run([sys.executable, '-m', 'delocate.cmd.delocate_wheel',
+                     '--require-archs', 'arm64', '-w', destination, raw], env)
                 outputs = list(destination.glob('*.whl'))
                 if len(outputs) != 1 or not outputs[0].name.lower().startswith('pillow-'):
                     raise RuntimeError('Wheel repair must produce exactly one Pillow wheel per output')

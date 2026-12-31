@@ -261,6 +261,95 @@ class ImageMath:
                 self.assertEqual([args[-1] for args in calls if proof.REGRESSION in args], ['divide', 'modulo'])
                 audit.assert_called_once()
 
+    def test_macos_repaired_wheel_flow(self):
+        scenarios = ('success', 'repair_failure', 'missing_output', 'multiple_outputs',
+                     'wrong_output', 'different_names', 'different_contents', 'audit_failure')
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temp:
+                evidence = Path(temp) / 'evidence'
+                raw_name = 'pillow-test-macosx_11_0_arm64.whl'
+                repaired_name = 'pillow-test-macosx_15_0_arm64.whl'
+                calls = []
+
+                def write_wheel(path, payload):
+                    with zipfile.ZipFile(path, 'w') as archive:
+                        archive.writestr('payload', payload)
+
+                def fake_run(args, env, **kwargs):
+                    calls.append(args)
+                    if 'wheel' in args and '--wheel-dir' in args:
+                        destination = Path(args[args.index('--wheel-dir') + 1])
+                        write_wheel(destination / raw_name, destination.name)
+                    elif 'delocate.cmd.delocate_wheel' in args:
+                        destination = Path(args[args.index('-w') + 1])
+                        second = destination.name == 'repaired-rebuild'
+                        if scenario == 'repair_failure' and second:
+                            raise subprocess.CalledProcessError(1, args)
+                        if scenario == 'missing_output' and second:
+                            return
+                        name = repaired_name
+                        if scenario == 'different_names' and second:
+                            name = 'pillow-other.whl'
+                        if scenario == 'wrong_output' and second:
+                            name = 'other-test.whl'
+                        payload = 'different' if scenario == 'different_contents' and second else 'repaired'
+                        write_wheel(destination / name, payload)
+                        if scenario == 'multiple_outputs' and second:
+                            write_wheel(destination / 'pillow-extra.whl', payload)
+                    elif 'cyclonedx_py' in args:
+                        Path(args[args.index('--output-file') + 1]).write_text('{}')
+
+                mac_os = Mock(wraps=os)
+                mac_os.name = 'posix'
+                mac_os.environ = dict(os.environ, PILLOW_PROOF_EVIDENCE_DIR=str(evidence))
+                mac_os.environ.pop('PILLOW_PROOF_ENFORCE_TARGETS', None)
+                audit_error = RuntimeError('audit failed') if scenario == 'audit_failure' else None
+                with patch.object(proof, 'os', mac_os), \
+                     patch.object(proof.platform, 'system', return_value='Darwin'), \
+                     patch.object(proof.urllib.request, 'urlopen', return_value=io.BytesIO(b'source')), \
+                     patch.object(proof, 'verify_source'), \
+                     patch.object(proof, 'run', side_effect=fake_run), \
+                     patch.object(proof, 'audit', return_value='audited', side_effect=audit_error) as audit:
+                    if scenario == 'success':
+                        proof.main()
+                    elif scenario == 'repair_failure':
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            proof.main()
+                    else:
+                        messages = {'missing_output': 'exactly one', 'multiple_outputs': 'exactly one',
+                                    'wrong_output': 'exactly one', 'different_names': 'names differ',
+                                    'different_contents': 'rebuild differs', 'audit_failure': 'audit failed'}
+                        with self.assertRaisesRegex(RuntimeError, messages[scenario]):
+                            proof.main()
+
+                self.assertIn([sys.executable, '-m', 'pip', 'install', 'delocate==0.13.0'], calls)
+                repairs = [args for args in calls if 'delocate.cmd.delocate_wheel' in args]
+                self.assertEqual(len(repairs), 2)
+                self.assertEqual([args[3:5] for args in repairs], [['--require-archs', 'arm64']] * 2)
+                self.assertEqual([args[args.index('-w') + 1].name for args in repairs],
+                                 ['repaired', 'repaired-rebuild'])
+                self.assertEqual([args[-1].parent.name for args in repairs], ['wheels', 'wheels-rebuild'])
+                raw_report = json.loads((evidence / 'raw-wheel-differences.json').read_text())
+                self.assertEqual(raw_report['changed_members'], ['payload'])
+                if scenario != 'success':
+                    self.assertFalse((evidence / 'completion.json').exists())
+                    if scenario == 'different_contents':
+                        audit.assert_called_once()
+                    continue
+                installed = [args[-1] for args in calls if 'install' in args and '--no-deps' in args]
+                self.assertEqual(len(installed), 1)
+                self.assertEqual(installed[0].parent.name, 'repaired')
+                self.assertEqual(installed[0].name, repaired_name)
+                with zipfile.ZipFile(evidence / repaired_name) as archive:
+                    self.assertEqual(archive.read('payload'), b'repaired')
+                digest = hashlib.sha256((evidence / repaired_name).read_bytes()).hexdigest()
+                self.assertEqual((evidence / 'wheel-sha256.txt').read_text(), f'{digest}  {repaired_name}\n')
+                self.assertEqual(json.loads((evidence / 'completion.json').read_text())['wheel_sha256'], digest)
+                self.assertIn('MATCH', (evidence / 'reproducibility.txt').read_text())
+                self.assertEqual(json.loads((evidence / 'wheel-differences.json').read_text())['changed_members'], [])
+                self.assertTrue(any(args[1:3] == ['-c', proof.SMOKE] for args in calls))
+                audit.assert_called_once()
+
     def test_audit_preserves_skip_and_nonzero_status(self):
         for code in (0, 1):
             with self.subTest(code=code), tempfile.TemporaryDirectory() as temp:
