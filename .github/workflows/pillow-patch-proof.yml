@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, macos-15]
+        os: [windows-2022, macos-15]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,9 +35,6 @@ jobs:
           python-version: '3.12'
           architecture: arm64
         if: runner.os == 'macOS'
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libjpeg-dev zlib1g-dev libtiff-dev libwebp-dev
       - name: Install Windows build dependencies
         if: runner.os == 'Windows'
         shell: pwsh
@@ -70,9 +67,37 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  proof-linux:
+    name: Proof only - ubuntu-24.04
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Install Linux build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libjpeg-dev zlib1g-dev libtiff-dev libwebp-dev
+      - name: Run non-deploying proof
+        env:
+          PILLOW_PROOF_EVIDENCE_DIR: ${{ runner.temp }}/pillow-proof-${{ github.run_id }}-${{ github.run_attempt }}-ubuntu-24.04
+          PILLOW_PROOF_ENFORCE_TARGETS: '1'
+        run: python scripts/pillow_patch_proof.py
+      - name: Upload unsigned proof evidence (not a release)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pillow-unapproved-proof-ubuntu-24.04
+          path: ${{ runner.temp }}/pillow-proof-${{ github.run_id }}-${{ github.run_attempt }}-ubuntu-24.04/
+          if-no-files-found: error
+          retention-days: 7
+
   linux-release-base-test:
     name: Proof only - Linux release base
-    needs: proof
+    needs: proof-linux
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
