@@ -35,6 +35,11 @@ jobs:
           python-version: '3.12'
           architecture: arm64
         if: runner.os == 'macOS'
+      - name: Select macOS ARM64 proof architecture
+        if: runner.os == 'macOS'
+        run: |
+          echo 'ARCHFLAGS=-arch arm64' >> "$GITHUB_ENV"
+          echo '_PYTHON_HOST_PLATFORM=macosx-15.0-arm64' >> "$GITHUB_ENV"
       - name: Install Windows build dependencies
         if: runner.os == 'Windows'
         shell: pwsh
