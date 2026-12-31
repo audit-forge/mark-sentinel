@@ -69,3 +69,50 @@ jobs:
           path: ${{ runner.temp }}/pillow-proof-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.os }}/
           if-no-files-found: error
           retention-days: 7
+
+  windows-clean-test:
+    name: Proof only - Windows clean runner
+    needs: proof
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: pillow-unapproved-proof-windows-2022
+          path: ${{ runner.temp }}/pillow-clean-proof
+      - name: Verify wheel and test in an isolated Python environment
+        shell: pwsh
+        run: |
+          $proof = Join-Path $env:RUNNER_TEMP 'pillow-clean-proof'
+          $wheels = @(Get-ChildItem -LiteralPath $proof -File -Filter 'pillow-*.whl')
+          if ($wheels.Count -ne 1) { throw 'Expected exactly one repaired proof wheel' }
+          $completion = Get-Content -Raw (Join-Path $proof 'completion.json') | ConvertFrom-Json
+          if ($completion.approved -ne $false -or $completion.status -ne 'proof_complete_unapproved') {
+            throw 'Proof completion metadata is missing or invalid'
+          }
+          if ((Get-FileHash -Algorithm SHA256 $wheels[0].FullName).Hash -ne $completion.wheel_sha256) {
+            throw 'Proof wheel hash mismatch'
+          }
+          python -m venv (Join-Path $env:RUNNER_TEMP 'pillow-clean-venv')
+          if ($LASTEXITCODE -ne 0) { throw 'Virtual environment creation failed' }
+          $python = Join-Path $env:RUNNER_TEMP 'pillow-clean-venv\Scripts\python.exe'
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          & $python -m pip install --no-deps $wheels[0].FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Pillow installation failed' }
+          & $python -m pip install fpdf2==2.8.8
+          if ($LASTEXITCODE -ne 0) { throw 'Test dependency installation failed' }
+          & $python -c "from scripts.pillow_patch_proof import SMOKE; exec(SMOKE)"
+          if ($LASTEXITCODE -ne 0) { throw 'PNG, JPEG, or PDF smoke test failed' }
+          foreach ($operation in @('divide', 'modulo')) {
+            & $python -c "from scripts.pillow_patch_proof import REGRESSION; exec(REGRESSION)" $operation
+            if ($LASTEXITCODE -ne 0) { throw "ImageMath $operation regression failed" }
+          }
+          & $python -m pip check
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency check failed' }
