@@ -172,6 +172,11 @@ def main():
         verify_source(archive)
         (evidence / 'source-sha256.txt').write_text(f'{SOURCE_SHA256}  source.tar.gz\n', encoding='utf-8')
         print("Source SHA-256 verified before build", flush=True)
+        (evidence / 'build-env.txt').write_text(
+            f"INCLUDE={env.get('INCLUDE', '<not set>')}\n"
+            f"LIB={env.get('LIB', '<not set>')}\n"
+            f"LIBPATH={env.get('LIBPATH', '<not set>')}\n"
+            f"CL={env.get('CL', '<not set>')}\n", encoding='utf-8')
         wheelhouse = root / "wheels"
         wheelhouse.mkdir()
         wheel_cmd = [sys.executable, "-m", "pip", "wheel", "--no-cache-dir", "--no-deps",
