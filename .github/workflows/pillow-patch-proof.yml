@@ -42,12 +42,10 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          vcpkg install zlib:x64-windows-release jpeg-turbo:x64-windows-release
-          $vcpkgRoot = $env:VCPKG_INSTALLATION_ROOT
-          if (-not $vcpkgRoot) { $vcpkgRoot = "C:\vcpkg" }
-          echo "INCLUDE=$vcpkgRoot\installed\x64-windows-release\include;$env:INCLUDE" >> $env:GITHUB_ENV
-          echo "LIB=$vcpkgRoot\installed\x64-windows-release\lib;$env:LIB" >> $env:GITHUB_ENV
-          echo "CL=-I\"$vcpkgRoot\installed\x64-windows-release\include\" /link /LIBPATH:\"$vcpkgRoot\installed\x64-windows-release\lib\"" >> $env:GITHUB_ENV
+          vcpkg install zlib:x64-windows libjpeg-turbo:x64-windows
+          $vcpkgRoot = "C:\vcpkg"
+          echo "INCLUDE=$vcpkgRoot\installed\x64-windows\include" >> $env:GITHUB_ENV
+          echo "LIBPATH=$vcpkgRoot\installed\x64-windows\lib" >> $env:GITHUB_ENV
       - name: Run non-deploying proof
         env:
           PILLOW_PROOF_EVIDENCE_DIR: ${{ runner.temp }}/pillow-proof-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.os }}
