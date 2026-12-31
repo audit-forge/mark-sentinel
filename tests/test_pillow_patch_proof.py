@@ -112,7 +112,7 @@ class ImageMath:
                              ['added', 'changed', 'removed'])
 
     def test_windows_repaired_wheel_flow(self):
-        for scenario in ('success', 'invalid_dll_dir', 'missing_repaired_wheel'):
+        for scenario in ('success', 'invalid_dll_dir', 'missing_repaired_wheel', 'no_native', 'duplicate'):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
                 evidence = root / 'evidence'
@@ -132,6 +132,10 @@ class ImageMath:
                         if scenario != 'missing_repaired_wheel' or destination.parent.name == 'repaired':
                             with zipfile.ZipFile(destination, 'w') as archive:
                                 archive.writestr('payload', 'repaired')
+                                if scenario != 'no_native':
+                                    archive.writestr('PIL/_imaging.pyd', 'native')
+                                if scenario == 'duplicate':
+                                    archive.writestr('payload', 'duplicate')
                     elif 'cyclonedx_py' in args:
                         Path(args[args.index('--output-file') + 1]).write_text('{}')
 
@@ -149,8 +153,10 @@ class ImageMath:
                     if scenario == 'success':
                         proof.main()
                     else:
-                        message = ('PILLOW_PROOF_DLL_DIR' if scenario == 'invalid_dll_dir'
-                                   else 'Wheel repair did not produce')
+                        message = {'invalid_dll_dir': 'PILLOW_PROOF_DLL_DIR',
+                                   'missing_repaired_wheel': 'Wheel repair did not produce',
+                                   'no_native': 'no native binaries',
+                                   'duplicate': 'duplicate member names'}[scenario]
                         with self.assertRaisesRegex(RuntimeError, message):
                             proof.main()
 
@@ -170,6 +176,14 @@ class ImageMath:
                 digest = hashlib.sha256((evidence / name).read_bytes()).hexdigest()
                 self.assertEqual((evidence / 'wheel-sha256.txt').read_text(), f'{digest}  {name}\n')
                 self.assertEqual(json.loads((evidence / 'completion.json').read_text())['wheel_sha256'], digest)
+                self.assertEqual(json.loads((evidence / 'native-files.json').read_text()), {
+                    'status': 'inventory_only_not_audited',
+                    'wheel_sha256': digest,
+                    'scope': 'filename-filtered wheel members; excludes static and host dependencies',
+                    'files': {'PIL/_imaging.pyd': hashlib.sha256(b'native').hexdigest()},
+                })
+                self.assertEqual(json.loads((evidence / 'completion.json').read_text())['native_files_sha256'],
+                                 hashlib.sha256((evidence / 'native-files.json').read_bytes()).hexdigest())
                 self.assertEqual(json.loads((evidence / 'wheel-differences.json').read_text())['changed_members'], [])
                 self.assertEqual(json.loads((evidence / 'raw-wheel-differences.json').read_text())['changed_members'], [])
                 installs = [args for args in calls if '--no-deps' in args and 'install' in args]
@@ -189,6 +203,7 @@ class ImageMath:
                 def write_wheel(path, payload):
                     with zipfile.ZipFile(path, 'w') as archive:
                         archive.writestr('payload', payload)
+                        archive.writestr('PIL/_imaging.so', 'native')
 
                 def fake_run(args, env, **kwargs):
                     calls.append(args)
@@ -277,6 +292,7 @@ class ImageMath:
                 def write_wheel(path, payload):
                     with zipfile.ZipFile(path, 'w') as archive:
                         archive.writestr('payload', payload)
+                        archive.writestr('PIL/_imaging.so', 'native')
 
                 def fake_run(args, env, **kwargs):
                     calls.append(args)

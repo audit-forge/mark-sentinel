@@ -284,6 +284,21 @@ def main():
             wheel, second_wheel = repaired
         (evidence / "wheel-sha256.txt").write_text(f"{sha256(wheel)}  {wheel.name}\n", encoding="utf-8")
         shutil.copyfile(wheel, evidence / wheel.name)
+        with zipfile.ZipFile(wheel) as archive:
+            names = [item.filename for item in archive.infolist()]
+            if len(names) != len(set(names)):
+                raise RuntimeError('Wheel contains duplicate member names')
+            native = {item.filename: hashlib.sha256(archive.read(item)).hexdigest()
+                      for item in archive.infolist()
+                      if item.filename.lower().endswith(('.so', '.pyd', '.dll', '.dylib'))
+                      or '.so.' in item.filename.lower()}
+        if not native:
+            raise RuntimeError('Repaired Pillow wheel contains no native binaries')
+        (evidence / 'native-files.json').write_text(json.dumps({
+            'status': 'inventory_only_not_audited', 'wheel_sha256': sha256(wheel),
+            'scope': 'filename-filtered wheel members; excludes static and host dependencies',
+            'files': native,
+        }, indent=2, sort_keys=True) + '\n', encoding='utf-8')
         identical = sha256(wheel) == sha256(second_wheel)
         differences = compare_wheel_contents(wheel, second_wheel)
         (evidence / 'wheel-differences.json').write_text(
@@ -313,6 +328,7 @@ def main():
     (evidence / 'completion.json').write_text(json.dumps({
         'status': 'proof_complete_unapproved', 'approved': False,
         'source_sha256': SOURCE_SHA256, 'wheel_sha256': wheel_digest,
+        'native_files_sha256': sha256(evidence / 'native-files.json'),
         'proof_environment_sbom_sha256': sbom_digest, 'pillow_audit': coverage,
     }, sort_keys=True) + '\n', encoding='utf-8')
 
