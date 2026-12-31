@@ -48,8 +48,6 @@ jobs:
           $libPath = "$vcpkgRoot\installed\x64-windows\lib"
           echo "INCLUDE=$incPath" >> $env:GITHUB_ENV
           echo "LIB=$libPath" >> $env:GITHUB_ENV
-          echo "LIBPATH=$libPath" >> $env:GITHUB_ENV
-          echo "CL=/I\"$incPath\"" >> $env:GITHUB_ENV
       - name: Run non-deploying proof
         env:
           PILLOW_PROOF_EVIDENCE_DIR: ${{ runner.temp }}/pillow-proof-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.os }}
