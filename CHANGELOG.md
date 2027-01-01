@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.3.1 - 2027-01-01
+
+### Academy Updates for v1.3.0
+- Add Academy sections documenting the Agent Registry (review dates, needs-attention filter, audit trail, mixed-version compatibility), Tenant Isolation (per-customer binding and health behavior), MCP Security (discovery cutoff and process privacy), and Customer Lifecycle (reservation, revocation, and permanent deletion).
+- Update the Academy overview to summarize v1.3.0 capabilities.
+
 ## 1.3.0 - 2027-01-01
 
 ### Tenant Isolation and Agent Governance Hardening

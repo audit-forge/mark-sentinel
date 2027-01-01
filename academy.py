@@ -25,6 +25,10 @@ SECTIONS = [
     ("status", "Finding Status"),
     ("tabs", "Dashboard Tabs"),
     ("command", "Command Center"),
+    ("agent-registry", "Agent Registry"),
+    ("tenant-isolation", "Tenant Isolation"),
+    ("mcp-security", "MCP Security"),
+    ("customer-lifecycle", "Customer Lifecycle"),
     ("settings", "Settings"),
     ("templates", "Policy Templates"),
     ("alerts", "Alerts & Notifications"),
@@ -157,7 +161,9 @@ def build(root: pathlib.Path, page: str | None = None) -> bytes:
     # Static content blocks
     overview = ("<p>RiskRaven Arckon is an AI security audit platform. It scans AI deployments for STIG/NIST/OWASP compliance. "
                 "Two components: server (dashboard) and agent (installed on each device).</p>"
-                "<p>Arckon now supports NIST AI RMF 1.0 and SR 26-2 (April 2026 model risk guidance) for financial sector deployments.</p>")
+                "<p>Arckon now supports NIST AI RMF 1.0 and SR 26-2 (April 2026 model risk guidance) for financial sector deployments.</p>"
+                "<p><b>What's new in v1.3.0:</b> Agent Registry with review dates and needs-attention filtering, hardened tenant isolation, "
+                "MCP discovery cutoff and process privacy, customer lifecycle reservation/revocation, and Okta-ready synthetic identity preview.</p>")
 
     prereqs = ("<ul>"
                "<li>Python 3.11 or later (required on every machine)</li>"
@@ -455,24 +461,153 @@ def build(root: pathlib.Path, page: str | None = None) -> bytes:
             "</ul>")
 
     command_center = ("<p>The Command Center shows all connected devices in one view.</p>"
-                      "<ul>"
-                      "<li>Devices appear automatically within 5 minutes of agent install</li>"
-                      "<li>Click any device row to load its full dashboard inline</li>"
-                      "<li>\"Scan Now\" button queues an immediate scan on that device</li>"
-                      "<li>\"Full Report\" opens the device dashboard in a new tab</li>"
-                      "<li>Network Discovery scans the local subnet for AI services</li>"
-                      "<li>Device list auto-refreshes every 60 seconds without a page reload</li>"
-                      "</ul>"
-                      "<h4>Command examples</h4>"
-                      "<pre><code># Generate a JSON report for compliance review\n"
-                      "python3 audit.py --mode config --profile financial --output json --out-file pnc_audit\n\n"
-                      "# Scan a large enterprise repository (increase file limit)\n"
-                      "python3 audit.py --mode config --profile financial --max-files 5000 --output plain\n\n"
-                      "# Compare two previous scans (before/after remediation)\n"
-                      "python3 audit.py --compare before.json after.json\n\n"
-                      "# Run financial profile (NIST AI RMF + SR 26-2)\n"
-                      "python3 audit.py --mode config --profile financial --output plain\n"
-                      "</code></pre>")
+                       "<ul>"
+                       "<li>Devices appear automatically within 5 minutes of agent install</li>"
+                       "<li>Click any device row to load its full dashboard inline</li>"
+                       "<li>\"Scan Now\" button queues an immediate scan on that device</li>"
+                       "<li>\"Full Report\" opens the device dashboard in a new tab</li>"
+                       "<li>Network Discovery scans the local subnet for AI services</li>"
+                       "<li>Device list auto-refreshes every 60 seconds without a page reload</li>"
+                       "</ul>"
+                       "<h4>Command examples</h4>"
+                       "<pre><code># Generate a JSON report for compliance review\n"
+                       "python3 audit.py --mode config --profile financial --output json --out-file pnc_audit\n\n"
+                       "# Scan a large enterprise repository (increase file limit)\n"
+                       "python3 audit.py --mode config --profile financial --max-files 5000 --output plain\n\n"
+                       "# Compare two previous scans (before/after remediation)\n"
+                       "python3 audit.py --compare before.json after.json\n\n"
+                       "# Run financial profile (NIST AI RMF + SR 26-2)\n"
+                       "python3 audit.py --mode config --profile financial --output plain\n"
+                       "</code></pre>")
+
+    agent_registry = (
+        "<p>The <b>Agent Registry</b> is the central place to track every AI agent, model, "
+        "tool, and service that Arckon discovers across your environment. Each registry entry "
+        "shows what the asset is, who it belongs to, how it is authorized, and when it was last reviewed.</p>"
+
+        "<h3>Review Dates and the Needs Attention Filter</h3>"
+        "<p>Every registry entry has a <b>Review Date</b> field. This is the date a human owner or reviewer "
+        "last confirmed that the entry is still accurate, still authorized, and still compliant with your policies.</p>"
+        "<ul>"
+        "<li>Open the registry and click the calendar icon on any row to set or update the review date.</li>"
+        "<li>Clicking <b>Clear Review</b> removes the date and flags the entry for re-review.</li>"
+        "<li>Use the <b>Needs Attention</b> checkbox at the top of the page to show only entries that are missing a review date or whose review is overdue.</li>"
+        "<li>The review status is computed in your browser's local timezone, so the same UTC timestamp displays consistently for every viewer.</li>"
+        "</ul>"
+
+        "<h3>Assignment and Ownership</h3>"
+        "<p>Registry entries can be assigned to a user or team. When you change an assignment, or clear an existing one, "
+        "the change is recorded in the audit log so you can prove who owned an asset at any point in time.</p>"
+        "<ul>"
+        "<li>Click <b>Assign</b> on a registry row and choose the responsible party.</li>"
+        "<li>Click <b>Unassign</b> to remove ownership. The previous owner remains in the audit history.</li>"
+        "<li>Reassigning an entry does not delete prior audit records; the history stays scoped to the device or entry it belongs to.</li>"
+        "</ul>"
+
+        "<h3>Audit Trail</h3>"
+        "<p>The registry records the following events automatically:</p>"
+        "<ul>"
+        "<li>Review date set, updated, or cleared</li>"
+        "<li>Owner assignment, unassignment, or reassignment</li>"
+        "<li>Entry creation from discovery or manual import</li>"
+        "</ul>"
+        "<p>You can inspect the audit history from the dashboard or export it for compliance reviews. "
+        "Each event includes the user who performed the action and a UTC timestamp.</p>"
+
+        "<h3>Mixed-Version Compatibility</h3>"
+        "<p>Agents in the field may run slightly different versions during a fleet rollout. The registry accepts payloads "
+        "from older and newer agent versions and stores them without losing fields that the server does not yet recognize. "
+        "This lets you upgrade gradually while keeping the registry complete.</p>"
+    )
+
+    tenant_isolation = (
+        "<p>Arckon is designed for multi-tenant deployments. In v1.3.0 and later, the server is bound to exactly one customer "
+        "per container instance and refuses to serve requests for any other tenant. This prevents accidental cross-tenant data exposure.</p>"
+
+        "<h3>How Tenant Binding Works</h3>"
+        "<ul>"
+        "<li>Each container is started with <code>SENTINEL_CUSTOMER_ID</code> set to a specific tenant ID such as <code>opco</code>, <code>pix</code>, or <code>mfdynamicsllc</code>.</li>"
+        "<li>The server opens only the tenant's own database at <code>/app/data/agents.db</code>; no shared top-level database is used.</li>"
+        "<li>Dashboard authentication checks that the logged-in user's <code>customer_id</code> matches the container's binding.</li>"
+        "<li>Cloud-ingest endpoints (cloud assets, eTMF events, model monitoring, data provenance) resolve only to the bound tenant's store.</li>"
+        "</ul>"
+
+        "<h3>What This Protects Against</h3>"
+        "<ul>"
+        "<li>A request accidentally carrying the wrong tenant token is rejected.</li>"
+        "<li>An admin UI session for one tenant cannot switch to another tenant by changing a URL parameter.</li>"
+        "<li>Background jobs such as scheduled scans operate only on the bound customer database.</li>"
+        "</ul>"
+
+        "<h3>Operational Limits</h3>"
+        "<p>Tenant binding is enforced in code, not by physical separation. It protects against application-layer mistakes and "
+        "misconfiguration, but it does not replace network segmentation, backup isolation, or separate infrastructure for tenants "
+        "with strict regulatory requirements. If you need complete physical separation, run separate VM or Kubernetes instances per tenant.</p>"
+
+        "<h3>Health Behavior</h3>"
+        "<p>The <code>/health</code> endpoint returns HTTP 503 if the container is not properly bound to a customer and authenticated "
+        "access would fail. Load balancers and monitoring probes should treat a sustained 503 as a configuration error rather than a healthy idle state.</p>"
+    )
+
+    mcp_security = (
+        "<p><b>Model Context Protocol (MCP)</b> servers extend AI assistants by giving them access to files, APIs, databases, and other tools. "
+        "Because an MCP server can read and write on behalf of an AI agent, Arckon treats MCP discovery and inventory as a security-critical feature.</p>"
+
+        "<h3>MCP Discovery Cutoff</h3>"
+        "<p>Starting in v1.3.0, Arckon no longer delivers MCP <i>discovery commands</i> to agents automatically and no longer ingests discovery "
+        "reports into the registry until a safe assignment-bound protocol is in place. This is a deliberate hardening step: we can enumerate "
+        "advertised MCP servers from the agent's environment without granting the server side the ability to probe or call those tools at runtime.</p>"
+        "<ul>"
+        "<li>Agents still report which MCP servers they have configured (advertised tools).</li>"
+        "<li>The dashboard distinguishes <b>advertised tools</b> (what an MCP server claims to offer) from <b>runtime calls</b> (what the AI actually invoked).</li>"
+        "<li>Probe-limited authentication results are shown separately from proof of access; a successful probe only means the endpoint responded, not that the agent has full control.</li>"
+        "</ul>"
+
+        "<h3>Process Privacy</h3>"
+        "<p>Arckon no longer collects raw process command lines during MCP discovery. The server discards <code>process_info</code> at ingestion and "
+        "scrubs any existing stored values when it starts up. This reduces the risk of capturing sensitive arguments such as API keys, tokens, or "
+        "private paths that might appear in a process invocation.</p>"
+
+        "<h3>What You See in the Dashboard</h3>"
+        "<ul>"
+        "<li><b>MCP Dashboard:</b> a summary of advertised MCP servers and their tool counts, with wording that clearly separates inventory from runtime activity.</li>"
+        "<li><b>Reports and CSV exports:</b> the same wording conventions are used so compliance audiences do not misinterpret a discovery scan as an access audit.</li>"
+        "</ul>"
+
+        "<h3>Deployment Note</h3>"
+        "<p>The cutoff applies to commands issued after v1.3.0 is deployed. Agents that received discovery commands before the upgrade may still execute "
+        "those old commands until they are replaced or their command queue is cleared. After rollout, review the fleet for old agent versions and "
+        "replace them to fully eliminate legacy discovery behavior.</p>"
+    )
+
+    customer_lifecycle = (
+        "<p>The admin console manages the full lifecycle of a customer tenant: creation, activation, suspension, deletion, and permanent removal. "
+        "v1.3.0 adds reservation and revocation controls so that a deleted tenant ID cannot be silently reused and residual access is revoked.</p>"
+
+        "<h3>Deleting a Customer</h3>"
+        "<p>When you delete a customer from the admin console, the customer ID is reserved. The tenant's data and secrets remain in place until you "
+        "explicitly choose permanent deletion, but no new customer can be created with the same ID while the reservation exists.</p>"
+
+        "<h3>Permanent Deletion</h3>"
+        "<p>Permanent deletion is a one-way action that runs in a single transaction. It revokes:</p>"
+        "<ul>"
+        "<li>All device credentials issued to the tenant's agents</li>"
+        "<li>All pending enrollment grants</li>"
+        "<li>All active support sessions tied to the customer</li>"
+        "</ul>"
+        "<p>After permanent deletion, the customer ID stays reserved so it cannot be accidentally recreated with empty defaults.</p>"
+
+        "<h3>Blocked Recreation</h3>"
+        "<p>If any data directory, secret file, or enrollment artifact still exists for a reserved customer ID, creating a new customer with that ID "
+        "is blocked. This prevents a new customer from inheriting leftover keys, databases, or device registrations from a previous tenant.</p>"
+
+        "<h3>When to Use Each State</h3>"
+        "<table class=\"sev-table\">"
+        "<tr><th>Suspend</th><td>Temporarily disable access without deleting data. Useful for non-payment or investigation.</td></tr>"
+        "<tr><th>Delete</th><td>Mark the tenant as removed, reserve the ID, keep data for retention or legal hold.</td></tr>"
+        "<tr><th>Delete permanently</th><td>Irreversibly remove data, revoke credentials, and block ID reuse.</td></tr>"
+        "</table>"
+    )
 
     settings = (
         "<p>The <b>Settings</b> panel is at the bottom of the Command Center sidebar. "
@@ -2012,6 +2147,10 @@ def build(root: pathlib.Path, page: str | None = None) -> bytes:
         'status': status,
         'tabs': tabs,
         'command': command_center,
+        'agent-registry': agent_registry,
+        'tenant-isolation': tenant_isolation,
+        'mcp-security': mcp_security,
+        'customer-lifecycle': customer_lifecycle,
         'settings': settings,
         'templates': templates,
         'alerts': alerts,
