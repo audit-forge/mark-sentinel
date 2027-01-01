@@ -25,6 +25,7 @@ def handler(monkeypatch):
     monkeypatch.setattr(server, '_has_technical_reports', lambda: True)
     h = object.__new__(server._Handler)
     h.path = '/'
+    h._session_user = lambda: {'role': 'admin', 'customer_id': 'customer'}
     h.wfile = io.BytesIO()
     h.headers_sent = {}
     h.send_response = lambda status: setattr(h, 'status', status)
@@ -69,11 +70,13 @@ def test_device_csv_denies_missing_or_unauthorized_report(handler):
 
 def test_mcp_csv_and_technical_license(handler, monkeypatch):
     handler.path = '/api/fleet/mcp/report?fmt=csv'
-    handler._store = lambda: SimpleNamespace(list_mcp_servers=lambda: [{'host': 'host', 'port': 80}])
+    handler._store = lambda: SimpleNamespace(list_mcp_servers=lambda **kw: [{'host': 'host', 'port': 80}])
     handler._api_fleet_mcp_report()
-    rows = list(csv.DictReader(io.StringIO(handler.wfile.getvalue().decode())))
-    assert rows[0]['host'] == 'host'
-    assert rows[0]['port'] == '80'
+    rows = list(csv.reader(io.StringIO(handler.wfile.getvalue().decode())))
+    assert rows[1][0] == 'host'
+    assert rows[1][1] == '80'
+    assert rows[0][-1] == 'MCP discovery and report ingestion disabled; findings may be stale'
+    assert rows[1][-1] == 'Disabled; findings may be stale and may not reflect current conditions'
     handler.path += '&tier=technical'
     monkeypatch.setattr(server, '_has_technical_reports', lambda: False)
     handler._api_fleet_mcp_report()
@@ -150,7 +153,7 @@ def test_csv_formula_prefixes(handler, monkeypatch, value, export):
         data = handler.wfile.getvalue()
     elif export == 'mcp':
         handler.path = '/api/fleet/mcp/report?fmt=csv&tier=technical'
-        handler._store = lambda: SimpleNamespace(list_mcp_servers=lambda: [{'host': value, 'process_info': value}])
+        handler._store = lambda: SimpleNamespace(list_mcp_servers=lambda **kw: [{'host': value, 'process_info': value}])
         monkeypatch.setattr(server, '_has_technical_reports', lambda: True)
         handler._api_fleet_mcp_report()
         data = handler.wfile.getvalue()
@@ -202,14 +205,88 @@ def test_fleet_csv_tier_minimization(handler, monkeypatch, tier):
 def test_mcp_csv_tier_minimization(handler, monkeypatch, tier):
     monkeypatch.setattr(server, '_has_technical_reports', lambda: True)
     handler.path = '/api/fleet/mcp/report?fmt=csv&tier=' + tier
-    handler._store = lambda: SimpleNamespace(list_mcp_servers=lambda: [
+    handler._store = lambda: SimpleNamespace(list_mcp_servers=lambda **kw: [
         {'host': 'secret-host', 'auth_status': 'required', 'process_info': 'secret-process'}])
     handler._api_fleet_mcp_report()
     text = handler.wfile.getvalue().decode()
     assert ('secret-host' in text) == (tier != 'executive')
     assert ('secret-process' in text) == (tier == 'technical')
+    assert 'MCP discovery and report ingestion disabled' in text
+    assert 'findings may be stale' in text
     if tier == 'executive':
-        assert list(csv.reader(io.StringIO(text)))[1] == ['1', '0', '1', '0']
+        rows = list(csv.reader(io.StringIO(text)))
+        assert [row[:4] for row in rows] == [
+            ['Reported discovery findings', 'Reported initialize succeeded without authentication',
+             'Reported probe HTTP 401 (MCP not confirmed)', 'Other or unknown auth status'],
+            ['1', '0', '1', '0']]
+        assert rows[0][-1] == 'MCP discovery and report ingestion disabled; findings may be stale'
+        assert rows[1][-1] == 'Disabled; findings may be stale and may not reflect current conditions'
+
+
+@pytest.mark.parametrize('statuses,counts', [([], ['0', '0', '0', '0']),
+    (['none', 'none', 'required', 'unknown', 'process', None], ['6', '2', '1', '3'])])
+def test_mcp_executive_csv_probe_counts(handler, statuses, counts):
+    handler.path = '/api/fleet/mcp/report?fmt=csv&tier=executive'
+    handler._store = lambda: SimpleNamespace(list_mcp_servers=lambda **kw: [
+        {'auth_status': status} for status in statuses])
+    handler._api_fleet_mcp_report()
+    rows = list(csv.reader(io.StringIO(handler.wfile.getvalue().decode())))
+    assert rows[0][:4] == ['Reported discovery findings', 'Reported initialize succeeded without authentication',
+                       'Reported probe HTTP 401 (MCP not confirmed)', 'Other or unknown auth status']
+    assert rows[1][:4] == counts
+    assert rows[0][-1] == 'MCP discovery and report ingestion disabled; findings may be stale'
+    assert rows[1][-1] == 'Disabled; findings may be stale and may not reflect current conditions'
+
+
+@pytest.mark.parametrize('tier', ['executive', 'ciso', 'technical'])
+def test_mcp_csv_empty_when_discovery_disabled(handler, tier):
+    handler.path = '/api/fleet/mcp/report?fmt=csv&tier=' + tier
+    handler._store = lambda: SimpleNamespace(list_mcp_servers=lambda **kw: [])
+    handler._api_fleet_mcp_report()
+    rows = list(csv.reader(io.StringIO(handler.wfile.getvalue().decode())))
+    assert rows[0][-1] == 'MCP discovery and report ingestion disabled; findings may be stale'
+    if tier == 'executive':
+        assert rows[1] == ['0', '0', '0', '0', 'Disabled; findings may be stale and may not reflect current conditions']
+    else:
+        assert len(rows) == 1
+        assert 'disabled' in rows[0][-1].lower() and 'stale' in rows[0][-1].lower()
+
+
+@pytest.mark.parametrize('tier', ['executive', 'ciso', 'technical'])
+@pytest.mark.parametrize('auth', [None, 'none', 'required', 'unknown'])
+def test_mcp_report_limits_claims_to_reported_probe_evidence(tier, auth):
+    records = [] if auth is None else [dict(host='<img src=x>', port=8080, source='network',
+                                            auth_status=auth, tools=[])]
+    report = server._build_mcp_report_html(records, tier)
+    text = html.unescape(report)
+    assert 'Runtime call visibility is unavailable, not zero' in text
+    assert 'HTTP 401 does not confirm MCP' in text
+    assert 'does not establish that no tools exist' in text
+    assert 'All MCP servers require authentication' not in text
+    assert 'can invoke exposed tools' not in text
+    assert 'Compliant with' not in text and 'posture is consistent with' not in text
+    if auth is None:
+        assert 'authentication posture is not established' in text
+        assert 'NOT ASSESSED' in text
+    elif auth == 'none':
+        assert 'initialize probe(s) succeeded without authentication' in text
+        assert 'Tool invocation and other access were not established' in text
+    elif auth == 'required':
+        assert 'probe(s) received HTTP 401' in text
+    else:
+        assert 'unverified authentication' in text
+    if auth and tier != 'executive':
+        assert '&lt;img src=x&gt;' in report and '<img src=x>' not in report
+        assert 'Not reported or enumeration empty' in text
+
+
+def test_mcp_technical_report_tools_are_advertisements_not_proven_access():
+    report = server._build_mcp_report_html([dict(host='host', port=1, source='network',
+        auth_status='none', tools=['exec<img src=x>'])], 'technical')
+    assert 'Reported advertised tools:' in report
+    assert 'access not established' in report
+    assert 'accessible with no auth' not in report
+    assert 'exec&lt;img src=x&gt;' in report and '<img src=x>' not in report
 
 
 def test_email_reassignment_excludes_old_report(monkeypatch, tmp_path):
@@ -279,6 +356,13 @@ def test_legacy_fleet_csv_schema_and_all_statuses(handler, tier):
     rows = list(csv.reader(io.StringIO(handler.wfile.getvalue().decode())))
     assert rows[0] == ['Device', 'Platform', 'Last Seen', 'Check ID', 'Title', 'Status', 'Severity']
     assert [r[3] for r in rows[1:]] == ['A', 'B', '']
+
+
+def test_dashboard_mcp_discovery_controls_disabled():
+    page = server._build_fleet_html([], store=None)
+    assert 'MCP discovery disabled' in page
+    assert 'MCP discovery disabled: safe reassignment cannot be guaranteed' in page
+    assert 'disabled' in re.search(r'<button[^>]*>MCP discovery disabled</button>', page)[0]
 
 
 def test_tiered_csv_controls_are_opted_in():

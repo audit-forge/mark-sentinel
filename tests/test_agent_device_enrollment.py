@@ -346,6 +346,23 @@ def test_reinstall_dispatch_never_launches_privileged_execution(config, monkeypa
     execution.assert_not_called()
 
 
+def test_daemon_ignores_legacy_mcp_discovery_command(config, monkeypatch, caplog):
+    import discovery
+
+    config['device_token'] = DEVICE_TOKEN
+    daemon_setup(monkeypatch, config)
+    monkeypatch.setattr(agent, 'poll_for_command', Mock(return_value='discover_mcp'))
+    scan = Mock(side_effect=AssertionError('MCP scan forbidden'))
+    report = Mock(side_effect=AssertionError('MCP report forbidden'))
+    monkeypatch.setattr(discovery, 'discover_mcp_servers', scan)
+    monkeypatch.setattr(agent, 'report_mcp', report)
+    with pytest.raises(StopDaemon):
+        agent.main()
+    scan.assert_not_called()
+    report.assert_not_called()
+    assert 'MCP discovery command ignored' in caplog.text
+
+
 def test_signed_update_still_uses_bootstrap_without_enrollment(config, monkeypatch):
     config.pop('device_enrollment_token')
     read = Mock(side_effect=ValueError('stop before artifacts'))

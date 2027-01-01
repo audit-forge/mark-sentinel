@@ -12,11 +12,19 @@ import pytest
 import server
 
 
+SYNTHETIC_TENANT_ID = 'tenant'
+
+
 @pytest.fixture
 def dashboard(monkeypatch):
     for name in ('SENTINEL_TRUSTED_PROXY', 'SENTINEL_TRUSTED_PROXY_TOKEN',
-                 'SENTINEL_TRUSTED_PROXY_TOKEN_FILE', 'PUBLIC_ADMIN_URL', 'PUBLIC_DASHBOARD_URL'):
+                 'SENTINEL_TRUSTED_PROXY_TOKEN_FILE', 'PUBLIC_ADMIN_URL', 'PUBLIC_DASHBOARD_URL',
+                 'SENTINEL_CUSTOMER_ID'):
         monkeypatch.delenv(name, raising=False)
+    # Explicitly bind this isolated server instance to a synthetic tenant so the
+    # dashboard auth boundary does not fail closed with a 503 when an outer
+    # environment leaves SENTINEL_CUSTOMER_ID unset or empty.
+    monkeypatch.setenv('SENTINEL_CUSTOMER_ID', SYNTHETIC_TENANT_ID)
     registry = Mock()
     registry.has_customers.return_value = True
     registry.get_session.return_value = None
@@ -219,7 +227,8 @@ def test_unsafe_returns_rejected_in_cloud_and_local(dashboard, monkeypatch, valu
     cloud(monkeypatch, dashboard)
     assert_handoff(dashboard.request(path=path))
     response = dashboard.request(path=path, headers={
-        'X-Sentinel-Proxy-Token': 'proxy-secret', 'X-Sentinel-User-Email': 'viewer@example.test'})
+        'X-Sentinel-Proxy-Token': 'proxy-secret', 'X-Sentinel-User-Email': 'viewer@example.test',
+        'X-Sentinel-Customer-ID': SYNTHETIC_TENANT_ID})
     assert response.headers['Location'] == '/'
 
 

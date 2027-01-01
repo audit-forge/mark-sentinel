@@ -168,7 +168,11 @@ def test_invalid_unknown_revoked_and_anonymous_denied(env, route, token):
 def test_mixed_batches_rejected_atomically(env, route, key, bad):
     before = counts(env.store)
     payload = {'device_id': 'a', 'hostname': 'host', key: [{'device_id': 'a'}, bad]}
-    assert request(env, route, payload=payload)[0] == 403
+    status, response = request(env, route, payload=payload)
+    if route == 'mcp':
+        assert status == 503 and 'disabled' in response['error']
+    else:
+        assert status == 403
     assert counts(env.store) == before
 
 

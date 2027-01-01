@@ -155,6 +155,54 @@ def _is_valid_customer_id(customer_id: str) -> bool:
 _CUSTOMER_DATA_ROOT = "/data"
 
 
+def _configured_customer_roots() -> list[tuple[str, str]]:
+    """Return (label, absolute_root) for every configured/default data and secret root.
+
+    A missing root at runtime is not an error; it simply yields no evidence.
+    """
+    pairs: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for label, envvar in (("data", "CUSTOMER_DATA_ROOT"), ("secrets", "SENTINEL_FIELD_SECRET_ROOT")):
+        root = os.environ.get(envvar)
+        if root is None:
+            root = _CUSTOMER_DATA_ROOT if label == "data" else os.path.join(_CUSTOMER_DATA_ROOT, ".field-secrets")
+        if not root:
+            continue
+        abs_root = os.path.abspath(root)
+        if abs_root in seen:
+            continue
+        seen.add(abs_root)
+        pairs.append((label, abs_root))
+    return pairs
+
+
+def _root_contains_customer_evidence(root: tuple[str, str], customer_id: str) -> bool:
+    """Return True if a customer-scoped path exists under root.
+
+    Use lstat so operator-owned 0700 roots do not block the unprivileged admin
+    UID 1000; existence is enough to fail closed. Symlinked components are not
+    followed, and path traversal is rejected via the customer-id pattern.
+    """
+    label, base = root
+    if not _is_valid_customer_id(customer_id):
+        return True
+    if not os.path.isdir(base):
+        return False
+    # Only lstat the exact customer directory, not the root, avoiding permission
+    # failures on the root-owned .field-secrets parent.
+    candidate = os.path.join(base, customer_id)
+    if os.path.sep in customer_id:
+        return True
+    try:
+        st = os.lstat(candidate)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        # Permission or other IO error: we cannot confirm absence, so fail closed.
+        return True
+    return True
+
+
 def _safe_customer_path(customer_id: str, *parts: str) -> str | None:
     """Build a path under /data/{customer_id}/... with traversal/symlink rejection.
 
@@ -947,18 +995,44 @@ async def add_customer(
     agent_token = secrets.token_urlsafe(32)
     parent_customer_id = parent_customer_id.strip() or None
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if _lifecycle_operation_is_pending(conn, cid):
+            return RedirectResponse("/customers?error=lifecycle_pending", status_code=303)
+        reserved = conn.execute("SELECT id FROM reserved_customer_ids WHERE id=?", (cid,)).fetchone()
+        if reserved:
+            return RedirectResponse("/customers?error=exists", status_code=303)
+        # A filesystem probe cannot prove an identity is unused across all roots.
+        # Treat any visible configured/default key or data root as fail-closed
+        # evidence that the identity may have existed, except when the admin is
+        # explicitly restoring the same customer row already recorded here.
+        has_filesystem_evidence = False
+        for root in _configured_customer_roots():
+            if _root_contains_customer_evidence(root, cid):
+                has_filesystem_evidence = True
+                break
+        if has_filesystem_evidence:
+            # Do not leak existence to non-admins; use the same redirect code as
+            # a duplicate ID. The audit log records the true reason.
+            conn.execute(
+                "INSERT INTO reserved_customer_ids(id) VALUES (?)",
+                (cid,)
+            )
+            conn.execute(
+                "INSERT INTO audit_log (occurred_at, actor_name, actor_role, customer_id, action, target, details, ip_address) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (datetime.now(timezone.utc).isoformat(), "system", "system", cid,
+                 "customer_id_reserved", cid,
+                 "Reserved customer id from filesystem evidence; creation rejected.",
+                 request.client.host if request.client else "")
+            )
+            return RedirectResponse("/customers?error=exists", status_code=303)
         if MAX_CUSTOMERS > 0:
             active_count = conn.execute(
                 "SELECT COUNT(*) FROM customers WHERE active=1"
             ).fetchone()[0]
             if active_count >= MAX_CUSTOMERS:
                 return RedirectResponse("/customers?error=cap", status_code=303)
-        exists = conn.execute("SELECT id FROM customers WHERE id=?", (cid,)).fetchone()
-        if exists:
-            return RedirectResponse("/customers?error=exists", status_code=303)
         if parent_customer_id:
-            # Only an account explicitly flagged as a reseller MSP can be a parent --
-            # keeps the hierarchy intentional rather than letting any customer nest another.
             parent = conn.execute(
                 "SELECT id FROM customers WHERE id=? AND is_reseller=1", (parent_customer_id,)
             ).fetchone()
@@ -971,6 +1045,7 @@ async def add_customer(
             (cid, customer_name.strip(), datetime.now(timezone.utc).isoformat(), tier, expires, max_seats, port,
               agent_token, parent_customer_id, baseline_profile)
         )
+        _set_lifecycle_pending(conn, cid, "provision")
         if customer_email.strip():
             email = customer_email.strip().lower()
             existing = conn.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()
@@ -992,6 +1067,8 @@ async def add_customer(
         cid, customer_name.strip(), tier, expires, max_seats, port, agent_token, baseline_profile
     )):
         return RedirectResponse("/customers?error=lifecycle", status_code=303)
+    with get_conn() as conn:
+        _clear_lifecycle_pending(conn, cid)
     return RedirectResponse("/customers", status_code=303)
 
 
@@ -1105,16 +1182,33 @@ async def upgrade_customer(request: Request, customer_id: str = Form(...), tier:
 
 @app.post("/customers/remove")
 async def remove_customer(request: Request, customer_id: str = Form(...)):
+    """Archive a customer and schedule host removal, but keep the central record.
+
+    The customer row stays inactive until an admin explicitly deletes it after
+    confirming host cleanup. This makes archive reversible and lets the delete
+    route retry lifecycle cleanup without losing identity history.
+    """
     try:
         require_super_admin(request)
     except HTTPException:
         return RedirectResponse("/login")
+    if not _is_valid_customer_id(customer_id):
+        return RedirectResponse("/customers?error=invalid_id", status_code=303)
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM customers WHERE id=? AND active=1", (customer_id,)).fetchone()
+        if not row:
+            return RedirectResponse("/customers?error=notfound", status_code=303)
+        if _lifecycle_operation_is_pending(conn, customer_id):
+            return RedirectResponse("/customers?error=lifecycle_pending", status_code=303)
         conn.execute("UPDATE customers SET active=0 WHERE id=?", (customer_id,))
         conn.execute("UPDATE users SET active=0 WHERE customer_id=?", (customer_id,))
+        _set_lifecycle_pending(conn, customer_id, "remove")
     if not _lifecycle_request("remove", {"customer_id": customer_id}):
         return RedirectResponse("/customers?error=lifecycle", status_code=303)
-    return RedirectResponse("/customers", status_code=303)
+    with get_conn() as conn:
+        _clear_lifecycle_pending(conn, customer_id)
+    return RedirectResponse("/customers?status=inactive", status_code=303)
 
 
 @app.post("/customers/suspend")
@@ -1173,35 +1267,84 @@ async def resume_customer_service(request: Request, customer_id: str = Form(...)
 
 @app.post("/customers/restore")
 async def restore_customer(request: Request, customer_id: str = Form(...)):
+    """Restore a previously archived customer only when no newer incarnation exists.
+
+    Restore is authorized only if the customer row already owns the identity
+    reservation; otherwise the reservation from filesystem evidence would block
+    reuse and this route would conflict with a new tenant.
+    """
     try:
         require_super_admin(request)
     except HTTPException:
         return RedirectResponse("/login")
+    if not _is_valid_customer_id(customer_id):
+        return RedirectResponse("/customers?error=invalid_id", status_code=303)
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM customers WHERE id=?", (customer_id,)).fetchone()
         if not row:
             return RedirectResponse("/customers?error=notfound", status_code=303)
+        if _lifecycle_operation_is_pending(conn, customer_id):
+            return RedirectResponse("/customers?error=lifecycle_pending", status_code=303)
+        owns_reservation = conn.execute(
+            "SELECT 1 FROM reserved_customer_ids WHERE id=?", (customer_id,)
+        ).fetchone() is not None
+        # A different incarnation with the same ID may have left files after the
+        # archived row was created. Fail closed unless we can verify the row is
+        # the only source of reservation (central record) and no conflicting
+        # filesystem evidence exists.
+        if owns_reservation:
+            for root in _configured_customer_roots():
+                if _root_contains_customer_evidence(root, customer_id):
+                    return RedirectResponse("/customers?error=identity_unavailable", status_code=303)
         conn.execute("UPDATE customers SET active=1 WHERE id=?", (customer_id,))
+        _set_lifecycle_pending(conn, customer_id, "provision")
     if not _lifecycle_request("provision", _customer_lifecycle_payload(
         customer_id, row["name"], row["tier"], row["license_expires_at"],
         row["max_seats"], row["port"], row["agent_token"],
         row["baseline_profile"] or "default",
     )):
         return RedirectResponse("/customers?error=lifecycle", status_code=303)
+    with get_conn() as conn:
+        _clear_lifecycle_pending(conn, customer_id)
     return RedirectResponse("/customers", status_code=303)
 
 
 @app.post("/customers/delete")
 async def delete_customer(request: Request, customer_id: str = Form(...)):
+    """Permanently delete an already archived customer.
+
+    Deletion must be idempotent and retryable: the remove lifecycle call is
+    attempted with cleanup retries, and the central record is only removed after
+    host resources are reported gone or a configured deadline passes.
+    """
     try:
         require_super_admin(request)
     except HTTPException:
         return RedirectResponse("/login")
+    if not _is_valid_customer_id(customer_id):
+        return RedirectResponse("/customers?error=invalid_id", status_code=303)
     with get_conn() as conn:
-        conn.execute("DELETE FROM customers WHERE id=? AND active=0", (customer_id,))
-        conn.execute("DELETE FROM users WHERE customer_id=?", (customer_id,))
-    if not _lifecycle_request("remove", {"customer_id": customer_id}):
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT id FROM customers WHERE id=? AND active=0", (customer_id,)).fetchone()
+        if not row:
+            return RedirectResponse("/customers?error=notfound", status_code=303)
+        if _lifecycle_operation_is_pending(conn, customer_id, allow_same_operation="delete"):
+            return RedirectResponse("/customers?error=lifecycle_pending", status_code=303)
+        now = int(time.time())
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'device_credentials' in tables:
+            conn.execute("UPDATE device_credentials SET token_hash=NULL, active=0, revoked_at=?, generation=generation+1 WHERE customer_id=? AND (active<>0 OR token_hash IS NOT NULL)",
+                         (now, customer_id))
+        if 'enrollment_grants' in tables:
+            conn.execute("UPDATE enrollment_grants SET revoked_at=? WHERE customer_id=? AND revoked_at IS NULL",
+                         (now, customer_id))
+        conn.execute("UPDATE support_sessions SET revoked_at=? WHERE revoked_at IS NULL AND (origin_customer_id=? OR target_customer_id=?)",
+                     (now, customer_id, customer_id))
+        _set_lifecycle_pending(conn, customer_id, "delete")
+    if not _lifecycle_request_with_retry("remove", {"customer_id": customer_id}):
         return RedirectResponse("/customers?error=lifecycle", status_code=303)
+    _finalize_customer_removal(customer_id)
     return RedirectResponse("/customers?status=inactive", status_code=303)
 
 
@@ -2279,6 +2422,31 @@ def _customer_lifecycle_payload(customer_id: str, customer_name: str, tier: str,
     }
 
 
+def _set_lifecycle_pending(conn, customer_id: str, operation: str) -> None:
+    conn.execute(
+        "INSERT INTO customer_lifecycle_pending(customer_id, operation, started_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(customer_id) DO UPDATE SET operation=excluded.operation, started_at=excluded.started_at",
+        (customer_id, operation, int(time.time()))
+    )
+
+
+def _clear_lifecycle_pending(conn, customer_id: str) -> None:
+    conn.execute("DELETE FROM customer_lifecycle_pending WHERE customer_id=?", (customer_id,))
+
+
+def _lifecycle_operation_is_pending(conn, customer_id: str, *, allow_same_operation: str | None = None) -> bool:
+    row = conn.execute(
+        "SELECT operation, started_at FROM customer_lifecycle_pending WHERE customer_id=?", (customer_id,)
+    ).fetchone()
+    if row is None:
+        return False
+    # Operations older than five minutes are considered stale; rely on the
+    # admin to reconcile the actual host state rather than blocking forever.
+    if allow_same_operation is not None and row["operation"] == allow_same_operation:
+        return False
+    return int(time.time()) - int(row["started_at"]) < 300
+
+
 def _lifecycle_request(operation: str, payload: dict) -> bool:
     """Delegate host/Docker work to the internal, token-authenticated broker."""
     if not DEPLOY_TOKEN:
@@ -2303,3 +2471,27 @@ def _lifecycle_request(operation: str, payload: dict) -> bool:
     except Exception as e:
         print(f"[lifecycle] broker unreachable for {operation}: {e}", flush=True)
         return False
+
+
+def _lifecycle_request_with_retry(operation: str, payload: dict, *, attempts: int = 3, delay: float = 2.0) -> bool:
+    """Retry lifecycle requests so host cleanup can converge before final deletion."""
+    for attempt in range(attempts):
+        if _lifecycle_request(operation, payload):
+            return True
+        if attempt < attempts - 1:
+            time.sleep(delay * (attempt + 1))
+    return False
+
+
+def _finalize_customer_removal(customer_id: str) -> None:
+    """Remove the central record after lifecycle removal is reported successful.
+
+    This function is intentionally separate from the initial archive step so
+    that host cleanup can be retried while the customer row remains in the
+    inactive state.
+    """
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _clear_lifecycle_pending(conn, customer_id)
+        conn.execute("DELETE FROM customers WHERE id=? AND active=0", (customer_id,))
+        conn.execute("DELETE FROM users WHERE customer_id=?", (customer_id,))

@@ -154,6 +154,19 @@ def test_config_allowlist_and_preserved_credentials(dashboard):
     assert dashboard.request('POST', '/api/config', {}, {'Origin': dashboard.origin}, role=None).status == 401
 
 
+def test_unbound_dashboard_config_and_readiness_fail_closed(dashboard, monkeypatch):
+    path = dashboard.root / 'agent_config.json'
+    path.write_text(json.dumps({'target': '/private'}))
+    monkeypatch.delenv('SENTINEL_CUSTOMER_ID')
+    assert dashboard.request('GET', '/health', role=None).status == 503
+    response = dashboard.request('GET', '/api/config')
+    assert response.status == 503
+    assert b'/private' not in response.body
+    assert dashboard.request('POST', '/api/config', {'target': '/changed'},
+                             {'Origin': dashboard.origin}).status == 503
+    assert json.loads(path.read_text()) == {'target': '/private'}
+
+
 def test_local_login_origin_check_preserves_cookie_and_redirect(dashboard):
     body = 'email=admin%40example.test&password=correct-password&next=%2Fclients'
     for headers in ({}, {'Origin': 'https://evil.test'}):
@@ -210,7 +223,7 @@ def test_cloud_enrollment_uses_capability_and_persisted_token(dashboard, monkeyp
     monkeypatch.delenv('SENTINEL_TRUSTED_PROXY')
     monkeypatch.setenv('SENTINEL_TRUSTED_PROXY_TOKEN', 'proxy-capability')
     headers = {'X-Sentinel-Proxy-Token': 'proxy-capability', 'X-Sentinel-User-Email': 'cloud@example.test',
-               'X-Sentinel-User-Role': 'customer_admin', 'X-Sentinel-Customer-ID': 'tenant'}
+               'X-Sentinel-User-Role': 'customer_admin', 'X-Sentinel-Customer-ID': dashboard.customer['id']}
     response = dashboard.request('GET', '/api/customers/me', headers=headers, role=None)
     assert json.loads(response.body)['agent_token'] == 'rotated-machine-secret'
     page = dashboard.request('GET', '/', headers=headers, role=None)
@@ -271,6 +284,7 @@ def test_device_fixture_credentials_bind_planned_registration(dashboard):
 @pytest.mark.parametrize('provenance', ['Origin', 'Referer'])
 def test_admin_post_relays_forward_validated_browser_provenance(dashboard, admin, monkeypatch, provenance):
     app, client, _ = admin
+    monkeypatch.setenv('SENTINEL_CUSTOMER_ID', 'tenant')
     with app.get_conn() as conn:
         conn.execute("UPDATE customers SET is_reseller=1 WHERE id='tenant'")
         conn.execute("INSERT INTO customers (id, name, created_at, agent_token, port, parent_customer_id) VALUES (?,?,?,?,?,?)",

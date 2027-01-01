@@ -273,15 +273,22 @@ def _get_registry():
     return _registry
 
 
-def _get_store(customer_id: str = 'default'):
+def _get_store(customer_id: str | None = None):
     configured = os.environ.get('SENTINEL_CUSTOMER_ID')
+    dedicated_db = ROOT / 'data' / 'agents.db'
     if configured is not None:
         if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', configured):
             raise ValueError('Invalid configured customer ID')
-        if customer_id not in ('default', configured):
+        if customer_id is not None and customer_id != configured:
             raise ValueError('Customer ID does not match configured tenant')
-        # Startup's default alias and authenticated tenant calls share one store.
         customer_id = configured
+    else:
+        # Fail closed on an unbound legacy top-level database: every requested
+        # customer would silently share the same store and global scan/config state.
+        if dedicated_db.exists():
+            raise RuntimeError('store lacks dedicated customer binding')
+        if customer_id is None:
+            customer_id = 'default'
     with _store_cache_lock:
         if customer_id not in _store_cache:
             from storage import AgentStore
@@ -298,7 +305,15 @@ def _get_store(customer_id: str = 'default'):
     return _store_cache[customer_id]
 
 
-_device_store_map: dict[str, str] = {}  # device_id → customer_id
+def _require_bound_customer_store():
+    """Raise RuntimeError if this process has no dedicated customer binding."""
+    configured = os.environ.get('SENTINEL_CUSTOMER_ID')
+    if configured is None:
+        if (ROOT / 'data' / 'agents.db').exists():
+            raise RuntimeError('store lacks dedicated customer binding')
+
+
+_device_store_map: dict[str, str | None] = {}  # device_id → customer_id
 _device_store_map_lock = threading.Lock()
 
 def _get_store_for_device(device_id: str):
@@ -308,10 +323,10 @@ def _get_store_for_device(device_id: str):
             return _get_store(_device_store_map[device_id])
 
     # Check default first (fast path for single-tenant setups)
-    default_store = _get_store('default')
+    default_store = _get_store()
     if default_store.is_known_device(device_id):
         with _device_store_map_lock:
-            _device_store_map[device_id] = 'default'
+            _device_store_map[device_id] = os.environ.get('SENTINEL_CUSTOMER_ID')
         return default_store
 
     # Scan all customer directories for the device
@@ -764,18 +779,15 @@ _MCP_REMEDIATION = {
 }
 
 _OWASP_AGENTIC_MAP = {
-    'none':    ['A02 Tool/Plugin Hijacking — unauthenticated server allows arbitrary tool invocation',
-                'A08 Excessive Agency — AI can call any exposed tool without authorization check',
-                'A07 Data Exfiltration — tools like read_file or query_database accessible with no credentials'],
-    'unknown': ['A09 Audit Bypass — authentication status unverified, logging compliance uncertain'],
+    'none':    ['Review potential tool hijacking, excessive agency, and data exfiltration risks; tool access was not established by the initialize probe.'],
+    'unknown': ['Authentication and logging were not established by discovery.'],
     'required': [],
 }
 
 _EU_AI_ACT_MAP = {
-    'none':    'Article 12 (Logging) — unauthenticated MCP servers produce no attributable audit trail; '
-               'Article 14 (Human Oversight) — no gate between AI agent and tool execution.',
-    'unknown': 'Article 12 (Logging) — authentication status unverified; audit trail completeness cannot be confirmed.',
-    'required': 'Compliant with Article 12 and Article 14 access controls.',
+    'none':    'Initialize succeeded without authentication; logging, oversight, and tool access were not assessed.',
+    'unknown': 'Authentication, logging, and oversight were not established by discovery.',
+    'required': 'The probe received HTTP 401; MCP, logging, and oversight were not established.',
 }
 
 
@@ -792,7 +804,7 @@ def _build_mcp_report_html(servers: list, tier: str) -> str:
 
     def ts(epoch):
         if not epoch:
-            return 'never'
+            return 'Unknown'
         try:
             return datetime.fromtimestamp(int(epoch), tz=timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
         except Exception:
@@ -801,14 +813,14 @@ def _build_mcp_report_html(servers: list, tier: str) -> str:
     now          = datetime.now(tz=timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
     tier_label   = {'executive': 'Executive Summary', 'ciso': 'CISO Report', 'technical': 'Technical Findings'}.get(tier, 'MCP Report')
     no_auth      = [s for s in servers if s.get('auth_status') == 'none']
-    unknown_auth = [s for s in servers if s.get('auth_status') == 'unknown']
+    unknown_auth = [s for s in servers if s.get('auth_status') not in ('none', 'required')]
     auth_ok      = [s for s in servers if s.get('auth_status') == 'required']
     [s for s in servers if s.get('source') == 'network']
     [s for s in servers if s.get('source') == 'process']
     all_tools    = sorted({t for s in servers for t in (s.get('tools') or [])})
 
-    risk_level  = 'CRITICAL' if no_auth else 'MEDIUM' if unknown_auth else 'LOW'
-    risk_color  = '#f85149' if risk_level == 'CRITICAL' else '#d29922' if risk_level == 'MEDIUM' else '#3fb950'
+    risk_level  = 'REVIEW' if servers else 'NOT ASSESSED'
+    risk_color  = '#d29922'
 
     btn_style = ('display:inline-block;padding:6px 14px;border-radius:6px;font-size:12px;'
                  'font-weight:600;cursor:pointer;border:1px solid #30363d;background:#21262d;color:#c9d1d9')
@@ -831,7 +843,7 @@ table{{width:100%;border-collapse:collapse;font-size:13px;margin-bottom:16px}}
 th{{background:#161b22;color:#6e7681;font-size:11px;text-transform:uppercase;padding:8px 10px;text-align:left;border-bottom:1px solid #21262d}}
 td{{padding:7px 10px;border-bottom:1px solid #161b22;vertical-align:top}}
 tr:hover td{{background:#161b22}}
-.no-auth{{color:#f85149}}.unknown{{color:#d29922}}.auth-ok{{color:#3fb950}}
+.no-auth{{color:#f85149}}.unknown{{color:#d29922}}.auth-ok{{color:#d29922}}
 .block{{background:#161b22;border:1px solid #21262d;border-radius:8px;padding:20px;margin-bottom:20px}}
 .tag{{display:inline-block;background:#0d1117;border:1px solid #30363d;border-radius:3px;padding:1px 8px;font-size:11px;font-family:monospace;color:#c9d1d9;margin:2px}}
 .rem{{color:#3fb950;font-size:12px;margin-top:6px}}
@@ -842,7 +854,7 @@ tr:hover td{{background:#161b22}}
 {_LIGHT_MODE_CSS}
 </style>
 <script>
-function switchTier(t){{location.href='/api/fleet/mcp/report?tier='+t;}}
+function switchTier(t){{const p=new URLSearchParams(location.search); p.set('tier',t); p.delete('fmt'); location.href='/api/fleet/mcp/report?'+p.toString();}}
 {_THEME_TOGGLE_JS}
 </script>
 {_THEME_EARLY_SCRIPT}
@@ -856,46 +868,45 @@ function switchTier(t){{location.href='/api/fleet/mcp/report?tier='+t;}}
   {_THEME_BTN}
 </div>
 <h1>Arckon &mdash; MCP &amp; Agent Governance &mdash; {esc(tier_label)}</h1>
-<div class="meta">Generated {esc(now)} &nbsp;&bull;&nbsp; {len(servers)} MCP server(s) discovered &nbsp;&bull;&nbsp; Confidential</div>''']
+<div class="meta">Generated {esc(now)} &nbsp;&bull;&nbsp; {len(servers)} reported discovery finding(s) &nbsp;&bull;&nbsp; Confidential</div>
+<div class="risk-banner" role="status" style="background:#2a1f0a;border:1px solid #d29922;color:#d29922">MCP discovery and report ingestion are disabled. Existing findings may be stale and do not establish current conditions. Previously delivered scans may still run.</div>
+<p>Agent-reported discovery and advertised tools are not runtime tool calls. Runtime call visibility is unavailable, not zero. Authentication results are probe-limited; HTTP 401 does not confirm MCP. Empty or unavailable tool enumeration does not establish that no tools exist.</p>''']
 
     # Risk banner
     if no_auth:
         parts.append(f'<div class="risk-banner" style="background:#2d0f0f;border:1px solid #f85149;color:#f85149">'
-                     f'&#9888;&nbsp; HIGH RISK — {len(no_auth)} unauthenticated MCP server{"s" if len(no_auth)>1 else ""} detected. '
-                     f'Any AI agent on the network can invoke exposed tools with no credentials.</div>')
+                     f'&#9888;&nbsp; REVIEW — {len(no_auth)} reported initialize probe(s) succeeded without authentication. '
+                     f'Tool invocation and other access were not established.</div>')
     elif unknown_auth:
         parts.append(f'<div class="risk-banner" style="background:#2a1f0a;border:1px solid #d29922;color:#d29922">'
-                     f'&#9888;&nbsp; REVIEW REQUIRED — {len(unknown_auth)} MCP server{"s" if len(unknown_auth)>1 else ""} with unverified authentication.</div>')
+                     f'&#9888;&nbsp; REVIEW — {len(unknown_auth)} finding(s) with unverified authentication.</div>')
+    elif auth_ok:
+        parts.append(f'<div class="risk-banner" style="background:#2a1f0a;border:1px solid #d29922;color:#d29922">'
+                     f'&#9888;&nbsp; REVIEW — {len(auth_ok)} probe(s) received HTTP 401; MCP and other access were not established.</div>')
     else:
-        parts.append('<div class="risk-banner" style="background:#0f2a1a;border:1px solid #3fb950;color:#3fb950">'
-                     '&#10003;&nbsp; All MCP servers require authentication.</div>')
+        parts.append('<div class="risk-banner" style="background:#2a1f0a;border:1px solid #d29922;color:#d29922">'
+                     'No discovery findings reported; authentication posture is not established.</div>')
 
     # Summary cards
     parts.append(f'''<div class="cards">
-  <div class="card"><div class="card-n" style="color:{risk_color}">{esc(risk_level)}</div><div class="card-l">Risk Level</div></div>
-  <div class="card"><div class="card-n" style="color:#58a6ff">{len(servers)}</div><div class="card-l">MCP Servers</div></div>
-  <div class="card"><div class="card-n no-auth">{len(no_auth)}</div><div class="card-l">Unauthenticated</div></div>
+  <div class="card"><div class="card-n" style="color:{risk_color}">{esc(risk_level)}</div><div class="card-l">Discovery Review</div></div>
+  <div class="card"><div class="card-n" style="color:#58a6ff">{len(servers)}</div><div class="card-l">Reported Findings</div></div>
+  <div class="card"><div class="card-n no-auth">{len(no_auth)}</div><div class="card-l">Probe: No Auth</div></div>
   <div class="card"><div class="card-n unknown">{len(unknown_auth)}</div><div class="card-l">Auth Unknown</div></div>
-  <div class="card"><div class="card-n auth-ok">{len(auth_ok)}</div><div class="card-l">Auth OK</div></div>
-  <div class="card"><div class="card-n" style="color:#c9d1d9">{len(all_tools)}</div><div class="card-l">Unique Tools</div></div>
+  <div class="card"><div class="card-n auth-ok">{len(auth_ok)}</div><div class="card-l">Probe: HTTP 401</div></div>
+  <div class="card"><div class="card-n" style="color:#c9d1d9">{len(all_tools)}</div><div class="card-l">Unique Reported Tools</div></div>
 </div>''')
 
     # ── EXECUTIVE ──────────────────────────────────────────────────────────────
     if tier == 'executive':
         if not servers:
-            parts.append('<div class="block"><p>No MCP servers have been discovered on the network. Run a scan from the Sentinel dashboard to populate this report.</p></div>')
+            parts.append('<div class="block"><p>No MCP discovery findings reported. MCP discovery is disabled.</p></div>')
         else:
             business_risk = (
-                'Your organization has AI agent infrastructure running with <strong>no access controls</strong>. '
-                'This means any AI system — or any person with network access — can invoke tools such as '
-                + ', '.join(f'<code>{esc(t)}</code>' for t in all_tools[:4])
-                + (' and others' if len(all_tools) > 4 else '')
-                + ' without any login, token, or approval. This is equivalent to leaving internal APIs '
-                'publicly accessible with no password.'
+                'A reported initialize probe succeeded without authentication. Review the endpoint and its access controls; '
+                'the probe does not establish who can invoke tools or access other operations.'
             ) if no_auth else (
-                'AI agent infrastructure is present on the network. Authentication controls are in place '
-                'or under review. Continued monitoring is recommended as the number of AI agents deployed '
-                'is expected to grow significantly in 2026.'
+                'Discovery findings require review. An HTTP 401 does not confirm MCP or establish the authentication posture of other operations.'
             )
 
             parts.append(f'<h2>Business Risk</h2><div class="block"><p style="font-size:14px;line-height:1.7">{business_risk}</p></div>')
@@ -908,42 +919,33 @@ function switchTier(t){{location.href='/api/fleet/mcp/report?tier='+t;}}
                 parts.append('<li>Set up logging so every tool call an AI agent makes is recorded with a timestamp and identity</li>')
                 parts.append('</ol></div>')
 
-            parts.append('<h2>Regulatory Exposure</h2><div class="block"><p style="font-size:13px;line-height:1.7">')
-            if no_auth:
-                parts.append('Unauthenticated MCP servers create direct exposure under <strong>EU AI Act Article 12 and 14</strong> '
-                             '(logging and human oversight obligations, effective August 2026) and <strong>OWASP Agentic AI A02 and A08</strong> '
-                             '(tool hijacking and excessive agency). Organizations in regulated industries should treat this as a priority remediation item.')
-            else:
-                parts.append('Current MCP server posture is consistent with EU AI Act Article 12 and 14 access control requirements. '
-                             'Continue monitoring as additional MCP servers may be deployed by business units without IT knowledge.')
-            parts.append('</p></div>')
+            parts.append('<h2>Assessment Limitations</h2><div class="block"><p style="font-size:13px;line-height:1.7">Discovery does not assess regulatory compliance, logging, or human oversight.</p></div>')
 
         parts.append('</body></html>')
         return ''.join(parts)
 
     # ── CISO ───────────────────────────────────────────────────────────────────
     if not servers:
-        parts.append('<div class="block"><p>No MCP servers discovered. Run a scan from the dashboard.</p></div>')
+        parts.append('<div class="block"><p>No MCP discovery findings reported. MCP discovery is disabled.</p></div>')
         parts.append('</body></html>')
         return ''.join(parts)
 
     parts.append('<h2>MCP Server Inventory</h2>')
     parts.append('<table><thead><tr>'
                  '<th>Host / Location</th><th>Server Name</th><th>Auth</th>'
-                 '<th>Tools Exposed</th><th>Source</th><th>Reporter</th><th>Last Seen</th>'
+                 '<th>Reported Advertised Tools</th><th>Source</th><th>Reporter</th><th>Last Seen</th>'
                  '</tr></thead><tbody>')
     for s in servers:
         auth   = s.get('auth_status', 'unknown')
-        ac     = 'no-auth' if auth == 'none' else 'unknown' if auth == 'unknown' else 'auth-ok'
-        al     = 'NO AUTH ⚠' if auth == 'none' else 'Unknown' if auth == 'unknown' else 'Auth OK ✓'
-        loc    = f"{esc(s.get('host',''))}:{s.get('port',0)}" if s.get('source') == 'network' else 'Local process'
+        ac     = 'no-auth' if auth == 'none' else 'auth-ok' if auth == 'required' else 'unknown'
+        al     = 'Probe: no auth' if auth == 'none' else 'Probe: HTTP 401' if auth == 'required' else 'Unknown'
+        loc    = f"{esc(s.get('host',''))}:{esc(s.get('port',0))}" if s.get('source') == 'network' else 'Local process'
         name   = esc(s.get('server_name') or '—')
         tools  = s.get('tools') or []
         src    = 'Network' if s.get('source') == 'network' else 'Process'
         parts.append(f'<tr><td><strong>{loc}</strong></td><td style="color:#58a6ff">{name}</td>'
                      f'<td class="{ac}"><strong>{al}</strong></td>'
-                     f'<td>{len(tools)} tool{"s" if len(tools) != 1 else ""}'
-                     f'{": " + ", ".join(esc(t) for t in tools[:3]) + ("…" if len(tools)>3 else "") if tools else ""}</td>'
+                     f'<td>{str(len(tools)) + " reported: " + ", ".join(esc(t) for t in tools[:3]) + ("…" if len(tools)>3 else "") if tools else "Not reported or enumeration empty"}</td>'
                      f'<td style="color:#6e7681">{src}</td>'
                      f'<td style="color:#6e7681">{esc(s.get("reporter_hostname",""))}</td>'
                      f'<td style="color:#6e7681;font-size:12px">{esc(ts(s.get("last_seen")))}</td></tr>')
@@ -951,18 +953,18 @@ function switchTier(t){{location.href='/api/fleet/mcp/report?tier='+t;}}
 
     if no_auth:
         parts.append('<h2>OWASP Agentic AI Risk Mapping</h2><div class="block">')
-        parts.append('<p style="font-size:12px;color:#6e7681;margin-bottom:12px">Unauthenticated MCP servers expose the following OWASP Agentic Top 10 (2026) risks:</p>')
+        parts.append('<p style="font-size:12px;color:#6e7681;margin-bottom:12px">Potential risks to investigate, not established outcomes:</p>')
         for risk in _OWASP_AGENTIC_MAP.get('none', []):
             parts.append(f'<div style="padding:6px 0;border-bottom:1px solid #21262d;font-size:13px">'
                          f'<span style="color:#f85149;font-weight:700">&#9888;</span> {esc(risk)}</div>')
         parts.append('</div>')
 
-    parts.append('<h2>EU AI Act Exposure</h2><div class="block">')
+    parts.append('<h2>Assessment Limitations</h2><div class="block"><p>Discovery does not assess regulatory compliance.</p>')
     for s in servers:
         auth = s.get('auth_status', 'unknown')
         msg  = _EU_AI_ACT_MAP.get(auth, _EU_AI_ACT_MAP['unknown'])
         loc  = f"{s.get('host','')}:{s.get('port',0)}" if s.get('source') == 'network' else 'Local process'
-        color = '#f85149' if auth == 'none' else '#d29922' if auth == 'unknown' else '#3fb950'
+        color = '#f85149' if auth == 'none' else '#d29922'
         parts.append(f'<div style="padding:8px 0;border-bottom:1px solid #21262d;font-size:13px">'
                      f'<strong style="color:{color}">{esc(loc)}</strong> — {esc(msg)}</div>')
     parts.append('</div>')
@@ -975,8 +977,8 @@ function switchTier(t){{location.href='/api/fleet/mcp/report?tier='+t;}}
     parts.append('<h2>Per-Server Technical Detail</h2>')
     for s in servers:
         auth         = s.get('auth_status', 'unknown')
-        auth_color   = '#f85149' if auth == 'none' else '#d29922' if auth == 'unknown' else '#3fb950'
-        auth_label   = 'NO AUTHENTICATION — HIGH RISK' if auth == 'none' else 'Authentication unverified' if auth == 'unknown' else 'Authentication required — OK'
+        auth_color   = '#f85149' if auth == 'none' else '#d29922'
+        auth_label   = 'Initialize probe: no authentication' if auth == 'none' else 'Probe: HTTP 401' if auth == 'required' else 'Authentication unverified'
         loc          = f"{s.get('host','')}:{s.get('port',0)}" if s.get('source') == 'network' else 'Local process'
         tools        = s.get('tools') or []
         server_name  = s.get('server_name') or 'Unknown'
@@ -1002,16 +1004,16 @@ function switchTier(t){{location.href='/api/fleet/mcp/report?tier='+t;}}
         parts.append('</tbody></table>')
 
         if tools:
-            parts.append('<p style="font-size:12px;color:#6e7681;margin-bottom:6px">Tools this server exposes to AI agents:</p>')
+            parts.append('<p style="font-size:12px;color:#6e7681;margin-bottom:6px">Reported advertised tools:</p>')
             parts.append('<div style="margin-bottom:12px">' + ''.join(f'<span class="tag">{esc(t)}</span>' for t in tools) + '</div>')
             high_risk_tools = [t for t in tools if any(kw in t.lower() for kw in ('exec', 'code', 'shell', 'run', 'write', 'delete', 'email', 'send', 'database', 'db', 'sql'))]
             if high_risk_tools and auth == 'none':
                 parts.append('<div style="background:#2d0f0f;border:1px solid #f85149;border-radius:4px;padding:8px 12px;font-size:12px;margin-bottom:10px;color:#f85149">'
-                             '&#9888; High-risk tools accessible with no auth: '
+                             '&#9888; Reported tool names to review; access not established: '
                              + ''.join(f'<code style="background:#0d1117;padding:1px 6px;border-radius:3px;margin:0 3px">{esc(t)}</code>' for t in high_risk_tools)
                              + '</div>')
         else:
-            parts.append('<p style="font-size:12px;color:#484f58;margin-bottom:12px">Tool list could not be enumerated during scan.</p>')
+            parts.append('<p style="font-size:12px;color:#484f58;margin-bottom:12px">Tools not reported or enumeration empty; this does not establish that none exist.</p>')
 
         owasp_risks = _OWASP_AGENTIC_MAP.get(auth, [])
         if owasp_risks:
@@ -1023,7 +1025,7 @@ function switchTier(t){{location.href='/api/fleet/mcp/report?tier='+t;}}
         if auth != 'required':
             parts.append(f'<div class="rem"><strong>Remediation:</strong> {esc(fix)}</div>')
             parts.append(f'<div style="font-size:12px;color:#6e7681;margin-top:4px">'
-                         f'EU AI Act: {esc(_EU_AI_ACT_MAP.get(auth,""))}</div>')
+                         f'Assessment limitation: {esc(_EU_AI_ACT_MAP.get(auth, _EU_AI_ACT_MAP["unknown"]))}</div>')
 
         parts.append('</div>')
 
@@ -1431,7 +1433,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if not email:
             return None
         customer_id = (self.headers.get('X-Sentinel-Customer-ID')
-                       or self.headers.get('X-Arckon-Customer-ID', '')).strip() or 'default'
+                       or self.headers.get('X-Arckon-Customer-ID', '')).strip()
+        if not customer_id:
+            return None
         org = (self.headers.get('X-Sentinel-Client-Org-ID')
                or self.headers.get('X-Arckon-Client-Org-ID', '')).strip()
         return {
@@ -1546,7 +1550,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             scoped_reads = self._CLIENT_VIEWER_ALLOWED_EXACT | {
                 '/api/fleet/risk-register', '/api/fleet/risk-register/csv',
                 '/api/fleet/ai-inventory', '/api/fleet/ai-inventory/summary',
-                '/api/fleet/agent-registry',
+                '/api/fleet/agent-registry', '/api/fleet/mcp', '/api/fleet/mcp/report',
                 '/api/fleet/agent-registry/audit',
                 '/api/fleet/network-assets.csv', '/api/fleet/network-assets/scans',
                 '/api/fleet/report', '/api/spend/by-client-org', '/api/spend/by-api-key',
@@ -1613,7 +1617,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         return self._session_user() is not None
 
     def _require_dashboard_auth(self) -> bool:
-        if self._check_dashboard_auth():
+        user = self._session_user()
+        if user:
+            configured = os.environ.get('SENTINEL_CUSTOMER_ID')
+            if not configured or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', configured):
+                self._json({'error': 'customer binding unavailable'}, 503)
+                return False
+            if user.get('customer_id') != configured:
+                self._json({'error': 'forbidden'}, 403)
+                return False
             return True
         path = urlparse(self.path).path
         if self.command == 'POST' or path.startswith('/api/'):
@@ -2096,7 +2108,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                         '/api/fleet/mcp/discover/all', '/api/fleet/ai-inventory/governance',
                         '/api/fleet/reinstall/all'}
         scoped_prefixes = ('/api/fleet/scan/', '/api/fleet/update/', '/api/fleet/remove/',
-                           '/api/fleet/agent-registry/',
+                           '/api/fleet/agent-registry/', '/api/fleet/mcp/dismiss/',
                            '/api/fleet/discover/', '/api/fleet/network-assets/discover/',
                            '/api/fleet/network-assets/active-discover/')
         if self._scoped_client_org() is not None and path not in scoped_exact and not path.startswith(scoped_prefixes):
@@ -2510,6 +2522,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(302); self.send_header('Location', '/setup?error=mismatch'); self.end_headers(); return
         try:
             customer = reg.create_customer(company)
+            # Bind this process to the newly created customer so the first
+            # admin session and all later authenticated requests use the same
+            # store. External orchestrators should also set SENTINEL_CUSTOMER_ID
+            # to this value for restarts to remain consistent.
+            os.environ['SENTINEL_CUSTOMER_ID'] = customer['id']
             user = reg.create_user(customer['id'], email, password, role='admin')
             token = reg.create_session(user['id'], customer['id'], user['email'])
             self.send_response(302)
@@ -3116,10 +3133,15 @@ load();
             self._json({'notice': None})
 
     def _api_health(self):
-        """Report readiness without initializing or migrating a store on GET."""
+        """Report readiness without initializing or migrating a store on GET.
+
+        Mirrors the authenticated boundary: fail closed when a binding is
+        missing but an unbound legacy database exists, or when a configured
+        binding has not been initialized. A fresh unbound install with no
+        legacy DB stays available so first-run /setup can complete."""
         configured = os.environ.get('SENTINEL_CUSTOMER_ID')
+        dedicated_db = ROOT / 'data' / 'agents.db'
         if configured is not None:
-            dedicated_db = ROOT / 'data' / 'agents.db'
             with _store_cache_lock:
                 store = _store_cache.get(configured)
             if (not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', configured)
@@ -3127,6 +3149,10 @@ load();
                     or not dedicated_db.is_file()):
                 self._json({'status': 'unavailable', 'server': 'sentinel-dashboard'}, 503)
                 return
+        elif dedicated_db.exists():
+            # Unbound legacy database: authenticated access would fail closed.
+            self._json({'status': 'unavailable', 'server': 'sentinel-dashboard'}, 503)
+            return
         try:
             out_dir = _latest_out_dir()
             if out_dir and (out_dir / 'dashboard.html').exists():
@@ -3464,7 +3490,12 @@ load();
         store = _get_store(principal['id'])
         try:
             store.touch_device(device_id, trusted_scope=(principal['client_org_id'], principal['credential_generation']))
-            command = store.claim_command(device_id, trusted_scope=(principal['client_org_id'], principal['credential_generation']))
+            try:
+                _require_bound_customer_store()
+                options = {}
+            except RuntimeError:
+                options = {'allow_mcp_discovery': False}
+            command = store.claim_command(device_id, trusted_scope=(principal['client_org_id'], principal['credential_generation']), **options)
         except AgentScopeMismatch:
             self._json({'error': 'forbidden'}, 403)
             return
@@ -3892,7 +3923,11 @@ load();
             store   = self._store()
             devices = store.list_devices()
             shadow  = [s for s in store.list_shadow_devices() if not s.get('dismissed')]
-            mcp     = [m for m in store.list_mcp_servers()    if not m.get('dismissed')]
+            try:
+                scope = self._mcp_scope()
+                mcp_count = len(self._mcp_store(scope).list_mcp_servers(client_org_id=scope))
+            except Exception:
+                mcp_count = None
 
             ts_now = int(time.time())
 
@@ -3964,7 +3999,7 @@ load();
                 'med':       med,
                 'li':        li,
                 'shadow':    len(shadow),
-                'mcp':       len(mcp),
+                'mcp':       mcp_count,
                 'rows_html': rows,
                 'ts':        ts_now,
             })
@@ -4071,44 +4106,37 @@ load();
         principal = self._require_agent_device(device_id)
         if principal is None:
             return
-        reporter_host = data.get('hostname', '')
-        results       = data.get('results',    [])
-        if (not device_id or not isinstance(reporter_host, str) or len(reporter_host) > 255
-                or not isinstance(results, list) or len(results) > 100):
-            self._json({'error': 'missing fields'}, 400)
-            return
-        reporter_host = reporter_host.strip()
-        if not self._agent_batch_matches(results, device_id):
-            return
-        for r in results:
-            if (not isinstance(r, dict) or not isinstance(r.get('host'), str)
-                    or not r['host'].strip() or len(r['host']) > 255
-                    or type(r.get('port', 0)) is not int or not 0 <= r.get('port', 0) <= 65535
-                    or any(not isinstance(r.get(k, ''), str) or len(r.get(k, '')) > limit
-                           for k, limit in (('server_name', 256), ('server_version', 128),
-                                            ('auth_status', 32), ('source', 32), ('process_info', 1024)))
-                    or not isinstance(r.get('tools', []), list) or len(r.get('tools', [])) > 100
-                    or any(not isinstance(tool, str) or len(tool) > 256 for tool in r.get('tools', []))):
-                self._json({'error': 'invalid MCP finding'}, 400)
-                return
-        store = _get_store(principal['id'])
-        try:
-            store.upsert_mcp_batch(device_id, reporter_host, results,
-                trusted_scope=(principal['client_org_id'], principal['credential_generation']))
-        except AgentScopeMismatch:
-            self._json({'error': 'forbidden'}, 403)
-            return
-        stored = len(results)
-        log.info('agent mcp: %s reported %d MCP servers', device_id, stored)
-        self._json({'status': 'accepted', 'stored': stored})
+        # Legacy reports have no assignment epoch, including after an A-B-A move.
+        self._json({'error': 'MCP report ingestion disabled: assignment cannot be verified'}, 503)
 
     def _api_fleet_mcp(self):
         """GET /api/fleet/mcp — list discovered MCP servers."""
         try:
-            servers = self._store().list_mcp_servers()
+            scope = self._mcp_scope()
+            servers = self._mcp_store(scope).list_mcp_servers(client_org_id=scope)
             self._json({'servers': servers, 'count': len(servers)})
-        except Exception as e:
-            self._json({'error': str(e)}, 500)
+        except _TenantScopeError:
+            self._json({'error': 'invalid or unauthorized scope'}, 403)
+        except Exception:
+            self._json({'error': 'MCP inventory unavailable'}, 503)
+
+    def _mcp_scope(self, *, mutate=False):
+        user = self._session_user()
+        roles = ('admin', 'customer_admin', 'super_admin') if mutate else ('admin', 'customer_admin', 'super_admin', 'viewer', 'user')
+        if not user or not user.get('customer_id') or user.get('role') not in roles:
+            raise _TenantScopeError('unauthorized')
+        scope = self._scoped_client_org()
+        if scope:
+            try:
+                org = _get_registry().get_client_org(scope)
+            except Exception as exc:
+                raise _TenantScopeError('organization lookup failed') from exc
+            if not org or not org.get('active') or org.get('customer_id') != user['customer_id']:
+                raise _TenantScopeError('invalid organization')
+        return scope
+
+    def _mcp_store(self, scope):
+        return self._agent_registry_store()
 
     def _api_agent_identity_registry(self):
         """GET /api/fleet/agent-registry — tenant-scoped agent identities."""
@@ -4137,8 +4165,7 @@ load();
     def _agent_registry_store(self):
         # The legacy top-level database has no reliable customer ownership when
         # the dedicated tenant binding is missing. Never expose it as a registry.
-        if os.environ.get('SENTINEL_CUSTOMER_ID') is None and (ROOT / 'data' / 'agents.db').exists():
-            raise RuntimeError('registry store lacks dedicated customer binding')
+        _require_bound_customer_store()
         return self._store()
 
     def _agent_registry_audit_scope(self):
@@ -4212,7 +4239,8 @@ load();
             if not length or length > 4096:
                 raise ValueError
             body = json.loads(self.rfile.read(length))
-            if (not isinstance(body, dict) or set(body) != {'owner', 'purpose', 'approval_status', 'observation_revision'}
+            required = {'owner', 'purpose', 'approval_status', 'observation_revision'}
+            if (not isinstance(body, dict) or not required <= set(body) or set(body) - required - {'next_review_due_date'}
                     or not all(isinstance(body[key], str)
                                for key in ('owner', 'purpose', 'approval_status'))
                     or type(body['observation_revision']) is not int
@@ -4222,8 +4250,12 @@ load();
             changed = self._agent_registry_store().update_agent_identity_registry(
                 registry_id, owner=body['owner'].strip(), purpose=body['purpose'].strip(),
                 approval_status=body['approval_status'], changed_by=actor,
-                client_org_id=self._scoped_client_org(), expected_revision=body['observation_revision'])
-            self._json({'ok': changed}, 200 if changed else 409)
+                 client_org_id=self._scoped_client_org(), expected_revision=body['observation_revision'],
+                 **({'next_review_due_date': body['next_review_due_date']} if 'next_review_due_date' in body else {}))
+            result = {'ok': changed}
+            if changed and 'next_review_due_date' in body:
+                result['review_date_updated'] = True
+            self._json(result, 200 if changed else 409)
         except _TenantScopeError:
             self._json({'error': 'invalid client-org scope'}, 403)
         except (ValueError, TypeError, json.JSONDecodeError):
@@ -4232,21 +4264,31 @@ load();
             self._json({'error': 'agent registry unavailable'}, 503)
 
     def _api_fleet_mcp_discover_all(self):
-        """POST /api/fleet/mcp/discover/all — push discover_mcp to every agent."""
-        store   = self._store()
-        devices = store.list_devices(client_org_id=self._scoped_client_org())
-        queued  = []
-        for d in devices:
-            did = d.get('device_id', '')
-            if did:
-                store.enqueue_command(did, 'discover_mcp')
-                queued.append(did)
-        self._json({'status': 'queued', 'count': len(queued), 'devices': queued})
+        """POST /api/fleet/mcp/discover/all — discovery is disabled."""
+        try:
+            scope = self._mcp_scope(mutate=True)
+            self._mcp_store(scope)
+        except _TenantScopeError:
+            self._json({'error': 'invalid or unauthorized scope'}, 403)
+            return
+        except Exception:
+            self._json({'error': 'MCP discovery unavailable'}, 503)
+            return
+        self._json({'error': 'MCP discovery disabled: safe reassignment cannot be guaranteed'}, 503)
 
     def _api_fleet_mcp_dismiss(self, mcp_id_str: str):
         """POST /api/fleet/mcp/dismiss/<id|all> — dismiss one or all MCP findings."""
+        try:
+            scope = self._mcp_scope(mutate=True)
+            store = self._mcp_store(scope)
+        except _TenantScopeError:
+            self._json({'error': 'invalid or unauthorized scope'}, 403)
+            return
+        except Exception:
+            self._json({'error': 'MCP inventory unavailable'}, 503)
+            return
         if mcp_id_str.strip() == 'all':
-            count = self._store().dismiss_all_mcp_servers()
+            count = store.dismiss_all_mcp_servers(client_org_id=scope)
             self._json({'status': 'dismissed', 'count': count})
             return
         try:
@@ -4254,7 +4296,10 @@ load();
         except ValueError:
             self._json({'error': 'invalid id'}, 400)
             return
-        found = self._store().dismiss_mcp_server(mcp_id)
+        if not 0 < mcp_id <= 2**63 - 1:
+            self._json({'error': 'invalid id'}, 400)
+            return
+        found = store.dismiss_mcp_server(mcp_id, client_org_id=scope)
         self._json({'status': 'dismissed' if found else 'not_found'})
 
     def _api_fleet_mcp_report(self):
@@ -4271,24 +4316,37 @@ load();
         if tier == 'technical' and not _has_technical_reports():
             self._send(402, b'Technical MCP reports require a Plus license. Contact sales@markai.io to upgrade.', 'text/plain')
             return
-        servers = self._store().list_mcp_servers()
+        try:
+            scope = self._mcp_scope()
+            servers = self._mcp_store(scope).list_mcp_servers(client_org_id=scope)
+        except _TenantScopeError:
+            self._json({'error': 'invalid or unauthorized scope'}, 403)
+            return
+        except Exception:
+            self._json({'error': 'MCP inventory unavailable'}, 503)
+            return
         if fmt == 'csv':
             import csv
             import io
             buf = io.StringIO(newline='')
             writer = csv.writer(buf)
+            cutoff_header = 'MCP discovery and report ingestion disabled; findings may be stale'
+            cutoff_value = 'Disabled; findings may be stale and may not reflect current conditions'
             if tier == 'executive':
-                writer.writerow(['Servers', 'No authentication', 'Authentication required', 'Other or unknown auth'])
+                writer.writerow(['Reported discovery findings', 'Reported initialize succeeded without authentication',
+                                 'Reported probe HTTP 401 (MCP not confirmed)', 'Other or unknown auth status', cutoff_header])
                 none = sum(s.get('auth_status') == 'none' for s in servers)
                 authenticated = sum(s.get('auth_status') == 'required' for s in servers)
-                writer.writerow([len(servers), none, authenticated, len(servers) - none - authenticated])
+                writer.writerow([len(servers), none, authenticated, len(servers) - none - authenticated, cutoff_value])
             else:
                 fields = ('host', 'port', 'server_name', 'server_version', 'tools', 'auth_status', 'source')
                 if tier == 'technical':
                     fields += ('reporter_device_id', 'reporter_hostname', 'process_info', 'first_seen', 'last_seen')
-                writer.writerow(fields)
+                else:
+                    fields += ('last_seen',)
+                writer.writerow((*fields, cutoff_header))
                 for server in servers:
-                    writer.writerow(_csv_safe_cell(server.get(field, '')) for field in fields)
+                    writer.writerow([*(_csv_safe_cell(server.get(field, '')) for field in fields), cutoff_value])
             data = buf.getvalue().encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type', 'text/csv; charset=utf-8')
@@ -6364,15 +6422,18 @@ load();
             if not event:
                 self._json({'ok': True, 'stored': 0})
                 return
-            # Resolve the customer store from the agent token (if used) or
-            # from the cloud-ingest token (which maps to this container's
-            # single customer). In multi-tenant deployments each container
-            # serves one customer, so the store is always this customer's.
-            cust = self._get_agent_customer()
-            if cust and cust.get('id'):
-                store = _get_store(cust['id'])
+            # Dedicated cloud-ingest tokens are tied to the configured customer
+            # binding; agent bearer tokens identify their own customer. Never fall
+            # back to an unauthenticated session/default store for integration data.
+            if is_cloud_token:
+                _require_bound_customer_store()
+                store = _get_store()
             else:
-                store = self._store()
+                cust = self._get_agent_customer()
+                if not cust or not cust.get('id'):
+                    self._json({'error': 'unauthorized'}, 401)
+                    return
+                store = _get_store(cust['id'])
             policy = next((p for p in store.get_protected_cloud_assets()
                            if policy_matches_event(p, event)), None)
             if not policy:
@@ -6399,6 +6460,9 @@ load();
                     log.info('cloud asset alert suppressed (%s policy, %s actor): %s',
                              alert_mode, actor_type, event.get('actor', ''))
             self._json({'ok': True, 'stored': int(stored)})
+        except RuntimeError as exc:
+            log.error('cloud asset event ingest unavailable: %s', exc)
+            self._json({'error': 'customer binding unavailable'}, 503)
         except Exception as e:
             log.error('cloud asset event ingest: %s', e, exc_info=True)
             self._json({'error': 'cloud event ingest failed'}, 500)
@@ -6432,8 +6496,15 @@ load();
             if len(docs_raw) > 500:
                 self._send(413, b'Too many documents (max 500)', 'text/plain')
                 return
-            cust = self._get_agent_customer()
-            store = _get_store(cust['id']) if cust else self._store()
+            if is_cloud_token:
+                _require_bound_customer_store()
+                store = _get_store()
+            else:
+                cust = self._get_agent_customer()
+                if not cust or not cust.get('id'):
+                    self._json({'error': 'unauthorized'}, 401)
+                    return
+                store = _get_store(cust['id'])
             stored = 0
             failed = 0
             for raw in docs_raw:
@@ -6503,7 +6574,8 @@ load();
             self._send(401, b'Unauthorized', 'text/plain')
             return
         cloud_token = _cloud_ingest_token()
-        if not (cloud_token and hmac.compare_digest(supplied, cloud_token)):
+        is_cloud_token = bool(cloud_token and hmac.compare_digest(supplied, cloud_token))
+        if not is_cloud_token:
             if not self._check_agent_bearer():
                 self._send(getattr(self, '_agent_auth_status', 401), b'Unauthorized', 'text/plain')
                 return
@@ -6517,8 +6589,15 @@ load();
         try:
             from connectors.model_monitoring_connector import (
                 normalize_model_registry_entry, normalize_model_metric)
-            cust = self._get_agent_customer()
-            store = _get_store(cust['id']) if cust else self._store()
+            if is_cloud_token:
+                _require_bound_customer_store()
+                store = _get_store()
+            else:
+                cust = self._get_agent_customer()
+                if not cust or not cust.get('id'):
+                    self._json({'error': 'unauthorized'}, 401)
+                    return
+                store = _get_store(cust['id'])
             registry = body.get('registry', []) if isinstance(body, dict) else []
             metrics = body.get('metrics', []) if isinstance(body, dict) else []
             stored_reg = 0
@@ -6558,7 +6637,8 @@ load();
             self._send(401, b'Unauthorized', 'text/plain')
             return
         cloud_token = _cloud_ingest_token()
-        if not (cloud_token and hmac.compare_digest(supplied, cloud_token)):
+        is_cloud_token = bool(cloud_token and hmac.compare_digest(supplied, cloud_token))
+        if not is_cloud_token:
             if not self._check_agent_bearer():
                 self._send(getattr(self, '_agent_auth_status', 401), b'Unauthorized', 'text/plain')
                 return
@@ -6572,8 +6652,15 @@ load();
         try:
             from connectors.data_provenance_connector import (
                 normalize_dataset_registry, normalize_pipeline_event)
-            cust = self._get_agent_customer()
-            store = _get_store(cust['id']) if cust else self._store()
+            if is_cloud_token:
+                _require_bound_customer_store()
+                store = _get_store()
+            else:
+                cust = self._get_agent_customer()
+                if not cust or not cust.get('id'):
+                    self._json({'error': 'unauthorized'}, 401)
+                    return
+                store = _get_store(cust['id'])
             datasets = body.get('datasets', []) if isinstance(body, dict) else []
             events = body.get('events', []) if isinstance(body, dict) else []
             stored_ds = 0
@@ -7577,18 +7664,23 @@ async function moveSelectedDevices(){
         org_scope = self._scoped_client_org()
         ai_technical_assessments = None
         ai_technical_unavailable = False
+        mcp_unavailable = True
         try:
             store = self._store()
             devices = store.list_devices(client_org_id=org_scope)
             if org_scope is not None:
                 for device in devices:
                     device['_report'] = self._authorized_device_report(device['device_id'], store) or {}
-            # Shadow-device/MCP discovery isn't tagged per client org yet
-            # (network-wide discovery, not per-device) — suppress rather
-            # than risk showing a client-viewer another client's discovered
-            # assets. MSP admins (org_scope is None) still see everything.
+            # Shadow discovery remains customer-wide. MCP is loaded separately
+            # so an ambiguous store or denied role never appears as zero.
             shadow  = store.list_shadow_devices() if org_scope is None else []
-            mcp     = store.list_mcp_servers() if org_scope is None else []
+            mcp = []
+            try:
+                scope = self._mcp_scope()
+                mcp = self._mcp_store(scope).list_mcp_servers(client_org_id=scope)
+                mcp_unavailable = False
+            except Exception:
+                log.warning('MCP inventory unavailable for dashboard')
             network_assets = store.list_network_assets(client_org_id=org_scope)
             ai_inventory = store.list_endpoint_ai_inventory(client_org_id=org_scope)
             ai_inventory_summary = store.list_endpoint_ai_inventory_summary(client_org_id=org_scope)
@@ -7602,6 +7694,7 @@ async function moveSelectedDevices(){
             devices = []
             shadow  = []
             mcp     = []
+            mcp_unavailable = True
             network_assets = []
             ai_inventory = []
             ai_governance_audit = []
@@ -7652,6 +7745,7 @@ async function moveSelectedDevices(){
                 ai_technical_assessments=ai_technical_assessments,
                 ai_technical_unavailable=ai_technical_unavailable,
                 client_org_id=org_scope,
+                mcp_unavailable=mcp_unavailable,
             ).encode('utf-8')
             print(f'[SENTINEL] _serve_fleet: body built {len(body)} bytes', flush=True)
         except Exception as _e:
@@ -8538,13 +8632,12 @@ def _build_shadow_section(shadow: list[dict], ts_now: int) -> str:
             f'</div>')
 
 
-def _build_mcp_section(servers: list[dict], ts_now: int) -> str:
+def _build_mcp_section(servers: list[dict], ts_now: int, unavailable: bool = False) -> str:
     from html import escape
     _AUTH_META = {
-        'none':     ('#f85149', 'No Auth',  'This MCP server accepts connections with no authentication — high risk'),
+        'none':     ('#f85149', 'Probe: no auth',  'Initialize probe succeeded without authentication'),
         'unknown':  ('#e3b341', 'Auth?',    'Authentication status could not be determined'),
-        'required': ('#3fb950', 'Auth OK',  'Server requires authentication before accepting connections'),
-        'process':  ('#58a6ff', 'Process',  'MCP server found running as a local process'),
+        'required': ('#e3b341', 'Probe: 401',  'Probe received HTTP 401; MCP is not necessarily confirmed'),
     }
 
     def _age(ts: int | None) -> str:
@@ -8568,10 +8661,11 @@ def _build_mcp_section(servers: list[dict], ts_now: int) -> str:
             tags += f' <span style="font-size:11px;color:#6e7681">+{extra} more</span>'
         return tags
 
-    if not servers:
+    if unavailable:
+        cards = '<div role="status">MCP inventory unavailable. Findings could not be loaded.</div>'
+    elif not servers:
         cards = ('<div class="empty" style="padding:20px;text-align:center;color:#484f58">'
-                 'No MCP servers detected yet. Click <strong style="color:#58a6ff">Scan MCP Servers</strong> '
-                 'above to scan your network through all installed agents.</div>')
+                 'No MCP discovery findings reported yet. MCP discovery is disabled.</div>')
     else:
         card_parts: list[str] = []
         for s in servers:
@@ -8591,23 +8685,23 @@ def _build_mcp_section(servers: list[dict], ts_now: int) -> str:
 
             if is_process:
                 location_html = ('<span style="font-weight:700;color:#e6edf3;font-size:14px">'
-                                 'MCP Server Process</span>')
+                                 'Possible MCP Server Process</span>')
                 sub_html = (f'<span style="font-size:11px;color:#6e7681;font-family:monospace">'
                             f'{escape(str(process_info[:80]))}</span>') if process_info else ''
             else:
-                display = server_name or 'MCP Server'
+                display = server_name or 'Possible MCP Server'
                 location_html = (f'<span style="font-weight:700;color:#e6edf3;font-size:14px">'
                                  f'{escape(str(host))}:{escape(str(port))}</span>')
                 sub_html = (f'<span style="font-size:12px;color:#58a6ff">{escape(str(display))}</span>')
 
             tool_html = _tool_tags(tools) if tools else (
-                '<span style="font-size:11px;color:#484f58">No tools enumerated</span>'
+                '<span style="font-size:11px;color:#484f58">Tools not reported or enumeration empty; this does not establish that none exist</span>'
             )
 
             risk_note = ''
             if auth_status == 'none':
                 risk_note = ('<div style="font-size:11px;color:#f85149;margin-top:4px;font-weight:600">'
-                             '&#9888; Unauthenticated — any AI agent can connect to this server</div>')
+                             '&#9888; Initialize probe succeeded without authentication; other access may differ</div>')
 
             card_parts.append(
                 f'<div class="shadow-card" style="border-left-color:{auth_color}">'
@@ -8624,6 +8718,7 @@ def _build_mcp_section(servers: list[dict], ts_now: int) -> str:
                 f'{"Process" if is_process else "Network"}</span>'
                 f'</div>'
                 f'<div style="margin-bottom:6px">{sub_html}</div>'
+                f'<div style="font-size:11px;color:#6e7681">Reported advertised tools:</div>'
                 f'<div style="display:flex;flex-wrap:wrap;gap:5px;align-items:center">{tool_html}</div>'
                 f'{risk_note}'
                 f'</div>'
@@ -8636,26 +8731,26 @@ def _build_mcp_section(servers: list[dict], ts_now: int) -> str:
             )
         cards = '\n'.join(card_parts)
 
-    badge = (f'<span style="background:#1a2035;color:#58a6ff;border:1px solid #1f6feb;'
+    badge = (f'<span id="mcp-count-badge" {"" if servers else "hidden"} style="background:#1a2035;color:#58a6ff;border:1px solid #1f6feb;'
              f'border-radius:10px;font-size:11px;padding:1px 9px;font-weight:700;margin-left:8px">'
-             f'{len(servers)}</span>') if servers else ''
+             f'{len(servers)}</span>')
 
     no_auth_count = sum(1 for s in servers if s.get('auth_status') == 'none')
-    risk_badge = (f'<span style="background:#3d1a1a;color:#f85149;border:1px solid #da3633;'
+    risk_badge = (f'<span id="mcp-risk-badge" {"" if no_auth_count else "hidden"} style="background:#3d1a1a;color:#f85149;border:1px solid #da3633;'
                   f'border-radius:10px;font-size:11px;padding:1px 9px;font-weight:700;margin-left:6px">'
-                  f'&#9888; {no_auth_count} unauthenticated</span>') if no_auth_count else ''
+                  f'&#9888; {no_auth_count} probe: no auth</span>')
 
     dismiss_all_btn = (
-        '<button class="scan-btn" onclick="dismissAllMcp()" '
+        f'<button id="mcp-dismiss-all" class="scan-btn" {"" if servers else "hidden"} onclick="dismissAllMcp()" '
         'style="font-size:11px;color:#6e7681;border-color:#30363d;margin-left:8px">'
         'Dismiss All</button>'
-    ) if servers else ''
+    )
 
     return (f'<div id="mcp-section" style="margin-top:32px">'
             f'<div class="sec-hdr" style="display:flex;align-items:center;justify-content:space-between">'
             f'<span style="display:flex;align-items:center">MCP &amp; Agent Governance{badge}{risk_badge}{dismiss_all_btn}</span>'
             f'<span style="font-size:11px;color:#6e7681;font-weight:400;text-transform:none;letter-spacing:0">'
-            f'&#128279; MCP server discovered on network &nbsp;|&nbsp; &#9881; Running as local process'
+            f'&#128279; Network finding &nbsp;|&nbsp; &#9881; Process signature'
             f'</span></div>'
             f'<div id="mcp-cards" style="margin-bottom:28px">{cards}</div>'
             f'</div>')
@@ -8791,7 +8886,8 @@ def _build_fleet_html(devices: list[dict], shadow: list[dict] | None = None,
                        ai_governance_audit: list[dict] | None = None,
                        ai_technical_assessments: dict | None = None,
                        ai_technical_unavailable: bool = False,
-                       client_org_id: str | None = None) -> str:
+                       client_org_id: str | None = None,
+                       mcp_unavailable: bool = False) -> str:
     shadow = shadow or []
     mcp    = mcp    or []
     network_assets = network_assets or []
@@ -9244,7 +9340,7 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
     <div class="scard" id="sf-endpoint-ai" onclick="document.getElementById('endpoint-ai-section').scrollIntoView({{behavior:'smooth'}})" title="AI tools discovered on endpoints — click to view">
       <div class="scard-n" id="sc-endpoint-ai" style="color:#DC2626">{_ai_total}</div><div class="scard-l">Endpoint AI Tools</div></div>
     <div class="scard" id="sf-mcp" {_mcp_card_attrs}>
-      <div class="scard-n" id="sc-mcp" style="color:#4F46E5">{len(mcp)}</div><div class="scard-l">MCP Servers</div></div>
+      <div class="scard-n" id="sc-mcp" style="color:#4F46E5">{'Unavailable' if mcp_unavailable else len(mcp)}</div><div class="scard-l">MCP Servers</div></div>
   </div>
 
   <div class="page active" id="page-overview">
@@ -9295,8 +9391,8 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
               style="color:#CA8A04;border-color:#E5E7EB;font-size:12px">Update All Agents</button>
       <button id="btn-discover-all" class="scan-btn" onclick="discoverAll(this)"
               style="color:#a371f7;border-color:#E5E7EB;font-size:12px">&#128270; Find Shadow AI</button>
-      <button id="btn-discover-mcp" class="scan-btn" onclick="discoverMcp(this)"
-              style="color:#4F46E5;border-color:#E5E7EB;font-size:12px">&#128279; Scan MCP Servers</button>
+      <button class="scan-btn" disabled title="MCP discovery disabled: safe reassignment cannot be guaranteed"
+              style="color:#6B7280;border-color:#E5E7EB;font-size:12px">MCP discovery disabled</button>
     </div>
   </div>
   <div class="refresh-note" id="refresh-note">Auto-refreshes every 60s</div>
@@ -9378,11 +9474,14 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
 
     <div class="page" id="page-agent-registry" data-can-edit="{1 if current_user_role in ('admin', 'customer_admin', 'super_admin') else 0}">
       <div class="sec-hdr">Agent Identity Registry</div>
-      <p>Based on reported observations only; coverage is incomplete. MCP observations older than 24 hours require review. Approval does not verify identity or security posture.</p>
+      <p>Based on reported observations only; coverage is incomplete. MCP observations older than 24 hours require review. Approval does not verify identity or security posture. Next review status uses this browser or device's local calendar date and clock, which may be incorrect. Detected timezone: <span id="agent-review-timezone">Unknown</span>. Status is a snapshot; refresh the registry after the local date, timezone, or clock changes to update it. Dates and statuses are informational: scheduling is not enforced and status does not indicate a review was completed.</p>
       <p id="agent-registry-status" role="status">Select this page to load the registry.</p>
-      <div style="overflow-x:auto"><table class="dev-table"><thead><tr><th>Identity</th><th>Type / version</th><th>Endpoint</th><th>Observation</th><th>Owner</th><th>Purpose</th><th>Approval</th><th>Last seen</th><th>Action</th></tr></thead><tbody id="agent-registry-rows"></tbody></table></div>
-      <button type="button" id="agent-registry-prev" onclick="loadAgentRegistry(Math.max(0, agentRegistryOffset-100))">Previous</button>
-      <button type="button" id="agent-registry-next" onclick="loadAgentRegistry(agentRegistryNext)">Next</button>
+      <label><input type="checkbox" id="agent-registry-attention" onchange="renderAgentRegistry()"> Needs attention on this page</label>
+      <p>This filter covers only the loaded page, not the full inventory. No matches here does not mean no agents need attention elsewhere.</p>
+      <div style="overflow-x:auto"><table class="dev-table"><thead><tr><th>Identity</th><th>Type / version</th><th>Endpoint</th><th>Observation</th><th>Owner</th><th>Purpose</th><th>Approval</th><th>Next review due</th><th>Last seen</th><th>Action</th><th>Attention / recommended action</th></tr></thead><tbody id="agent-registry-rows"></tbody></table></div>
+      <button type="button" onclick="loadAgentRegistry(agentRegistryOffset)">Refresh registry</button>
+      <button type="button" id="agent-registry-prev" onclick="loadAgentRegistry(Math.max(0, agentRegistryOffset-100))" disabled>Previous</button>
+      <button type="button" id="agent-registry-next" onclick="loadAgentRegistry(agentRegistryNext)" disabled>Next</button>
       <div id="agent-registry-audit-controls" hidden style="margin-top:20px">
         <div class="sec-hdr">Audit and Legal Hold</div>
         <p>Choose a client organization before managing its audit history or legal hold.</p>
@@ -9620,12 +9719,12 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
   <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:8px">
     <div>
       <div class="sec-hdr" style="margin:0;padding:0">MCP &amp; Agent Governance</div>
-      <div style="font-size:12px;color:#6B7280;margin-top:4px">AI agent tool servers discovered on your network — auth status and exposure</div>
+      <div style="font-size:12px;color:#6B7280;margin-top:4px">MCP discovery and report ingestion are disabled because safe reassignment cannot be guaranteed. Existing findings may be stale. Previously delivered scans may still run. Agent-reported tools are not runtime tool calls. Runtime call visibility is unavailable, not zero. Auth results are probe-limited; HTTP 401 does not confirm MCP.</div>
     </div>
-    <button id="btn-discover-mcp" class="scan-btn" onclick="discoverMcp(this)"
-            style="color:#4F46E5;border-color:#1f6feb;font-size:12px">&#128279; Scan for MCP Servers</button>
+    <button class="scan-btn" disabled title="MCP discovery disabled: safe reassignment cannot be guaranteed"
+            style="color:#6B7280;border-color:#1f6feb;font-size:12px">MCP discovery disabled</button>
   </div>
-  {_build_mcp_section(mcp, ts_now)}
+  {_build_mcp_section(mcp, ts_now, mcp_unavailable)}
   </div>
 
   <div class="page" id="page-riskregister">
@@ -10325,6 +10424,7 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
   </div>
 
   <div style="font-size:11px;font-weight:700;letter-spacing:.8px;text-transform:uppercase;color:#6B7280;margin-bottom:12px">MCP &amp; Agent Governance Reports</div>
+  {'<p role="status">MCP report controls are unavailable in organization-scoped views.</p>' if client_org_id is not None else ''}
   <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:16px;margin-bottom:28px">
 
     <div style="background:#ffffff;border:1px solid #F3F4F6;border-radius:8px;padding:20px">
@@ -10548,6 +10648,8 @@ function toggleSbSection(id) {{
 let agentRegistryOffset = 0;
 let agentRegistryNext = null;
 let agentRegistryRequest = 0;
+let agentRegistryLoading = false;
+let agentRegistryPage = null;
 const agentRegistryCanEdit = document.getElementById('page-agent-registry').dataset.canEdit === '1';
 document.getElementById('agent-registry-audit-controls').hidden = !agentRegistryCanEdit;
 let agentRegistryAuditNext = null;
@@ -10559,21 +10661,52 @@ function agentRegistryUrl(path) {{
   if (org !== null) url.searchParams.set('client_org', org);
   return url;
 }}
-async function loadAgentRegistry(offset) {{
-  const requestId = ++agentRegistryRequest;
-  const status = document.getElementById('agent-registry-status');
-  const rows = document.getElementById('agent-registry-rows');
-  status.textContent = 'Loading registry...';
+function validAgentReviewDate(value) {{
+  if (typeof value !== 'string') return false;
+  const match = /^([0-9]{{4}})-([0-9]{{2}})-([0-9]{{2}})$/.exec(value);
+  if (!match || match[0] !== value) return false;
+  const year = Number(match[1]), month = Number(match[2]), day = Number(match[3]);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return year >= 1 && month >= 1 && month <= 12 && day >= 1 && day <= days[month - 1];
+}}
+function agentReviewDateText(value, now) {{
+  if (!validAgentReviewDate(value)) return (value === null || value === undefined || value === '' ? 'Not specified' : String(value)) + ' (Unknown)';
+  let year, month, day;
+  try {{ year = now.getFullYear(); month = now.getMonth() + 1; day = now.getDate(); }} catch (_) {{ return value + ' (Unknown)'; }}
+  if (!Number.isInteger(year) || year < 1 || year > 9999 || !Number.isInteger(month) || month < 1 || month > 12 || !Number.isInteger(day) || day < 1 || day > 31) return value + ' (Unknown)';
+  const today = String(year).padStart(4, '0') + '-' + String(month).padStart(2, '0') + '-' + String(day).padStart(2, '0');
+  if (!validAgentReviewDate(today)) return value + ' (Unknown)';
+  return value + ' (' + (value > today ? 'Upcoming' : value === today ? 'Due today' : 'Overdue') + ')';
+}}
+function agentReviewTimezone() {{
   try {{
-    const url = agentRegistryUrl('/api/fleet/agent-registry');
-    url.searchParams.set('limit', '100'); url.searchParams.set('offset', String(offset));
-    const response = await fetch(url);
-    if (!response.ok) throw new Error('Registry unavailable');
-    const result = await response.json();
-    if (!Array.isArray(result.items)) throw new Error('Invalid registry response');
-    if (requestId !== agentRegistryRequest) return;
-    rows.replaceChildren(); agentRegistryOffset = offset; agentRegistryNext = result.next_offset;
-    for (const item of result.items) {{
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return typeof zone === 'string' && zone.trim() ? zone : 'Unknown';
+  }} catch (_) {{ return 'Unknown'; }}
+}}
+function agentAttentionReasons(item, now) {{
+  const reasons = [];
+  if (typeof item.owner !== 'string' || !item.owner.trim()) reasons.push('Owner unassigned: assign an owner.');
+  if (item.approval_status === 'unapproved' || item.approval_status === 'under_review') reasons.push('Status ' + item.approval_status + ': review approval.');
+  if (item.record_kind === 'mcp_server' && item.observation_stale) reasons.push('Stale MCP observation: obtain a fresh observation before review; do not update from stale data.');
+  const date = agentReviewDateText(item.next_review_due_date, now);
+  if (date.endsWith('(Due today)')) reasons.push('Review due today: review this record.');
+  else if (date.endsWith('(Overdue)')) reasons.push('Review overdue: review this record.');
+  return reasons;
+}}
+function renderAgentRegistry() {{
+  if (!agentRegistryPage) return;
+  const rows = document.getElementById('agent-registry-rows');
+  const status = document.getElementById('agent-registry-status');
+  const filtered = document.getElementById('agent-registry-attention').checked;
+  const {{items, reviewNow}} = agentRegistryPage;
+  rows.replaceChildren();
+  let shown = 0;
+  for (const item of items) {{
+      const reasons = agentAttentionReasons(item, reviewNow);
+      if (filtered && !reasons.length) continue;
+      shown++;
       const tr = document.createElement('tr');
       const mcpAuth = item.record_kind === 'mcp_server' ? ' / auth: ' + (item.mcp_servers?.[0]?.auth_status || 'unknown') : '';
       const location = item.endpoint_location || {{}};
@@ -10584,34 +10717,86 @@ async function loadAgentRegistry(offset) {{
         : ['source: ' + (location.source || 'unknown'), 'path: ' + (location.install_path || 'unknown')].join(' | ');
       const values = [item.agent_name, [item.record_kind, 'reported category: ' + item.agent_type,
         item.agent_version || 'version unknown'].join(' / ') + mcpAuth,
-        location.hostname || item.device_id, observation, item.owner || 'Unassigned',
-        item.purpose || 'Not specified', item.approval_status + (item.observation_stale ? ' (stale observation)' : ''), item.last_seen ? new Date(item.last_seen*1000).toISOString() : 'Unknown'];
+        location.hostname || item.device_id, observation, typeof item.owner === 'string' && item.owner.trim() ? item.owner : 'Unassigned',
+        item.purpose || 'Not specified', item.approval_status + (item.observation_stale ? ' (stale observation)' : ''), agentReviewDateText(item.next_review_due_date, reviewNow), item.last_seen ? new Date(item.last_seen*1000).toISOString() : 'Unknown'];
       for (const value of values) {{ const td = document.createElement('td'); td.textContent = String(value ?? 'Unknown'); tr.appendChild(td); }}
       const actions = document.createElement('td');
       if (agentRegistryCanEdit && !item.observation_stale) {{
         const button = document.createElement('button'); button.type = 'button'; button.textContent = 'Review';
         button.addEventListener('click', () => reviewAgentIdentity(item)); actions.appendChild(button);
       }}
-      tr.appendChild(actions); rows.appendChild(tr);
-    }}
-    status.textContent = result.items.length ? 'Showing reported observations; some agents may be missing.' : 'No current records. This does not prove there are no agents.';
+      tr.appendChild(actions);
+      const attention = document.createElement('td'); attention.textContent = reasons.join(' ') || 'None identified'; tr.appendChild(attention);
+      rows.appendChild(tr);
+  }}
+  status.textContent = filtered ? 'Showing ' + shown + ' of ' + items.length + ' records needing attention on this page; absence here does not cover the full inventory.' : (items.length ? 'Showing reported observations; some agents may be missing.' : 'No current records. This does not prove there are no agents.');
+}}
+async function loadAgentRegistry(offset) {{
+  const requestId = ++agentRegistryRequest;
+  agentRegistryLoading = true;
+  agentRegistryOffset = offset;
+  agentRegistryNext = null;
+  const status = document.getElementById('agent-registry-status');
+  const rows = document.getElementById('agent-registry-rows');
+  const timezone = document.getElementById('agent-review-timezone');
+  agentRegistryPage = null;
+  rows.replaceChildren();
+  document.getElementById('agent-registry-prev').disabled = true;
+  document.getElementById('agent-registry-next').disabled = true;
+  timezone.textContent = 'Loading...';
+  status.textContent = 'Loading registry...';
+  try {{
+    const url = agentRegistryUrl('/api/fleet/agent-registry');
+    url.searchParams.set('limit', '100'); url.searchParams.set('offset', String(offset));
+    const response = await fetch(url);
+    if (!response.ok) throw new Error('Registry unavailable');
+    const result = await response.json();
+    if (!Array.isArray(result.items)) throw new Error('Invalid registry response');
+    if (requestId !== agentRegistryRequest) return;
+    rows.replaceChildren(); agentRegistryOffset = offset; agentRegistryNext = result.next_offset;
+    agentRegistryPage = {{items: result.items, reviewNow: new Date()}};
+    timezone.textContent = agentReviewTimezone();
+    renderAgentRegistry();
     document.getElementById('agent-registry-prev').disabled = offset === 0;
     document.getElementById('agent-registry-next').disabled = result.next_offset === null;
-  }} catch (_) {{ if (requestId === agentRegistryRequest) {{ rows.replaceChildren(); status.textContent = 'Registry unavailable. Results are not shown.'; }} }}
+    return true;
+  }} catch (_) {{ if (requestId === agentRegistryRequest) {{ rows.replaceChildren(); timezone.textContent = 'Unknown'; status.textContent = 'Registry unavailable. Results are not shown.'; }} }}
+  finally {{ if (requestId === agentRegistryRequest) agentRegistryLoading = false; }}
 }}
 async function reviewAgentIdentity(item) {{
   const owner = prompt('Owner', item.owner || ''); if (owner === null) return;
   const purpose = prompt('Business purpose', item.purpose || ''); if (purpose === null) return;
   const approval = prompt('Status: unapproved, under_review, or approved', item.approval_status); if (approval === null) return;
   if (!['unapproved', 'under_review', 'approved'].includes(approval)) {{ alert('Invalid status'); return; }}
+  const hasReviewDate = Object.prototype.hasOwnProperty.call(item, 'next_review_due_date') &&
+    (item.next_review_due_date === null || typeof item.next_review_due_date === 'string');
+  let reviewDate = hasReviewDate ? (item.next_review_due_date || '') : '';
+  if (hasReviewDate) {{
+    while (true) {{
+      reviewDate = prompt('Next review due date (YYYY-MM-DD; leave blank to clear)', reviewDate);
+      if (reviewDate === null) return;
+      if (!reviewDate || validAgentReviewDate(reviewDate)) break;
+      alert('Enter a valid calendar date in YYYY-MM-DD format, or leave blank to clear.');
+    }}
+  }}
+  const dateChanged = hasReviewDate && (reviewDate || null) !== item.next_review_due_date;
+  const payload = {{owner: owner, purpose: purpose, approval_status: approval, observation_revision: item.observation_revision}};
+  if (dateChanged) payload.next_review_due_date = reviewDate || null;
+  let unconfirmed = '';
   try {{
     const response = await fetch(agentRegistryUrl('/api/fleet/agent-registry/' + encodeURIComponent(item.id)), {{
       method: 'POST', headers: {{'Content-Type': 'application/json'}},
-      body: JSON.stringify({{owner: owner, purpose: purpose, approval_status: approval, observation_revision: item.observation_revision}})
+      body: JSON.stringify(payload)
     }});
-    if (!response.ok) throw new Error('Update failed');
-    await loadAgentRegistry(agentRegistryOffset);
-  }} catch (_) {{ alert('Registry update failed. No changes are confirmed.'); }}
+    if (!response.ok) {{
+      if (dateChanged && response.status === 400) unconfirmed = ' The server rejected the request (400); it may not support date edits, or the request may be invalid.';
+      throw new Error('Update failed');
+    }}
+    if (dateChanged && (await response.json()).review_date_updated !== true) throw new Error('Date update not confirmed');
+  }} catch (_) {{ alert('Registry update outcome is unconfirmed; changes may have been applied.' + unconfirmed + ' The registry will refresh.'); }}
+  try {{
+    if (!await loadAgentRegistry(agentRegistryOffset)) throw new Error('Refresh failed');
+  }} catch (_) {{ alert('Registry refresh failed or was superseded. Current values are not confirmed; refresh before reviewing again.'); }}
 }}
 async function loadAgentRegistryAudit(offset) {{
   if (agentRegistryHoldBusy) return;
@@ -10700,7 +10885,7 @@ function navTo(page) {{
 }}
 setInterval(function() {{
   const registry = document.getElementById('page-agent-registry');
-  if (!document.hidden && registry?.classList.contains('active')) loadAgentRegistry(agentRegistryOffset);
+  if (!document.hidden && registry?.classList.contains('active') && !agentRegistryLoading) loadAgentRegistry(agentRegistryOffset);
 }}, 30000);
 setInterval(function() {{
   const alertsPage = document.getElementById('page-alerts');
@@ -10735,6 +10920,7 @@ function _syncFindingsSelector() {{
 }}
 
 let _countdown = 60;
+let _mcpRefreshSequence = 0;
 let _allDevices = [];
 let _activeFilter = new URLSearchParams(location.search).get('filter') || null;
 let _pageSize = 10;
@@ -11702,71 +11888,65 @@ async function refreshShadow() {{
   }} catch (_) {{ /* ignore */ }}
 }}
 
-async function discoverMcp(btn) {{
-  btn.innerHTML = '&#8987; Scanning...';
-  btn.disabled = true;
-  try {{
-    const resp = await fetch('/api/fleet/mcp/discover/all', {{method:'POST'}});
-    if (resp.ok) {{
-      const d = await resp.json();
-      btn.innerHTML = `&#128279; Queued ${{d.count || 0}} agent${{d.count !== 1 ? 's' : ''}}`;
-      setTimeout(() => {{ refreshMcp(); btn.innerHTML = '&#128279; Scan MCP Servers'; btn.disabled = false; }}, 45000);
-    }} else {{
-      btn.innerHTML = '&#128279; Scan MCP Servers';
-      btn.disabled = false;
-    }}
-  }} catch(_) {{ btn.innerHTML = '&#128279; Scan MCP Servers'; btn.disabled = false; }}
-}}
-
 async function dismissMcp(id) {{
-  if (!confirm('Dismiss this MCP server? It will reappear if rediscovered.')) return;
-  const resp = await fetch('/api/fleet/mcp/dismiss/' + id, {{method: 'POST'}});
-  if (resp.ok) {{ refreshMcp(); }}
+  if (!confirm('Dismiss this MCP server? Discovery and report ingestion are disabled; it will not reappear through MCP discovery while the cutoff remains in effect.')) return;
+  const resp = await fetch('/api/fleet/mcp/dismiss/' + id + _rptOrgParam().replace(/^&/, '?'), {{method: 'POST'}});
+  if (resp.ok) {{ await refreshMcp(); }}
 }}
 
 async function dismissAllMcp() {{
-  if (!confirm('Dismiss all MCP server findings? They will reappear if rediscovered on the next scan.')) return;
-  const resp = await fetch('/api/fleet/mcp/dismiss/all', {{method: 'POST'}});
-  if (resp.ok) {{ refreshMcp(); }}
+  if (!confirm('Dismiss all MCP server findings? Discovery and report ingestion are disabled; they will not reappear through MCP discovery while the cutoff remains in effect.')) return;
+  const resp = await fetch('/api/fleet/mcp/dismiss/all' + _rptOrgParam().replace(/^&/, '?'), {{method: 'POST'}});
+  if (resp.ok) {{ await refreshMcp(); }}
 }}
 
 const _MCP_AUTH = {{
-  none:     {{color:'#DC2626', label:'No Auth',  risk: true}},
+  none:     {{color:'#DC2626', label:'Probe: no auth',  risk: true}},
   unknown:  {{color:'#e3b341', label:'Auth?',    risk: false}},
-  required: {{color:'#16A34A', label:'Auth OK',  risk: false}},
+  required: {{color:'#e3b341', label:'Probe: 401',  risk: false}},
 }};
 
 async function refreshMcp() {{
+  const sequence = ++_mcpRefreshSequence;
   try {{
-    const resp = await fetch('/api/fleet/mcp');
-    if (!resp.ok) return;
+    const resp = await fetch('/api/fleet/mcp' + _rptOrgParam().replace(/^&/, '?'));
+    if (!resp.ok) throw new Error('MCP inventory unavailable');
     const data = await resp.json();
+    if (sequence !== _mcpRefreshSequence) return;
+    if (!Array.isArray(data.servers)) throw new Error('MCP inventory unavailable');
+    const servers = data.servers;
     const sc = document.getElementById('sc-mcp');
-    if (sc) sc.textContent = data.count || 0;
+    if (sc) sc.textContent = servers.length;
+    const countBadge = document.getElementById('mcp-count-badge');
+    if (countBadge) {{ countBadge.textContent = servers.length; countBadge.hidden = !servers.length; }}
+    const riskBadge = document.getElementById('mcp-risk-badge');
+    const noAuthCount = servers.filter(s => s.auth_status === 'none').length;
+    if (riskBadge) {{ riskBadge.textContent = '⚠ ' + noAuthCount + ' probe: no auth'; riskBadge.hidden = !noAuthCount; }}
+    const dismissAll = document.getElementById('mcp-dismiss-all');
+    if (dismissAll) dismissAll.hidden = !servers.length;
     const container = document.getElementById('mcp-cards');
     if (!container) return;
-    const servers = data.servers || [];
     if (!servers.length) {{
-      container.innerHTML = '<div class="empty" style="padding:20px;text-align:center;color:#9CA3AF">No MCP servers detected yet. Click <strong style="color:#4F46E5">Scan MCP Servers</strong> above to scan your network through all installed agents.</div>';
+      container.innerHTML = '<div class="empty" style="padding:20px;text-align:center;color:#9CA3AF">No MCP discovery findings reported yet. MCP discovery is disabled.</div>';
       return;
     }}
     container.innerHTML = servers.map(s => {{
-      const auth = _MCP_AUTH[s.auth_status] || _MCP_AUTH.unknown;
+      const auth = Object.prototype.hasOwnProperty.call(_MCP_AUTH, s.auth_status) ? _MCP_AUTH[s.auth_status] : _MCP_AUTH.unknown;
       const isProcess = s.source === 'process';
       const locationHtml = isProcess
-        ? `<span style="font-weight:700;color:#111827;font-size:14px">MCP Server Process</span>`
+        ? `<span style="font-weight:700;color:#111827;font-size:14px">Possible MCP Server Process</span>`
         : `<span style="font-weight:700;color:#111827;font-size:14px">${{esc(s.host)}}:${{esc(s.port)}}</span>`;
       const subHtml = isProcess
         ? (s.process_info ? `<div style="font-size:11px;color:#6B7280;font-family:monospace;margin-bottom:6px">${{esc(s.process_info.substring(0,80))}}</div>` : '')
-        : `<div style="font-size:12px;color:#4F46E5;margin-bottom:6px">${{esc(s.server_name || 'MCP Server')}}</div>`;
+        : `<div style="font-size:12px;color:#4F46E5;margin-bottom:6px">${{esc(s.server_name || 'Possible MCP Server')}}</div>`;
       const tools = (s.tools||[]).slice(0,6);
       const toolTags = tools.map(t => `<span style="background:#F9FAFB;border:1px solid #E5E7EB;border-radius:3px;padding:1px 8px;font-size:11px;font-family:monospace;color:#374151">${{esc(t)}}</span>`).join(' ');
       const toolExtra = (s.tools||[]).length > 6 ? `<span style="font-size:11px;color:#6B7280">+${{(s.tools||[]).length-6}} more</span>` : '';
       const toolSection = (s.tools||[]).length
         ? `<div style="display:flex;flex-wrap:wrap;gap:5px;align-items:center">${{toolTags}}${{toolExtra}}</div>`
-        : `<div style="font-size:11px;color:#9CA3AF">No tools enumerated</div>`;
+        : `<div style="font-size:11px;color:#9CA3AF">Tools not reported or enumeration empty; this does not establish that none exist</div>`;
       const riskNote = auth.risk
-        ? `<div style="font-size:11px;color:#DC2626;margin-top:4px;font-weight:600">&#9888; Unauthenticated — any AI agent can connect to this server</div>` : '';
+        ? `<div style="font-size:11px;color:#DC2626;margin-top:4px;font-weight:600">&#9888; Initialize probe succeeded without authentication; other access may differ</div>` : '';
       return `<div class="shadow-card" style="border-left-color:${{auth.color}}">
         <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px">
           <div style="flex:1;min-width:0">
@@ -11777,6 +11957,7 @@ async function refreshMcp() {{
               <span style="font-size:10px;padding:1px 7px;border-radius:3px;background:#F9FAFB;color:#6B7280;border:1px solid #E5E7EB;text-transform:uppercase">${{isProcess ? 'Process' : 'Network'}}</span>
             </div>
             ${{subHtml}}
+            <div style="font-size:11px;color:#6B7280">Reported advertised tools:</div>
             ${{toolSection}}
             ${{riskNote}}
           </div>
@@ -11788,7 +11969,17 @@ async function refreshMcp() {{
         </div>
       </div>`;
     }}).join('');
-  }} catch (_) {{ /* ignore */ }}
+  }} catch (_) {{
+    if (sequence !== _mcpRefreshSequence) return;
+    const sc = document.getElementById('sc-mcp');
+    if (sc) sc.textContent = 'Unavailable';
+    for (const id of ['mcp-count-badge', 'mcp-risk-badge', 'mcp-dismiss-all']) {{
+      const el = document.getElementById(id);
+      if (el) el.hidden = true;
+    }}
+    const container = document.getElementById('mcp-cards');
+    if (container) container.innerHTML = '<div role="status">MCP inventory unavailable. Findings could not be loaded.</div>';
+  }}
 }}
 
 async function selectDevice(id) {{
@@ -14860,7 +15051,7 @@ async function loadPFChainStatus() {{
     var cards = {{
       'sc-count': data.count, 'sc-fail': data.ch,
       'sc-warn':  data.med,   'sc-pass': data.li,
-      'sc-shadow': data.shadow, 'sc-mcp': data.mcp
+      'sc-shadow': data.shadow
     }};
     Object.keys(cards).forEach(function(id) {{
       var e = document.getElementById(id);
@@ -14939,7 +15130,11 @@ def main():
 
     from crypto import _load_master_key
     _load_master_key()  # Fail before any monitors or background workers start.
-    startup_store = _get_store()  # Schema initialization must succeed before serving.
+    try:
+        startup_store = _get_store()  # Schema initialization must succeed before serving.
+    except RuntimeError as exc:
+        log.error('Startup aborted: %s', exc)
+        raise
 
     try:
         _load_license()
@@ -14977,29 +15172,14 @@ def main():
         while True:
             _t.sleep(60)
             try:
-                customers = _get_registry().list_customers()
-                cids = [c['id'] for c in customers] or ['default']
+                configured = os.environ.get('SENTINEL_CUSTOMER_ID')
+                if configured is not None:
+                    cids = [configured]
+                else:
+                    cids = [c['id'] for c in _get_registry().list_customers()]
                 for cid in cids:
-                    try:
-                        _st = _get_store(cid)
-                        _st.expire_stale_mcp_approvals()
-                        today = datetime.now(timezone.utc).date()
-                        if audit_prune_days.get(cid) != today:
-                            _st.prune_agent_registry_audit()
-                            audit_prune_days[cid] = today
-                        for sched in _st.get_due_schedules():
-                            device_id = sched.get('device_id', 'all')
-                            if device_id == 'all':
-                                devices = _st.list_devices()
-                                for d in devices:
-                                    _get_store_for_device(d['device_id']).enqueue_command(d['device_id'], 'scan_now')
-                                log.info('schedule %s fired for customer %s: %d devices', sched['id'], cid, len(devices))
-                            else:
-                                _get_store_for_device(device_id).enqueue_command(device_id, 'scan_now')
-                                log.info('schedule %s fired for customer %s: device %s', sched['id'], cid, device_id)
-                            _st.mark_schedule_fired(sched['id'])
-                    except Exception as _ce:
-                        log.error('schedule ticker error for customer %s: %s', cid, _ce)
+                    _process_customer_schedules(cid, audit_prune_days)
+
             except Exception as _se:
                 log.error('schedule ticker error: %s', _se)
             _check_client_org_reports()
@@ -15038,6 +15218,44 @@ def main():
         server.serve_forever()
     except KeyboardInterrupt:
         print('\nStopped.')
+
+
+def _process_customer_schedules(customer_id: str, prune_days: dict) -> None:
+    """Run one customer's schedule tick using only that customer's store.
+
+    Schedules are stored per customer and must only enqueue commands within
+    that same store. The previous implementation used a global device
+    lookup that could route a schedule into another customer's queue when
+    device IDs happened to collide or a legacy shared database was present.
+    """
+    try:
+        _st = _get_store(customer_id)
+    except Exception as _ce:
+        log.error('schedule ticker cannot load store for customer %s: %s', customer_id, _ce)
+        return
+    try:
+        _st.expire_stale_mcp_approvals()
+        today = datetime.now(timezone.utc).date()
+        if prune_days.get(customer_id) != today:
+            _st.prune_agent_registry_audit()
+            prune_days[customer_id] = today
+        for sched in _st.get_due_schedules():
+            device_id = sched.get('device_id', 'all')
+            if device_id == 'all':
+                devices = _st.list_devices()
+                for d in devices:
+                    _st.enqueue_command(d['device_id'], 'scan_now')
+                log.info('schedule %s fired for customer %s: %d devices', sched['id'], customer_id, len(devices))
+            elif _st.is_known_device(device_id):
+                _st.enqueue_command(device_id, 'scan_now')
+                log.info('schedule %s fired for customer %s: device %s', sched['id'], customer_id, device_id)
+            else:
+                log.warning('schedule %s references unknown device %s in customer %s; skipping',
+                            sched['id'], device_id, customer_id)
+                continue
+            _st.mark_schedule_fired(sched['id'])
+    except Exception as _ce:
+        log.error('schedule ticker error for customer %s: %s', customer_id, _ce)
 
 
 if __name__ == '__main__':

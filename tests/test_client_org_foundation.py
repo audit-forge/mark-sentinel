@@ -235,9 +235,44 @@ class _FakeRegistry:
         return True
 
 
+# -- shared test overlays -----------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def bcrypt_overlay(monkeypatch):
+    """Fast, deterministic password-hash overlay for this module.
+
+    The client-org tests exercise authorization boundaries, not password
+    hashing.  Replacing production bcrypt/PBKDF2 keeps the suite fast and
+    insulates it from passlib/bcrypt version drift in CI.  Security assertions
+    about org scoping are unaffected.
+    """
+    if str(ADMIN) not in sys.path:
+        sys.path.insert(0, str(ADMIN))
+    # auth.py loads its secret at import time; provide a dummy so the overlay
+    # can always patch the hasher without depending on real deployment secrets.
+    monkeypatch.setenv("SECRET_KEY", "client-org-test-overlay-secret")
+    try:
+        from admin import auth
+        monkeypatch.setattr(auth, "hash_password", lambda password: f"overlay:{password}")
+        monkeypatch.setattr(auth, "verify_password", lambda plain, hashed: hashed == f"overlay:{plain}")
+    except Exception:
+        pass
+
+    import storage
+    monkeypatch.setattr(storage.CustomerRegistry, "_hash_pw",
+                        staticmethod(lambda password: f"overlay:{password}"))
+    monkeypatch.setattr(storage.CustomerRegistry, "_verify_pw",
+                        staticmethod(lambda password, stored: stored == f"overlay:{password}"))
+
+
 @pytest.fixture
 def wired(srv, store, monkeypatch):
+    # Bind the process to the fake customer so the new fail-closed unbound-store
+    # check does not 503 every dashboard request.  The org-boundary checks in
+    # _resolve_session_org() and _scoped_client_org() still run, so client
+    # viewer/MSP separation is preserved.
     monkeypatch.setenv("SENTINEL_TRUSTED_PROXY_TOKEN", "test-proxy-token")
+    monkeypatch.setenv("SENTINEL_CUSTOMER_ID", "acme")
     monkeypatch.setattr(srv, "_registry", _FakeRegistry())
     monkeypatch.setattr(srv, "_get_store", lambda customer_id="default": store)
     return srv

@@ -80,6 +80,179 @@ PAYLOADS = [
 ]
 
 
+@pytest.mark.parametrize('auth', ['none', 'required', 'unknown', 'process', 'constructor'])
+@pytest.mark.parametrize('tools', [[], None, ['<img src=x onerror=alert(1)>', 'safe', '3', '4', '5', '6', '7']])
+def test_mcp_initial_and_refresh_wording_and_escaping(dashboard, auth, tools):
+    payload = '<img src=x onerror=alert(1)>'
+    record = dict(id=42, host=payload, port=8000, server_name=payload,
+                  reporter_hostname=payload, source='network', auth_status=auth,
+                  tools=tools, last_seen=1)
+    page = dashboard([], mcp=[record])
+    assert 'Runtime call visibility is unavailable, not zero' in page
+    assert 'HTTP 401 does not confirm MCP' in page
+    scripts = '\n'.join(Document(page).scripts)
+    auth_map = re.search(r'const _MCP_AUTH = \{.*?\n\};', scripts, re.S)[0]
+    refresh = re.search(r'async function refreshMcp\(\) \{.*?^\}', scripts, re.S | re.M)[0]
+    refreshed = run_js(js_function(scripts, 'esc') + js_function(scripts, '_age') + auth_map + 'const _rptOrgParam=()=>"";let _mcpRefreshSequence=0;' + refresh +
+                       '\nconst elements={"sc-mcp":{},"mcp-cards":{}};'
+                       'const document={getElementById:id=>elements[id]};'
+                       'const fetch=async()=>({ok:true,json:async()=>({count:1,servers:[' +
+                       json.dumps(record) + ']})});'
+                       'refreshMcp().then(()=>console.log(JSON.stringify(elements["mcp-cards"].innerHTML)));')
+    for html in (server._build_mcp_section([record], 10), refreshed):
+        assert not any(tag == 'img' for tag, _ in Document(html).tags)
+        assert 'Reported advertised tools:' in html
+        assert 'dismissMcp(42)' in html
+        assert {'none': 'Probe: no auth', 'required': 'Probe: 401'}.get(auth, 'Auth?') in html
+        if tools:
+            assert '&lt;img' in html and '+1 more' in html
+        else:
+            assert 'enumeration empty; this does not establish that none exist' in html
+        if auth == 'none':
+            assert 'Initialize probe succeeded without authentication; other access may differ' in html
+        assert 'any AI agent can connect' not in html
+
+
+def test_mcp_empty_and_process_rendering():
+    assert 'No MCP discovery findings reported yet' in server._build_mcp_section([], 10)
+    payload = '<img src=x onerror=alert(1)>' + 'x' * 100
+    html = server._build_mcp_section([dict(id=1, source='process', process_info=payload)], 10)
+    assert 'Possible MCP Server Process' in html
+    assert '&lt;img' in html and 'x' * 81 not in html
+    assert not any(tag == 'img' for tag, _ in Document(html).tags)
+
+
+def test_mcp_initial_refresh_executes_in_rendered_script_order(dashboard):
+    script = next(s for s in Document(dashboard([])).scripts if 'async function refreshMcp()' in s)
+    harness = r'''
+const elements = Object.fromEntries(['sc-mcp','mcp-cards','mcp-count-badge','mcp-risk-badge','mcp-dismiss-all'].map(id => [id, {style:{}, classList:{toggle(){}}}]));
+elements['page-agent-registry'] = {dataset:{}};
+elements['agent-registry-audit-controls'] = {};
+const classList = {toggle(){}, add(){}, remove(){}, contains(){return false;}};
+globalThis.window = globalThis;
+globalThis.location = {href:'https://dashboard.invalid/', origin:'https://dashboard.invalid', search:'', hash:'', replace(){}};
+globalThis.document = {body:{dataset:{},style:{},classList}, documentElement:{classList},
+  getElementById:id=>elements[id] || null, querySelector:()=>null, querySelectorAll:()=>[], addEventListener(){}};
+globalThis.localStorage = {getItem(){return null;}, setItem(){}};
+globalThis.addEventListener = () => {};
+globalThis.setInterval = () => 0;
+globalThis.setTimeout = () => 0;
+globalThis.clearTimeout = () => {};
+const calls = [];
+globalThis.fetch = async url => {
+  calls.push(url);
+  return url === '/api/fleet/mcp'
+    ? {ok:true, status:200, json:async()=>({servers:[{id:7,source:'network',host:'initial-host',port:123,auth_status:'none',tools:[]}]})}
+    : new Promise(() => {});
+};
+'''
+    completed = subprocess.run(['node', '-'], input=harness + '\n' + script + r'''
+setImmediate(() => console.log(JSON.stringify({calls, elements})));
+''', capture_output=True, text=True, timeout=20)
+    assert completed.returncode == 0, completed.stderr
+    result = json.loads(completed.stdout)
+    assert result['calls'].count('/api/fleet/mcp') == 1
+    assert result['elements']['sc-mcp']['textContent'] == 1
+    assert 'initial-host' in result['elements']['mcp-cards']['innerHTML']
+    assert result['elements']['mcp-risk-badge']['textContent'] == '⚠ 1 probe: no auth'
+
+
+def test_mcp_refresh_summary_and_dismiss_transitions(dashboard):
+    scripts = '\n'.join(Document(dashboard([])).scripts)
+    auth_map = re.search(r'const _MCP_AUTH = \{.*?\n\};', scripts, re.S)[0]
+    functions = ''.join(re.search(r'async function ' + name + r'\(.*?^\}', scripts, re.S | re.M)[0]
+                        for name in ('refreshMcp', 'dismissMcp', 'dismissAllMcp'))
+    result = run_js(js_function(scripts, 'esc') + js_function(scripts, '_age') + auth_map + 'const _rptOrgParam=()=>"";let _mcpRefreshSequence=0;' + functions + r'''
+const elements = Object.fromEntries(['sc-mcp','mcp-cards','mcp-count-badge','mcp-risk-badge','mcp-dismiss-all'].map(id => [id, {}]));
+const document = {getElementById: id => elements[id]};
+const confirm = () => true;
+let records = [];
+let fail = false;
+const fetch = async (url, opts) => {
+  if (opts) {
+    if (url.endsWith('/all')) records = [];
+    else records = records.filter(s => s.id !== 1);
+    return {ok: true};
+  }
+  return {ok: !fail, json: async () => ({count: 999, servers: records})};
+};
+const snapshot = () => JSON.parse(JSON.stringify(elements));
+(async () => {
+  await refreshMcp(); const empty = snapshot();
+  records = [{id:1,source:'process',auth_status:'process',process_info:'<img src=x>',tools:[]},
+             {id:2,source:'network',auth_status:'none',tools:[]}];
+  await refreshMcp(); const found = snapshot();
+  fail = true; records = []; await refreshMcp(); const failed = snapshot();
+  fail = false; records = [{id:1,source:'process',auth_status:'process',tools:[]},
+                           {id:2,source:'network',auth_status:'none',tools:[]}];
+  await dismissMcp(1); const one = snapshot();
+  await dismissAllMcp(); const cleared = snapshot();
+  console.log(JSON.stringify({empty,found,failed,one,cleared}));
+})();''')
+    assert result['empty']['mcp-count-badge']['hidden']
+    assert result['empty']['mcp-risk-badge']['hidden']
+    assert result['empty']['mcp-dismiss-all']['hidden']
+    assert result['found']['sc-mcp']['textContent'] == 2
+    assert result['found']['mcp-count-badge']['textContent'] == 2
+    assert result['found']['mcp-risk-badge']['textContent'] == '⚠ 1 probe: no auth'
+    assert not result['found']['mcp-dismiss-all']['hidden']
+    assert 'Auth?' in result['found']['mcp-cards']['innerHTML']
+    assert '&lt;img' in result['found']['mcp-cards']['innerHTML']
+    assert result['failed']['sc-mcp']['textContent'] == 'Unavailable'
+    assert 'MCP inventory unavailable' in result['failed']['mcp-cards']['innerHTML']
+    assert result['failed']['mcp-dismiss-all']['hidden']
+    assert result['one']['mcp-count-badge']['textContent'] == 1
+    assert result['cleared']['mcp-count-badge']['hidden']
+    assert result['cleared']['mcp-risk-badge']['hidden']
+    assert result['cleared']['mcp-dismiss-all']['hidden']
+    initial = server._build_mcp_section([dict(id=1, source='process', auth_status='process')], 10)
+    assert 'Auth?' in initial and 'Probe: 401' not in initial
+
+
+@pytest.mark.parametrize('action', ['refresh', 'dismiss', 'dismiss_all', 'failed_http', 'failed_json', 'failed_payload'])
+def test_mcp_refresh_discards_older_response_even_if_latest_fails(dashboard, action):
+    scripts = '\n'.join(Document(dashboard([])).scripts)
+    auth_map = re.search(r'const _MCP_AUTH = \{.*?\n\};', scripts, re.S)[0]
+    funcs = ''.join(re.search(r'async function ' + name + r'\(.*?^\}', scripts, re.S | re.M)[0]
+                    for name in ('refreshMcp', 'dismissMcp', 'dismissAllMcp'))
+    result = run_js(js_function(scripts, 'esc') + js_function(scripts, '_age') + auth_map +
+                    'const _rptOrgParam=()=>"";let _mcpRefreshSequence=0;' + funcs + '\nconst action=' + json.dumps(action) + r''';
+const elements = Object.fromEntries(['sc-mcp','mcp-cards','mcp-count-badge','mcp-risk-badge','mcp-dismiss-all'].map(id => [id, {textContent:'initial', innerHTML:'initial'}]));
+const document = {getElementById: id => elements[id]};
+const confirm = () => true;
+const pending = [];
+const fetch = (url, opts) => opts ? Promise.resolve({ok:true}) : new Promise(resolve => pending.push(resolve));
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const snapshot = () => JSON.parse(JSON.stringify(elements));
+(async () => {
+  const old = refreshMcp();
+  let finishOldJson;
+  pending[0]({ok:true, json:() => new Promise(resolve => {finishOldJson=resolve;})});
+  await tick();
+  const latest = action === 'dismiss' ? dismissMcp(1) : action === 'dismiss_all' ? dismissAllMcp() : refreshMcp();
+  await tick();
+  if (action === 'failed_http') pending[1]({ok:false});
+  else if (action === 'failed_json') pending[1]({ok:true, json:async()=>{throw new Error('bad JSON');}});
+  else if (action === 'failed_payload') pending[1]({ok:true, json:async()=>({})});
+  else pending[1]({ok:true, json:async()=>({servers:[]})});
+  await latest;
+  const afterLatest = snapshot();
+  finishOldJson({servers:[{id:1,host:'stale',source:'network',auth_status:'none',tools:[]}]});
+  await old;
+  console.log(JSON.stringify({afterLatest,afterOld:snapshot()}));
+})();''')
+    assert result['afterOld'] == result['afterLatest']
+    if action.startswith('failed_'):
+        assert result['afterOld']['sc-mcp']['textContent'] == 'Unavailable'
+        assert 'MCP inventory unavailable' in result['afterOld']['mcp-cards']['innerHTML']
+    else:
+        assert result['afterOld']['sc-mcp']['textContent'] == 0
+        assert result['afterOld']['mcp-count-badge']['hidden']
+        assert result['afterOld']['mcp-risk-badge']['hidden']
+        assert result['afterOld']['mcp-dismiss-all']['hidden']
+        assert 'No MCP discovery findings' in result['afterOld']['mcp-cards']['innerHTML']
+
+
 @pytest.mark.parametrize('payload', PAYLOADS)
 def test_initial_and_refreshed_device_rows_keep_data_out_of_code(dashboard, payload):
     device = dict(device_id=payload, hostname=payload, platform=payload, profile=payload,

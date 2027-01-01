@@ -275,6 +275,128 @@ def test_agent_registry_is_scoped_to_current_device_organization(store):
     assert store.list_agent_identity_registry('org-a') == []
 
 
+def test_registry_review_date_lifecycle_and_atomicity(store):
+    ingest(store, device='a', org='org-a')
+    row = store.list_agent_identity_registry('org-a')[0]
+    kwargs = dict(owner='', purpose='', approval_status='unapproved', changed_by='admin', client_org_id='org-a')
+    assert row['next_review_due_date'] is None
+    assert store.update_agent_identity_registry(row['id'], **kwargs, next_review_due_date='2028-02-29', expected_revision=row['observation_revision'])
+    assert not store.update_agent_identity_registry(row['id'], **kwargs, next_review_due_date=None, expected_revision=row['observation_revision'])
+    assert not store.update_agent_identity_registry(row['id'], **{**kwargs, 'client_org_id': 'org-b'}, next_review_due_date=None)
+    assert store.update_agent_identity_registry(row['id'], **kwargs)
+    assert store.list_agent_identity_registry('org-a')[0]['next_review_due_date'] == '2028-02-29'
+    with store._conn() as conn:
+        conn.execute("CREATE TRIGGER fail_review_audit BEFORE INSERT ON agent_identity_registry_audit WHEN NEW.field_name='next_review_due_date' BEGIN SELECT RAISE(ABORT, 'fail'); END")
+    with pytest.raises(Exception):
+        store.update_agent_identity_registry(row['id'], **kwargs, next_review_due_date=None)
+    assert store.list_agent_identity_registry('org-a')[0]['next_review_due_date'] == '2028-02-29'
+    with store._conn() as conn:
+        conn.execute('DROP TRIGGER fail_review_audit')
+    assert store.update_agent_identity_registry(row['id'], **kwargs, next_review_due_date=None)
+    assert store.update_agent_identity_registry(row['id'], **kwargs, next_review_due_date='2030-01-02')
+    store.set_device_client_org('a', 'org-b')
+    events = [e for e in store.list_agent_registry_audit('org-a') if e['field_name'] == 'next_review_due_date']
+    assert [(e['old_value'], e['new_value'], e['changed_by']) for e in events] == [
+        ('2030-01-02', '', 'system:device-reassignment'), ('', '2030-01-02', 'admin'),
+        ('2028-02-29', '', 'admin'), ('', '2028-02-29', 'admin')]
+    with store._conn() as conn:
+        assert conn.execute('SELECT next_review_due_date FROM agent_identity_registry WHERE id=?', (row['id'],)).fetchone()[0] is None
+
+
+def test_registry_review_date_migration_and_reassignment_rollback(store):
+    ingest(store, device='a', org='org-a')
+    with store._conn() as conn:
+        conn.execute('DROP TRIGGER reset_agent_registry_on_org_change')
+        conn.execute('DROP TRIGGER clear_agent_registry_review_date_on_org_change')
+        conn.execute('ALTER TABLE agent_identity_registry DROP COLUMN next_review_due_date')
+    upgraded = AgentStore(store._path)
+    row = upgraded.list_agent_identity_registry('org-a')[0]
+    assert row['next_review_due_date'] is None
+    assert upgraded.update_agent_identity_registry(row['id'], owner='', purpose='', approval_status='unapproved',
+                                                   changed_by='admin', next_review_due_date='2030-01-02')
+    reopened = AgentStore(store._path)
+    assert reopened.list_agent_identity_registry('org-a')[0]['next_review_due_date'] == '2030-01-02'
+    with reopened._conn() as conn:
+        conn.execute("CREATE TRIGGER fail_reassignment_date BEFORE INSERT ON agent_identity_registry_audit WHEN NEW.field_name='next_review_due_date' AND NEW.changed_by='system:device-reassignment' BEGIN SELECT RAISE(ABORT, 'fail'); END")
+    with pytest.raises(Exception):
+        reopened.set_device_client_org('a', 'org-b')
+    assert reopened.list_agent_identity_registry('org-a')[0]['next_review_due_date'] == '2030-01-02'
+    assert reopened.list_agent_identity_registry('org-b') == []
+
+
+def test_registry_review_date_migration_never_exposes_trigger_on_old_schema(store, monkeypatch):
+    ingest(store, device='a', org='org-a')
+    with store._conn() as conn:
+        conn.execute('DROP TRIGGER clear_agent_registry_review_date_on_org_change')
+        conn.execute('ALTER TABLE agent_identity_registry DROP COLUMN next_review_due_date')
+
+    snapshots = []
+    original_conn = AgentStore._conn
+
+    def traced_conn(self):
+        conn = original_conn(self)
+
+        def trace(sql):
+            if (sql.startswith('ALTER TABLE agent_identity_registry ADD COLUMN next_review_due_date')
+                    or sql.startswith('CREATE TRIGGER IF NOT EXISTS clear_agent_registry_review_date_on_org_change')):
+                with sqlite3.connect(str(store._path)) as observer:
+                    columns = {row[1] for row in observer.execute('PRAGMA table_info(agent_identity_registry)')}
+                    trigger = observer.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='clear_agent_registry_review_date_on_org_change'").fetchone()
+                    snapshots.append(('next_review_due_date' in columns, trigger is not None))
+
+        conn.set_trace_callback(trace)
+        return conn
+
+    monkeypatch.setattr(AgentStore, '_conn', traced_conn)
+    AgentStore(store._path)
+    assert snapshots == [(False, False), (False, False)]
+    with original_conn(store) as conn:
+        assert 'next_review_due_date' in {row[1] for row in conn.execute('PRAGMA table_info(agent_identity_registry)')}
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='clear_agent_registry_review_date_on_org_change'").fetchone()
+    store.set_device_client_org('a', 'org-b')
+
+
+def test_registry_review_date_survives_old_trigger_replacement(store):
+    ingest(store, device='a', org='org-a')
+    row = store.list_agent_identity_registry('org-a')[0]
+    assert store.update_agent_identity_registry(row['id'], owner='owner', purpose='work',
+                                               approval_status='approved', changed_by='admin',
+                                               next_review_due_date='2030-01-02')
+    with store._conn() as conn:
+        conn.executescript("""
+            DROP TRIGGER reset_agent_registry_on_org_change;
+            CREATE TRIGGER reset_agent_registry_on_org_change
+            AFTER UPDATE OF client_org_id ON devices
+            WHEN COALESCE(OLD.client_org_id, '') != COALESCE(NEW.client_org_id, '')
+            BEGIN
+                UPDATE agent_identity_registry SET owner='', purpose='', approval_status='unapproved',
+                    is_current=0, observation_revision=observation_revision+1 WHERE device_id=OLD.device_id;
+            END;
+        """)
+        conn.execute("CREATE TRIGGER fail_date_audit BEFORE INSERT ON agent_identity_registry_audit WHEN NEW.field_name='next_review_due_date' AND NEW.changed_by='system:device-reassignment' BEGIN SELECT RAISE(ABORT, 'fail'); END")
+    with pytest.raises(Exception):
+        store.set_device_client_org('a', 'org-b')
+    assert store.list_agent_identity_registry('org-a')[0]['next_review_due_date'] == '2030-01-02'
+    with store._conn() as conn:
+        conn.execute('DROP TRIGGER fail_date_audit')
+    store.set_device_client_org('a', 'org-b')
+    events = [e for e in store.list_agent_registry_audit('org-a') if e['field_name'] == 'next_review_due_date' and e['changed_by'] == 'system:device-reassignment']
+    assert [(e['old_value'], e['new_value']) for e in events] == [('2030-01-02', '')]
+    ingest(store, device='a', org='org-b')
+    row = store.list_agent_identity_registry('org-b')[0]
+    assert row['next_review_due_date'] is None
+    store.set_device_client_org('a', 'org-a')
+    ingest(store, device='a', org='org-a')
+    assert store.list_agent_identity_registry('org-a')[0]['next_review_due_date'] is None
+
+
+@pytest.mark.parametrize('value', ['2027-02-29', '2028-2-29', '2028-02-30', '0000-01-01', '', 1, True, [], '2028-01-01T00:00:00'])
+def test_registry_review_date_validation(store, value):
+    with pytest.raises(ValueError):
+        store.update_agent_identity_registry(1, owner='', purpose='', approval_status='unapproved',
+                                             changed_by='admin', next_review_due_date=value)
+
+
 def test_registry_approval_does_not_survive_reassignment_or_device_deletion(store):
     ingest(store, device='a', org='org-a')
     row = store.list_agent_identity_registry('org-a')[0]
@@ -496,6 +618,7 @@ def test_audit_event_seq_backfill_is_deterministic_and_idempotent(store):
     with store._conn() as conn:
         conn.execute('DROP TRIGGER archive_agent_registry_audit_before_delete')
         conn.execute('DROP TRIGGER reset_agent_registry_on_org_change')
+        conn.execute('DROP TRIGGER clear_agent_registry_review_date_on_org_change')
         sqlite3_drop_column(conn, 'agent_identity_registry_audit', 'event_seq')
         sqlite3_drop_column(conn, 'agent_registry_audit_hold_events', 'event_seq')
         conn.execute('DROP TABLE audit_event_seq')

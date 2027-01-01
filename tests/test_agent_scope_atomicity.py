@@ -189,6 +189,7 @@ WRITES = [
     ('upsert_ai_sessions', ([{'device_id': 'a', 'tool_name': 'ai', 'start_ts': 1}],), {}),
     ('touch_device', ('a',), {}),
     ('claim_command', ('a',), {}),
+    ('upsert_mcp_batch', ('a', 'host', [{'host': '10.0.0.1'}]), {}),
 ]
 
 
@@ -284,7 +285,10 @@ def test_handler_interleaving_returns_generic_403_without_writes(store, monkeypa
     h = handler(store, monkeypatch, route, interleave)
     method = getattr(h, '_api_agent_' + route)
     method('a') if route == 'commands' else method()
-    assert h.response == (403, {'error': 'forbidden'})
+    if route == 'mcp':
+        assert h.response == (503, {'error': 'MCP report ingestion disabled: assignment cannot be verified'})
+    else:
+        assert h.response == (403, {'error': 'forbidden'})
     assert snapshot(store) == before[0]
 
 

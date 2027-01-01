@@ -207,7 +207,8 @@ def test_empty_dedicated_root_initializes_canonical_schema_and_one_cache_entry(b
     assert not (backend.ROOT / 'data').exists()
     startup_store = backend._get_store()
     assert startup_store is backend._get_store('tenant-42')
-    assert startup_store is backend._get_store('default')
+    with pytest.raises(ValueError, match='does not match configured tenant'):
+        backend._get_store('default')
     assert set(backend._store_cache) == {'tenant-42'}
     assert startup_store._path == backend.ROOT / 'data/agents.db'
     assert not (backend.ROOT / 'data/customers').exists()
@@ -257,19 +258,27 @@ def test_health_rejects_existing_but_uninitialized_or_wrong_store(backend):
 
 
 @pytest.mark.parametrize('legacy_dedicated', [False, True])
-def test_unconfigured_store_preserves_monolithic_and_legacy_paths(backend, monkeypatch, legacy_dedicated):
+def test_unconfigured_store_preserves_paths_without_sharing_legacy(backend, monkeypatch, legacy_dedicated):
     monkeypatch.delenv('SENTINEL_CUSTOMER_ID')
     dedicated = backend.ROOT / 'data/agents.db'
     if legacy_dedicated:
         dedicated.parent.mkdir()
         dedicated.touch()
-    default = backend._get_store()
-    tenant = backend._get_store('tenant-42')
-    assert default._path == (dedicated if legacy_dedicated else
-                             backend.ROOT / 'data/customers/default/agents.db')
-    assert tenant._path == (dedicated if legacy_dedicated else
-                            backend.ROOT / 'data/customers/tenant-42/agents.db')
-    assert health(backend)[0] == 200
+        # Unbound legacy database: no customer may claim it, not even no-arg startup.
+        with pytest.raises(RuntimeError, match='lacks dedicated customer binding'):
+            backend._get_store()
+        for customer in ('tenant-42', 'other', 'default'):
+            with pytest.raises(RuntimeError, match='lacks dedicated customer binding'):
+                backend._get_store(customer)
+        assert health(backend)[0] == 503
+    else:
+        # Fresh unbound install: default store path is available; readiness stays
+        # up because first-run /setup is the intended entry point.
+        default = backend._get_store()
+        assert default._path == backend.ROOT / 'data/customers/default/agents.db'
+        tenant = backend._get_store('tenant-42')
+        assert tenant._path == backend.ROOT / 'data/customers/tenant-42/agents.db'
+        assert health(backend)[0] == 200
 
 
 def test_startup_initializes_store_before_monitors_and_listener(backend, monkeypatch):

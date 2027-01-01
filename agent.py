@@ -2694,22 +2694,7 @@ def main() -> None:
                 except Exception as e:
                     log.error('Active network asset discovery error: %s', e)
             elif cmd == 'discover_mcp':
-                try:
-                    from discovery import discover_mcp_servers, expand_subnets, _local_subnet_hosts
-                    extra = cfg.get('extra_subnets', '').strip()
-                    if extra:
-                        seen_h: set[str] = set()
-                        merged_h: list[str] = []
-                        for h in _local_subnet_hosts() + expand_subnets(extra):
-                            if h not in seen_h:
-                                seen_h.add(h)
-                                merged_h.append(h)
-                        found_mcp = discover_mcp_servers(hosts=merged_h)
-                    else:
-                        found_mcp = discover_mcp_servers()
-                    report_mcp(found_mcp, cfg, device_id, hostname)
-                except Exception as e:
-                    log.error('MCP discovery error: %s', e)
+                log.warning('MCP discovery command ignored: discovery is disabled')
             elif cmd == 'update_self':
                 log.info('Remote update triggered by server')
                 self_update(cfg)

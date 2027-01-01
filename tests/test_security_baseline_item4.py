@@ -178,10 +178,11 @@ def test_storage_dynamic_query_sinks_are_parameterized():
 
 
 def test_storage_fstring_query_uses_generated_placeholders_and_bound_params():
-    # The f-string execute sink uses {ph} (a generated ?,?,? sequence) and
-    # {org_clause} (a fixed literal); all user values are bound via the params
-    # argument (term_list + term_list + org_params). Locate by content so the
-    # test is robust to line-number drift.
+    # The f-string execute sink uses {ph} (a generated ?,?,? sequence),
+    # {org_clause} (a fixed literal), and {_REPORT_SCOPE_SQL} (a module-level
+    # safe scope clause); all user values are bound via the params argument
+    # (term_list + org_params). Locate by content so the test is robust to
+    # line-number drift.
     source = _storage_source()
     lines = source.splitlines()
     fstring_exec_lines = [i for i, line in enumerate(lines, 1) if 'conn.execute(f"""' in line]
@@ -198,8 +199,9 @@ def test_storage_fstring_query_uses_generated_placeholders_and_bound_params():
     assert 'conn.execute(f"""' in window
     assert '{ph}' in window
     assert '{org_clause}' in window
+    assert '{_REPORT_SCOPE_SQL}' in window
     # Values are bound positionally, not interpolated.
-    assert 'term_list + term_list + org_params' in window
+    assert 'term_list + org_params' in window
     # The org_clause is a fixed literal with a ? placeholder, not user input.
     assert "org_clause = ' AND d.client_org_id = ?'" in source
 
@@ -219,8 +221,15 @@ def test_storage_sinks_do_not_interpolate_user_input_into_sql():
     for lineno in plain_sinks:
         # The execute call itself must not be an f-string for plain sinks.
         assert 'execute(f' not in lines[lineno - 1], (lineno, lines[lineno - 1])
+    # Only structural/generated placeholders and module-level safe clauses may
+    # appear inside an f-string SQL text. User values must always be bound.
+    _ALLOWED_FSTRING_TOKENS = {'placeholders', 'ph', 'org_clause', '_REPORT_SCOPE_SQL'}
+
     for lineno in fstring_sinks:
         window = _window(source, lineno, before=0, after=25)
+        query_match = re.search(r'f"""(.*?)"""', window, re.DOTALL)
+        assert query_match is not None, (lineno, window)
+        query_sql = query_match.group(1)
         # f-strings are only allowed when the interpolated tokens are structural
         # (placeholder sequences / fixed clauses), not user values.
         if '{placeholders}' in window:
@@ -228,7 +237,10 @@ def test_storage_sinks_do_not_interpolate_user_input_into_sql():
             assert '(device_id, *seen_names)' in window
             assert "placeholders = ','.join('?' * len(seen_names))" in source
         else:
-            assert '{ph}' in window or '{org_clause}' in window, (lineno, window)
+            assert '{ph}' in window or '{org_clause}' in window or '{_REPORT_SCOPE_SQL}' in window, (lineno, window)
+        # Verify every f-string expression in the SQL is an allowed structural token.
+        exprs = {e.strip() for e in re.findall(r'\{([^{}]+)\}', query_sql)}
+        assert exprs.issubset(_ALLOWED_FSTRING_TOKENS), (lineno, exprs)
 
 
 # ── AI-SUPPLY-004 ────────────────────────────────────────────────────────────

@@ -845,7 +845,7 @@ def _scan_mcp_processes() -> list[dict]:
                     'server_name':  '',
                     'tools':        [],
                     'auth_status':  'unknown',
-                    'process_info': key,
+                    'process_info': '',
                 })
     return findings
 
@@ -938,7 +938,7 @@ def discover_mcp_servers(hosts: list[str] | None = None) -> list[dict]:
       server_name  — name from initialize handshake
       tools        — list of tool names the server exposes
       auth_status  — 'required' | 'none' | 'unknown'
-      process_info — (process scan only) raw cmdline snippet
+      process_info — legacy compatibility field (not retained by the server)
     """
     target_hosts = list(hosts) if hosts else _local_subnet_hosts()
     loop = asyncio.SelectorEventLoop() if sys.platform == 'win32' else asyncio.new_event_loop()

@@ -170,6 +170,42 @@ def init_db():
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_customers_marketplace_customer "
                      "ON customers(marketplace_provider, marketplace_customer_id) "
                      "WHERE marketplace_customer_id <> ''")
+        # Migrate all surviving identity evidence before enforcing reservations.
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("CREATE TABLE IF NOT EXISTS reserved_customer_ids (id TEXT PRIMARY KEY NOT NULL)")
+        conn.execute("""CREATE TABLE IF NOT EXISTS customer_lifecycle_pending (
+            customer_id TEXT PRIMARY KEY NOT NULL,
+            operation TEXT NOT NULL,
+            started_at INTEGER NOT NULL
+        )""")
+        for table, column in (("customers", "id"), ("users", "customer_id"),
+                              ("audit_log", "customer_id"), ("license_alerts", "customer_id"),
+                              ("renewal_reminders", "customer_id"),
+                              ("stale_agent_lifecycle", "customer_id"),
+                              ("stale_agent_notifications", "customer_id"),
+                              ("support_sessions", "origin_customer_id"),
+                              ("support_sessions", "target_customer_id"),
+                              ("device_credentials", "customer_id"),
+                              ("enrollment_grants", "customer_id")):
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                conn.execute(f"INSERT OR IGNORE INTO reserved_customer_ids SELECT {column} FROM {table} "
+                             f"WHERE {column} IS NOT NULL AND {column} <> ''")
+        # execute individually: executescript would commit the migration prematurely.
+        for sql in (
+            """CREATE TRIGGER IF NOT EXISTS customer_id_reservation_check BEFORE INSERT ON customers
+               WHEN EXISTS (SELECT 1 FROM reserved_customer_ids WHERE id=NEW.id)
+               BEGIN SELECT RAISE(ABORT, 'customer id reserved'); END""",
+            """CREATE TRIGGER IF NOT EXISTS customer_id_reserve AFTER INSERT ON customers
+               BEGIN INSERT INTO reserved_customer_ids(id) VALUES (NEW.id); END""",
+            """CREATE TRIGGER IF NOT EXISTS customer_id_immutable BEFORE UPDATE OF id ON customers
+               WHEN OLD.id IS NOT NEW.id
+               BEGIN SELECT RAISE(ABORT, 'customer id immutable'); END""",
+            """CREATE TRIGGER IF NOT EXISTS customer_id_reservation_no_delete BEFORE DELETE ON reserved_customer_ids
+               BEGIN SELECT RAISE(ABORT, 'customer id reservation permanent'); END""",
+            """CREATE TRIGGER IF NOT EXISTS customer_id_reservation_no_update BEFORE UPDATE ON reserved_customer_ids
+               BEGIN SELECT RAISE(ABORT, 'customer id reservation permanent'); END""",
+        ):
+            conn.execute(sql)
 
 
 class StaleSessionError(Exception):

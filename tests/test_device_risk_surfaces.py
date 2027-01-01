@@ -106,11 +106,14 @@ def test_customer_store_is_selected_by_authenticated_session(dashboard, monkeypa
         return stores[customer_id]
 
     monkeypatch.setattr(server, '_get_store', get_store)
-    for role, customer_id in [('admin', dashboard.customer['id']), ('other', other['id'])]:
-        data = register(dashboard, '?client_org=scope', role)
-        assert [e['check_id'] for e in data['entries']] == [customer_id]
-        assert data['device_summaries'][0]['findings'][0]['check_id'] == customer_id
-        assert selected[-1] == customer_id
+    # Bound process: the configured tenant's admin session reaches its own store.
+    data = register(dashboard, '?client_org=scope', 'admin')
+    customer_id = dashboard.customer['id']
+    assert [e['check_id'] for e in data['entries']] == [customer_id]
+    assert data['device_summaries'][0]['findings'][0]['check_id'] == customer_id
+    assert selected[-1] == customer_id
+    # A session for a different customer is rejected rather than routed to another store.
+    assert dashboard.request('GET', '/api/fleet/risk-register?client_org=scope', role='other').status == 403
 
 
 def test_empty_fleet_and_device_without_report_are_explicit(dashboard):

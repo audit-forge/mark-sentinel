@@ -90,6 +90,14 @@ def init_device_auth_schema():
             conn.execute("ALTER TABLE device_credentials ADD COLUMN cleanup_hold INTEGER NOT NULL DEFAULT 0")
         if "hold_reason" not in columns:
             conn.execute("ALTER TABLE device_credentials ADD COLUMN hold_reason TEXT NOT NULL DEFAULT ''")
+        conn.execute("""CREATE TRIGGER IF NOT EXISTS retire_customer_device_authority
+            BEFORE DELETE ON customers BEGIN
+                UPDATE device_credentials SET token_hash=NULL, active=0,
+                    revoked_at=CAST(strftime('%s','now') AS INTEGER), generation=generation+1
+                    WHERE customer_id=OLD.id AND (active<>0 OR token_hash IS NOT NULL);
+                UPDATE enrollment_grants SET revoked_at=CAST(strftime('%s','now') AS INTEGER)
+                    WHERE customer_id=OLD.id AND revoked_at IS NULL;
+            END""")
 
 
 class EnrollmentRequest(BaseModel):

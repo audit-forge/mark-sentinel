@@ -150,8 +150,12 @@ def test_unassigned_null_coalescing_and_invalid_scope_fail_closed(handler, monke
 def test_fleet_all_queues_only_scoped_customer_devices(handler, store, method):
     handler.user['client_org_id'] = 'org-a'
     getattr(handler, method)()
-    assert handler.response[0] == 200
-    assert store.pending_command_count('a') == 1
+    if method == '_api_fleet_mcp_discover_all':
+        assert handler.response[0] == 503 and 'disabled' in handler.response[1]['error']
+        assert store.pending_command_count('a') == 0
+    else:
+        assert handler.response[0] == 200
+        assert store.pending_command_count('a') == 1
     assert store.pending_command_count('b') == store.pending_command_count('unassigned') == 0
 
 

@@ -16,6 +16,7 @@ import time
 import os
 import re
 import tempfile
+from datetime import date
 from contextlib import closing, nullcontext
 from pathlib import Path
 
@@ -28,6 +29,11 @@ from connectors.device_risk_summary import (
 
 _DB_NAME_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,128}\.(db|sqlite3?)")
 MCP_REGISTRY_FRESHNESS_SECONDS = 24 * 60 * 60
+_UNSET = object()
+_REPORT_SCOPE_SQL = """r.scope_bound = 1
+    AND r.client_org_id IS d.client_org_id
+    AND typeof(r.risk_scope_generation) = 'integer'
+    AND r.risk_scope_generation = d.risk_scope_generation"""
 
 
 class AccessEventPrivacyError(RuntimeError):
@@ -561,6 +567,7 @@ class AgentStore:
                     agent_version TEXT NOT NULL DEFAULT '',
                     owner TEXT NOT NULL DEFAULT '',
                     purpose TEXT NOT NULL DEFAULT '',
+                    next_review_due_date TEXT,
                     endpoint_location_json TEXT NOT NULL DEFAULT '{}',
                     mcp_servers_json TEXT NOT NULL DEFAULT '[]',
                     credential_metadata_json TEXT NOT NULL DEFAULT '{}',
@@ -687,8 +694,9 @@ class AgentStore:
                         observation_revision=observation_revision+1
                     WHERE device_id=OLD.device_id;
                     DELETE FROM mcp_servers WHERE reporter_device_id=OLD.device_id;
+                    DELETE FROM commands WHERE device_id=OLD.device_id
+                        AND command='discover_mcp' AND claimed_at IS NULL;
                 END;
-
                 CREATE TABLE IF NOT EXISTS etmf_documents (
                     id              INTEGER PRIMARY KEY AUTOINCREMENT,
                     study_id        TEXT NOT NULL,
@@ -792,6 +800,7 @@ class AgentStore:
 
             """)
             # Migrations
+            conn.execute("BEGIN IMMEDIATE")
             ai_cols = {r[1] for r in conn.execute("PRAGMA table_info(endpoint_ai_inventory)")}
             if 'risk_provenance_json' not in ai_cols:
                 conn.execute("ALTER TABLE endpoint_ai_inventory ADD COLUMN risk_provenance_json TEXT")
@@ -807,7 +816,10 @@ class AgentStore:
             mcp_cols = {r[1] for r in conn.execute("PRAGMA table_info(mcp_servers)")}
             if 'server_version' not in mcp_cols:
                 conn.execute("ALTER TABLE mcp_servers ADD COLUMN server_version TEXT NOT NULL DEFAULT ''")
+            conn.execute("UPDATE mcp_servers SET process_info='' WHERE process_info IS NOT ''")
             registry_cols = {r[1] for r in conn.execute("PRAGMA table_info(agent_identity_registry)")}
+            if 'next_review_due_date' not in registry_cols:
+                conn.execute("ALTER TABLE agent_identity_registry ADD COLUMN next_review_due_date TEXT")
             if 'is_current' not in registry_cols:
                 conn.execute("ALTER TABLE agent_identity_registry ADD COLUMN is_current INTEGER NOT NULL DEFAULT 1")
             if 'observation_revision' not in registry_cols:
@@ -865,6 +877,23 @@ class AgentStore:
                         (synthetic_seq, row['id']))
                 conn.execute('UPDATE audit_event_seq SET next_value=?',
                              (len(backfill) + 1,))
+
+            conn.execute("""CREATE TRIGGER IF NOT EXISTS clear_agent_registry_review_date_on_org_change
+                BEFORE UPDATE OF client_org_id ON devices
+                WHEN COALESCE(OLD.client_org_id, '') != COALESCE(NEW.client_org_id, '')
+                BEGIN
+                    INSERT INTO agent_identity_registry_audit
+                        (registry_id, field_name, old_value, new_value, changed_by, changed_at, event_seq)
+                    SELECT id, 'next_review_due_date', next_review_due_date, '', 'system:device-reassignment',
+                           CAST(strftime('%s','now') AS INTEGER),
+                           (SELECT next_value FROM audit_event_seq) + ROW_NUMBER() OVER (ORDER BY id) - 1
+                    FROM agent_identity_registry WHERE device_id=OLD.device_id AND next_review_due_date IS NOT NULL;
+                    UPDATE audit_event_seq SET next_value = next_value + (
+                        SELECT COUNT(*) FROM agent_identity_registry
+                        WHERE device_id=OLD.device_id AND next_review_due_date IS NOT NULL);
+                    UPDATE agent_identity_registry SET next_review_due_date=NULL
+                    WHERE device_id=OLD.device_id AND next_review_due_date IS NOT NULL;
+                END""")
 
             cols = {r[1] for r in conn.execute("PRAGMA table_info(devices)")}
             if 'ip_address' not in cols:
@@ -1120,11 +1149,15 @@ class AgentStore:
                     r.received_at AS report_time
                 FROM devices d
                 LEFT JOIN reports r
-                    ON r.device_id = d.device_id
-                    AND r.received_at = (
-                        SELECT MAX(received_at) FROM reports
+                    ON r.id = (
+                        SELECT id FROM reports
                         WHERE device_id = d.device_id
+                        ORDER BY received_at DESC, id DESC LIMIT 1
                     )
+                    AND r.scope_bound = 1
+                    AND r.client_org_id IS d.client_org_id
+                    AND typeof(r.risk_scope_generation) = 'integer'
+                    AND r.risk_scope_generation = d.risk_scope_generation
             """
             params: tuple = ()
             if client_org_id == '':
@@ -1243,15 +1276,16 @@ class AgentStore:
                     r.report_json
                 FROM devices d
                 JOIN reports r
-                    ON r.device_id = d.device_id
-                    AND r.received_at = (
-                        SELECT MAX(r2.received_at) FROM reports r2
+                    ON r.id = (
+                        SELECT r2.id FROM reports r2
                         WHERE r2.device_id = d.device_id
                         AND LOWER(r2.profile) IN ({ph})
+                        ORDER BY r2.received_at DESC, r2.id DESC LIMIT 1
                     )
-                WHERE LOWER(r.profile) IN ({ph}){org_clause}
+                    AND {_REPORT_SCOPE_SQL}
+                WHERE 1=1{org_clause}
                 ORDER BY d.last_seen DESC
-            """, term_list + term_list + org_params).fetchall()
+            """, term_list + org_params).fetchall()
         result = []
         for row in rows:
             d = dict(row)
@@ -1267,14 +1301,16 @@ class AgentStore:
             pruned = cur.rowcount
         return pruned
 
-    def get_latest_report(self, device_id: str) -> dict | None:
-        """Return the most recent full report JSON for a device."""
+    def get_latest_report(self, device_id: str, client_org_id: str | None = None) -> dict | None:
+        """Return the latest report only if it belongs to the current device scope."""
         with self._lock, self._conn() as conn:
-            row = conn.execute("""
-                SELECT report_json FROM reports
-                WHERE device_id = ?
-                ORDER BY received_at DESC LIMIT 1
-            """, (device_id,)).fetchone()
+            row = conn.execute(f"""
+                SELECT r.report_json FROM devices d JOIN reports r ON r.id=(
+                    SELECT id FROM reports WHERE device_id=d.device_id
+                    ORDER BY received_at DESC, id DESC LIMIT 1)
+                WHERE d.device_id=? AND {_REPORT_SCOPE_SQL}
+                    AND (? IS NULL OR COALESCE(d.client_org_id, '')=?)
+            """, (device_id, client_org_id, client_org_id)).fetchone()
         return json.loads(row['report_json']) if row else None
 
     def get_risk_register(self, client_org_id=None) -> list[dict]:
@@ -1402,30 +1438,30 @@ class AgentStore:
             ).fetchone()
         return dict(row) if row else None
 
-    def get_previous_report(self, device_id: str) -> dict | None:
+    def get_previous_report(self, device_id: str, client_org_id: str | None = None) -> dict | None:
         """Return the second-most-recent report for a device (used for new-finding detection)."""
         with self._lock, self._conn() as conn:
-            row = conn.execute("""
-                SELECT report_json FROM reports
-                WHERE device_id = ?
-                ORDER BY received_at DESC
-                LIMIT 1 OFFSET 1
-            """, (device_id,)).fetchone()
+            row = conn.execute(f"""
+                SELECT r.report_json FROM devices d JOIN reports r ON r.id=(
+                    SELECT id FROM reports WHERE device_id=d.device_id
+                    ORDER BY received_at DESC, id DESC LIMIT 1 OFFSET 1)
+                WHERE d.device_id=? AND {_REPORT_SCOPE_SQL}
+                    AND (? IS NULL OR COALESCE(d.client_org_id, '')=?)
+            """, (device_id, client_org_id, client_org_id)).fetchone()
         return json.loads(row['report_json']) if row else None
 
-    def get_all_latest_reports(self) -> list[dict]:
+    def get_all_latest_reports(self, client_org_id: str | None = None) -> list[dict]:
         """Return the latest report for every known device."""
         with self._lock, self._conn() as conn:
-            rows = conn.execute("""
+            rows = conn.execute(f"""
                 SELECT r.device_id, d.hostname, r.report_json
-                FROM reports r
-                JOIN devices d ON d.device_id = r.device_id
-                WHERE r.received_at = (
-                    SELECT MAX(received_at) FROM reports r2
-                    WHERE r2.device_id = r.device_id
-                )
-                ORDER BY r.received_at DESC
-            """).fetchall()
+                FROM devices d JOIN reports r ON r.id=(
+                    SELECT id FROM reports WHERE device_id=d.device_id
+                    ORDER BY received_at DESC, id DESC LIMIT 1)
+                WHERE {_REPORT_SCOPE_SQL}
+                    AND (? IS NULL OR COALESCE(d.client_org_id, '')=?)
+                ORDER BY r.received_at DESC, r.id DESC
+            """, (client_org_id, client_org_id)).fetchall()
         result = []
         for row in rows:
             rep = json.loads(row['report_json'])
@@ -1434,7 +1470,7 @@ class AgentStore:
             result.append(rep)
         return result
 
-    def get_active_critical_high_findings(self) -> list[dict]:
+    def get_active_critical_high_findings(self, client_org_id: str | None = None) -> list[dict]:
         """Return CRITICAL/HIGH FAILs from the latest report per device, excluding
         overridden findings (false_positive, accepted, or resolved).
 
@@ -1446,17 +1482,16 @@ class AgentStore:
             overrides = {
                 row['check_id']: dict(row)
                 for row in conn.execute("SELECT * FROM risk_overrides").fetchall()
-            }
-            rows = conn.execute("""
+            } if client_org_id is None else {}
+            rows = conn.execute(f"""
                 SELECT r.device_id, d.hostname, r.received_at, r.report_json
-                FROM reports r
-                JOIN devices d ON d.device_id = r.device_id
-                WHERE r.received_at = (
-                    SELECT MAX(received_at) FROM reports r2
-                    WHERE r2.device_id = r.device_id
-                )
-                ORDER BY r.received_at DESC
-            """).fetchall()
+                FROM devices d JOIN reports r ON r.id=(
+                    SELECT id FROM reports WHERE device_id=d.device_id
+                    ORDER BY received_at DESC, id DESC LIMIT 1)
+                WHERE {_REPORT_SCOPE_SQL}
+                    AND (? IS NULL OR COALESCE(d.client_org_id, '')=?)
+                ORDER BY r.received_at DESC, r.id DESC
+            """, (client_org_id, client_org_id)).fetchall()
             # Auto-clear stale 'resolved' overrides: if the finding still
             # appears as FAIL in the latest scan, the resolution was premature.
             stale_to_clear: list[str] = []
@@ -1579,6 +1614,8 @@ class AgentStore:
 
     def enqueue_command(self, device_id: str, command: str = 'scan_now') -> int:
         """Queue a command for a device. Returns the new command id."""
+        if command == 'discover_mcp':
+            raise ValueError('MCP discovery is disabled')
         now = int(time.time())
         with self._lock, self._conn() as conn:
             cur = conn.execute(
@@ -1587,15 +1624,15 @@ class AgentStore:
             )
             return cur.lastrowid
 
-    def claim_command(self, device_id: str, *, trusted_scope=None) -> str | None:
-        """Return and mark-claimed the oldest pending command for a device, or None."""
+    def claim_command(self, device_id: str, *, trusted_scope=None, allow_mcp_discovery=True) -> str | None:
+        """Claim the oldest permitted command; MCP remains disabled regardless of the legacy option."""
         now = int(time.time())
         with self._lock, self._conn() as conn:
             conn.execute('BEGIN IMMEDIATE')
             self._assert_agent_scope(conn, device_id, trusted_scope)
             row = conn.execute(
                 """SELECT id, command FROM commands
-                   WHERE device_id = ? AND claimed_at IS NULL
+                   WHERE device_id = ? AND claimed_at IS NULL AND command != 'discover_mcp'
                    ORDER BY created_at ASC LIMIT 1""",
                 (device_id,),
             ).fetchone()
@@ -2346,15 +2383,20 @@ class AgentStore:
     def update_agent_identity_registry(self, registry_id: int, *, owner: str, purpose: str,
                                        approval_status: str, changed_by: str,
                                        client_org_id: str | None = None,
-                                       expected_revision: int | None = None) -> bool:
+                                       expected_revision: int | None = None,
+                                       next_review_due_date=_UNSET) -> bool:
         if approval_status not in ('unapproved', 'under_review', 'approved'):
             raise ValueError('invalid approval status')
         if len(owner) > 256 or len(purpose) > 1024 or not changed_by:
             raise ValueError('invalid registry update')
+        if next_review_due_date is not _UNSET and next_review_due_date is not None:
+            if not isinstance(next_review_due_date, str) or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', next_review_due_date):
+                raise ValueError('invalid review date')
+            date.fromisoformat(next_review_due_date)
         with self._lock, self._conn() as conn:
             conn.execute('BEGIN IMMEDIATE')
             now = int(time.time())
-            query = '''SELECT r.owner, r.purpose, r.approval_status
+            query = '''SELECT r.owner, r.purpose, r.approval_status, r.next_review_due_date
                        FROM agent_identity_registry r JOIN devices d ON d.device_id=r.device_id
                         AND COALESCE(d.client_org_id, '')=r.client_org_id WHERE r.id=? AND r.is_current=1
                         AND (r.identity_key NOT LIKE 'mcp-server:%' OR r.last_seen BETWEEN ? AND ?)'''
@@ -2368,15 +2410,18 @@ class AgentStore:
             previous = conn.execute(query, params).fetchone()
             if not previous:
                 return False
+            if next_review_due_date is _UNSET:
+                next_review_due_date = previous['next_review_due_date']
             conn.execute('''UPDATE agent_identity_registry SET owner=?, purpose=?, approval_status=?,
-                         updated_at=?, observation_revision=observation_revision+1 WHERE id=?''',
-                         (owner, purpose, approval_status, now, registry_id))
-            for field, value in (('owner', owner), ('purpose', purpose), ('approval_status', approval_status)):
+                         next_review_due_date=?, updated_at=?, observation_revision=observation_revision+1 WHERE id=?''',
+                         (owner, purpose, approval_status, next_review_due_date, now, registry_id))
+            for field, value in (('owner', owner), ('purpose', purpose), ('approval_status', approval_status),
+                                 ('next_review_due_date', next_review_due_date)):
                 if previous[field] != value:
                     conn.execute('''INSERT INTO agent_identity_registry_audit
                         (registry_id, field_name, old_value, new_value, changed_by, changed_at, event_seq)
                         VALUES (?, ?, ?, ?, ?, ?, ?)''',
-                                 (registry_id, field, previous[field], value, changed_by, now,
+                                 (registry_id, field, previous[field] or '', value or '', changed_by, now,
                                   self._allocate_audit_seq(conn)))
             return True
 
@@ -3696,7 +3741,7 @@ class AgentStore:
                     last_seen    = excluded.last_seen,
                     dismissed    = 0
             """, (reporter_device_id, reporter_hostname, host, port, server_name, server_version,
-                  json.dumps(tools), auth_status, source, process_info, now, now))
+                  json.dumps(tools), auth_status, source, '', now, now))
             device = conn.execute('SELECT client_org_id, platform FROM devices WHERE device_id=?',
                                   (reporter_device_id,)).fetchone()
             # Process-only observations all use localhost:0 and cannot identify
@@ -3756,16 +3801,17 @@ class AgentStore:
                     result.get('process_info', '').strip(), result.get('server_version', '').strip(),
                     _batch_conn=conn)
 
-    def list_mcp_servers(self) -> list[dict]:
+    def list_mcp_servers(self, *, client_org_id=None) -> list[dict]:
         with self._lock, self._conn() as conn:
+            scope = "" if client_org_id is None else " AND EXISTS (SELECT 1 FROM devices d WHERE d.device_id=mcp_servers.reporter_device_id AND COALESCE(d.client_org_id, '')=?)"
             rows = conn.execute("""
                 SELECT id, reporter_device_id, reporter_hostname, host, port,
-                       server_name, server_version, tools_json, auth_status, source, process_info,
+                       server_name, server_version, tools_json, auth_status, source, '' AS process_info,
                        first_seen, last_seen
                 FROM mcp_servers
-                WHERE dismissed = 0
+                WHERE dismissed = 0 AND source != 'process'""" + scope + """
                 ORDER BY auth_status ASC, last_seen DESC
-            """).fetchall()
+            """, () if client_org_id is None else (client_org_id,)).fetchall()
         result = []
         for row in rows:
             d = dict(row)
@@ -3773,17 +3819,24 @@ class AgentStore:
             result.append(d)
         return result
 
-    def dismiss_mcp_server(self, mcp_id: int) -> bool:
+    def dismiss_mcp_server(self, mcp_id: int, *, client_org_id=None) -> bool:
         with self._lock, self._conn() as conn:
+            scope = "" if client_org_id is None else " AND EXISTS (SELECT 1 FROM devices d WHERE d.device_id=mcp_servers.reporter_device_id AND COALESCE(d.client_org_id, '')=?)"
             cur = conn.execute(
-                "UPDATE mcp_servers SET dismissed = 1 WHERE id = ?", (mcp_id,)
+                "UPDATE mcp_servers SET dismissed = 1 WHERE id = ?" + scope,
+                (mcp_id,) if client_org_id is None else (mcp_id, client_org_id)
             )
             return cur.rowcount > 0
 
-    def dismiss_all_mcp_servers(self) -> int:
+    def dismiss_all_mcp_servers(self, *, client_org_id=None) -> int:
         with self._lock, self._conn() as conn:
-            cur = conn.execute("UPDATE mcp_servers SET dismissed = 1 WHERE dismissed = 0")
+            scope = "" if client_org_id is None else " AND EXISTS (SELECT 1 FROM devices d WHERE d.device_id=mcp_servers.reporter_device_id AND COALESCE(d.client_org_id, '')=?)"
+            cur = conn.execute("UPDATE mcp_servers SET dismissed = 1 WHERE dismissed = 0" + scope,
+                               () if client_org_id is None else (client_org_id,))
             return cur.rowcount
+
+    def enqueue_mcp_discovery(self, *, client_org_id=None) -> list[str]:
+        raise ValueError('MCP discovery is disabled')
 
     def mcp_server_count(self) -> int:
         with self._lock, self._conn() as conn:
@@ -3791,14 +3844,16 @@ class AgentStore:
                 "SELECT COUNT(*) FROM mcp_servers WHERE dismissed = 0"
             ).fetchone()[0]
 
-    def get_device_timeseries(self, device_id: str) -> list[dict]:
+    def get_device_timeseries(self, device_id: str, client_org_id: str | None = None) -> list[dict]:
         """Return ordered list of {t, fail, warn, pass} scan history points for a device."""
         with self._lock, self._conn() as conn:
-            rows = conn.execute(
-                "SELECT received_at, fail_count, warn_count, pass_count FROM reports "
-                "WHERE device_id = ? ORDER BY received_at ASC",
-                (device_id,),
-            ).fetchall()
+            rows = conn.execute(f"""
+                SELECT r.received_at, r.fail_count, r.warn_count, r.pass_count
+                FROM devices d JOIN reports r ON r.device_id=d.device_id
+                WHERE d.device_id=? AND {_REPORT_SCOPE_SQL}
+                    AND (? IS NULL OR COALESCE(d.client_org_id, '')=?)
+                ORDER BY r.received_at ASC, r.id ASC
+            """, (device_id, client_org_id, client_org_id)).fetchall()
         return [
             {'t': int(r['received_at']), 'fail': int(r['fail_count']),
              'warn': int(r['warn_count']), 'pass': int(r['pass_count'])}

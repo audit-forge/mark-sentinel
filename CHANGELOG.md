@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.3.0 - 2027-01-01
+
+### Tenant Isolation and Agent Governance Hardening
+- Enforce a dedicated customer binding for every authenticated dashboard and agent request. An unbound legacy top-level `data/agents.db` now fails closed instead of being shared across customers.
+- Prevent customer-ID reuse in the central registry. Deleted customer IDs are reserved, and credential/grant revocation is performed in the deletion transaction.
+- Scope report-derived device metadata to the device's current organization and assignment generation, so a reassigned device does not expose the previous organization's summaries.
+- Disable MCP discovery and report ingestion until a safe assignment-bound command protocol is in place. Existing findings may be stale and previously delivered scans cannot be recalled.
+- Clarify MCP dashboard, report, and CSV labels so discovery/advertised tools are not presented as runtime tool calls, probe-limited auth results are not presented as access proof, and empty findings do not imply comprehensive coverage.
+- Add an informational, viewer-local review-date status to the agent identity registry with explicit refresh behavior; preserve missing/invalid dates as unknown and do not treat status as enforcement.
+- Add a page-local "needs attention" filter for registry observations that are unassigned, unapproved, under review, stale, or have a due/overdue review date.
+- Make PyPI and DockerHub workflows build-only so artifacts are not published automatically on `main` pushes.
+
 ## 1.2.0 - 2027-01-01
 
 ### PDF Retirement and Pillow Removal (CVE-2026-137940)

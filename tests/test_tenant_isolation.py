@@ -205,9 +205,16 @@ def store(tmp_path):
     return st
 
 
+# Synthetic tenant binding for the isolated test store. Explicit binding
+# prevents the dashboard auth boundary from returning 503 due to an unbound
+# store, while keeping the customer-scoping checks in place.
+SYNTHETIC_CUSTOMER_ID = "acme"
+
+
 @pytest.fixture
 def wired(srv, store, monkeypatch):
     monkeypatch.setenv("SENTINEL_TRUSTED_PROXY_TOKEN", "test-proxy-token")
+    monkeypatch.setenv("SENTINEL_CUSTOMER_ID", SYNTHETIC_CUSTOMER_ID)
     monkeypatch.setattr(srv, "_registry", _FakeRegistry())
     monkeypatch.setattr(srv, "_get_store", lambda customer_id="default": store)
     return srv

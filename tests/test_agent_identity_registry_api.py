@@ -158,6 +158,37 @@ def test_real_http_registry_isolation_and_origin_gate(dashboard):  # noqa: F811
     assert dashboard.store.list_agent_identity_registry(org_b)[0]['owner'] == ''
 
 
+def test_real_http_review_date(dashboard):  # noqa: F811
+    org = dashboard.registry.create_client_org(dashboard.customer['id'], 'A')['id']
+    dashboard.store.upsert_report('a', 'a', {}, client_org_id=org)
+    dashboard.store.upsert_endpoint_ai_inventory('a', 'a', [{'tool_name': 'Tool', 'risk_score': 0}], record_snapshot=True)
+    row = dashboard.store.list_agent_identity_registry(org)[0]
+    path = f"/api/fleet/agent-registry/{row['id']}?client_org={org}"
+    body = {'owner': '', 'purpose': '', 'approval_status': 'unapproved',
+            'observation_revision': row['observation_revision'], 'next_review_due_date': '2027-02-29'}
+    headers = {'Origin': dashboard.origin}
+    assert dashboard.request('POST', path, body, headers).status == 400
+    body['next_review_due_date'] = '2028-02-29'
+    response = dashboard.request('POST', path, body, headers)
+    assert response.status == 200
+    assert json.loads(response.body) == {'ok': True, 'review_date_updated': True}
+    assert dashboard.request('POST', path, body, headers).status == 409
+    row = json.loads(dashboard.request('GET', '/api/fleet/agent-registry?client_org=' + org).body)['items'][0]
+    assert row['next_review_due_date'] == '2028-02-29'
+    body['observation_revision'] = row['observation_revision']
+    del body['next_review_due_date']
+    response = dashboard.request('POST', path, body, headers)
+    assert response.status == 200
+    assert json.loads(response.body) == {'ok': True}
+    row = dashboard.store.list_agent_identity_registry(org)[0]
+    assert row['next_review_due_date'] == '2028-02-29'
+    body.update(observation_revision=row['observation_revision'], next_review_due_date=None)
+    response = dashboard.request('POST', path, body, headers)
+    assert response.status == 200
+    assert json.loads(response.body) == {'ok': True, 'review_date_updated': True}
+    assert dashboard.store.list_agent_identity_registry(org)[0]['next_review_due_date'] is None
+
+
 def test_registry_rejects_ambiguous_legacy_top_level_store(tmp_path, monkeypatch):
     monkeypatch.setattr(server, 'ROOT', tmp_path)
     monkeypatch.delenv('SENTINEL_CUSTOMER_ID', raising=False)

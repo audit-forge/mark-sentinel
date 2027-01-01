@@ -22,13 +22,14 @@ def admin(monkeypatch, tmp_path):
     monkeypatch.setenv("SECRET_KEY", "admin-session-test-key-not-for-production")
     monkeypatch.setenv("DB_PATH", str(tmp_path / "admin.db"))
     modules = {}
-    for name in ("db", "auth", "mailer", "monitor", "aws_marketplace", "browser_security", "app"):
+    for name in ("db", "auth", "mailer", "monitor", "aws_marketplace", "browser_security", "device_auth", "app"):
         spec = importlib.util.spec_from_file_location(name, REPO / "admin" / f"{name}.py")
         module = importlib.util.module_from_spec(spec)
         monkeypatch.setitem(sys.modules, name, module)
         spec.loader.exec_module(module)
         modules[name] = module
     app = modules["app"]
+    monkeypatch.setattr(app, "_CUSTOMER_DATA_ROOT", str(tmp_path))
     monkeypatch.setattr(app, "PUBLIC_ADMIN_URL", ADMIN)
     monkeypatch.setattr(app, "PUBLIC_DASHBOARD_URL", "https://arckon.riskraven.ai")
     app.templates = Jinja2Templates(directory=str(REPO / "admin" / "templates"))

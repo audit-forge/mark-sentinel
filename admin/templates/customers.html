@@ -18,6 +18,12 @@
 <div class="error">Selected parent MSP is not a valid reseller account.</div>
 {% elif request.query_params.get('error') == 'hasresold' %}
 <div class="error">Can't unmark as reseller MSP -- this account still has resold customers linked to it.</div>
+{% elif request.query_params.get('error') == 'exists' %}
+<div class="error">Customer ID is already in use or permanently reserved.</div>
+{% elif request.query_params.get('error') == 'identity_unavailable' %}
+<div class="error">Customer identity cannot be verified safely. Operator reconciliation is required.</div>
+{% elif request.query_params.get('error') == 'lifecycle_pending' %}
+<div class="error">A lifecycle operation is pending or its outcome is unknown. Operator reconciliation is required.</div>
 {% endif %}
 
 {% if parent_filter %}
