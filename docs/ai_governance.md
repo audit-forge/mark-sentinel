@@ -9,7 +9,7 @@ remediate or alter any system configuration.
 ### Human Review Requirements
 
 - All CRITICAL and HIGH findings require human review before remediation action is taken.
-- Scan reports are delivered to human operators via the dashboard or PDF export.
+- Scan reports are available to human operators via the dashboard.
 - No automated enforcement actions are performed — Arckon only reads and reports.
 - Alert notifications (email, Slack, webhook) inform humans; humans decide next steps.
 

@@ -5,6 +5,9 @@
 
 ## Last updated: 2026-06-03
 
+This is a historical snapshot, not a current status or roadmap. PDF report
+generation has since been retired.
+
 ## Current state
 Phase 4 (SMB polish + packaging) in progress. Core scan engine is complete.
 31 checks across 7 categories. All deployed on GCP.

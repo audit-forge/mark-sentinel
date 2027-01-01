@@ -50,6 +50,7 @@ import logging
 import os
 import platform
 import re
+import signal
 import socket
 import ssl
 import subprocess
@@ -337,6 +338,72 @@ def _ensure_device_credential(config: dict) -> bool:
 
 # ── Local scan ─────────────────────────────────────────────────────────────────
 
+_SCANNER_TERMINATE_GRACE = 5
+_SCANNER_KILL_GRACE = 2
+
+
+def _run_scanner(cmd, *, timeout, capture_output=True, **kwargs):
+    # POSIX only: own the wrapper/payload group, allowing wrapper cleanup on TERM.
+    # Windows retains subprocess.run behavior; this is not a Windows tree fix.
+    if os.name != 'posix':
+        return subprocess.run(cmd, timeout=timeout, capture_output=capture_output, **kwargs)
+    if capture_output:
+        kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(cmd, start_new_session=True, **kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    except BaseException:
+        # Once spawned, every failure (including decoding and interruption) owns
+        # cleanup. Cleanup failures must never replace the original exception.
+        cleanup_failed = False
+
+        def cleanup_step(operation, *args, **kw):
+            nonlocal cleanup_failed
+            try:
+                operation(*args, **kw)
+                return True
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                return False
+            except BaseException:
+                cleanup_failed = True
+                return False
+
+        try:
+            deadline = time.monotonic() + _SCANNER_TERMINATE_GRACE
+            cleanup_step(os.killpg, proc.pid, signal.SIGTERM)
+            cleanup_step(proc.communicate, timeout=max(0, deadline - time.monotonic()))
+            # Pipes/leader may exit before a TERM-resistant descendant. Give the
+            # whole group its grace even when communicate returned or failed.
+            while True:
+                cleanup_step(proc.poll)  # Reap even if an escaped child holds pipes.
+                try:
+                    os.killpg(proc.pid, 0)
+                except ProcessLookupError:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.05, remaining))
+        except BaseException:
+            cleanup_failed = True
+        finally:
+            cleanup_step(os.killpg, proc.pid, signal.SIGKILL)
+            # Escaped descendants can hold pipes. Bound drain/reap independently
+            # of EOF or decoding errors; never remove onefile directories here.
+            cleanup_step(proc.communicate, timeout=_SCANNER_KILL_GRACE)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    cleanup_step(stream.close)
+            reaped = cleanup_step(proc.wait, timeout=_SCANNER_KILL_GRACE)
+        if cleanup_failed or not reaped:
+            try:
+                log.warning('Scanner cleanup encountered an error or exceeded its reap deadline')
+            except BaseException:
+                pass
+        raise
+
+
 def run_scan(target: str, profile: str) -> dict | None:
     """
     Run a config-mode Sentinel scan and return the parsed JSON report.
@@ -380,7 +447,7 @@ def run_scan(target: str, profile: str) -> dict | None:
     log.info('Scan: %s', ' '.join(cmd))
 
     try:
-        proc = subprocess.run(
+        proc = _run_scanner(
             cmd, capture_output=True, text=True, encoding='utf-8',
             timeout=300, cwd=str(ROOT),
         )
@@ -423,31 +490,31 @@ def report_mcp(results: list, config: dict, device_id: str, hostname: str) -> bo
     if not server:
         return True
     token = config['device_token']
-    payload = json.dumps({
-        'device_id': device_id,
-        'hostname':  hostname,
-        'results':   results,
-    }).encode()
-    headers: dict[str, str] = {
-        'Content-Type':   'application/json',
-        'Content-Length': str(len(payload)),
-        'User-Agent':     f'sentinel-agent/{VERSION}',
-    }
+    headers: dict[str, str] = {'Content-Type': 'application/json',
+                               'User-Agent': f'sentinel-agent/{VERSION}'}
     if token:
         headers['Authorization'] = f'Bearer {token}'
     url = f'{server}/api/agent/mcp'
-    try:
-        req = _urlreq.Request(url, data=payload, headers=headers, method='POST')
-        with _urlopen(req, timeout=30) as resp:
-            if 200 <= resp.status < 300:
-                log.info('MCP report accepted (%d servers)', len(results))
-                return True
-            log.warning('MCP report: server returned HTTP %s', resp.status)
-    except _urlerr.URLError as e:
-        log.warning('MCP report connection error: %s', e.reason)
-    except Exception as e:
-        log.warning('MCP report error: %s', e)
-    return False
+    batches = [results[i:i + 10] for i in range(0, len(results), 10)] or [[]]
+    for batch in batches:
+        payload = json.dumps({'device_id': device_id, 'hostname': hostname, 'results': batch}).encode()
+        if len(payload) > 1024 * 1024:
+            log.warning('MCP report batch exceeds server limit')
+            return False
+        try:
+            req = _urlreq.Request(url, data=payload, headers=headers, method='POST')
+            with _urlopen(req, timeout=30) as resp:
+                if not 200 <= resp.status < 300:
+                    log.warning('MCP report: server returned HTTP %s', resp.status)
+                    return False
+        except _urlerr.URLError as e:
+            log.warning('MCP report connection error: %s', e.reason)
+            return False
+        except Exception as e:
+            log.warning('MCP report error: %s', e)
+            return False
+    log.info('MCP report accepted (%d servers)', len(results))
+    return True
 
 
 def report_discovery(results: list, config: dict, device_id: str, hostname: str) -> bool:
@@ -1350,7 +1417,7 @@ def run_k8s_scan(context_name: str) -> dict | None:
         return None
     log.info('K8s scan: %s (context: %s)', ' '.join(cmd[:5]), context_name)
     try:
-        proc = subprocess.run(
+        proc = _run_scanner(
             cmd, capture_output=True, text=True, encoding='utf-8',
             timeout=120, cwd=str(ROOT), env=_k8s_env(),
         )
@@ -1468,7 +1535,7 @@ def run_docker_security_scan() -> dict | None:
                 if sock.exists():
                     env['DOCKER_HOST'] = f'unix://{sock}'
                     break
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8',
+        proc = _run_scanner(cmd, capture_output=True, text=True, encoding='utf-8',
                               timeout=120, cwd=str(ROOT), env=env)
     except subprocess.TimeoutExpired:
         log.error('Docker scan timed out')

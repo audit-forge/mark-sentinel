@@ -1,4 +1,5 @@
 from pathlib import Path
+import pytest
 
 from aibom_generator import generate_aibom_csv, generate_aibom_pdf
 
@@ -30,21 +31,14 @@ def test_aibom_csv_includes_components_and_excel_bom():
     assert 'Keith-Laptop' in text
 
 
-def test_aibom_pdf_is_a_pdf_and_includes_org_name():
-    data = generate_aibom_pdf(_devices(), 'MF Dynamics')
-
-    assert data.startswith(b'%PDF')
-    assert b'MF Dynamics' in data
-    assert b'Summary:' in data
-    assert b'claude-opus-4-7' in data
-    assert b'Why it needs review' in data
+def test_aibom_pdf_is_unsupported():
+    with pytest.raises(NotImplementedError, match='PDF export is unsupported'):
+        generate_aibom_pdf(_devices(), 'MF Dynamics')
 
 
 def test_aibom_export_routes_and_controls_are_available():
     server = (Path(__file__).resolve().parents[1] / 'server.py').read_text()
 
     assert "'/api/fleet/aibom.csv':" in server
-    assert "'/api/fleet/aibom.pdf':" in server
-    assert "openAibomReport('pdf')" in server
     assert "openAibomReport('csv')" in server
     assert "window.location.href = '/api/fleet/aibom." not in server

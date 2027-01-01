@@ -231,160 +231,12 @@ def _write_exclusive(path: str | Path, content: bytes) -> None:
         os.close(directory)
 
 
-# ---------------------------------------------------------------------------
-# PDF rendering (draft summary)
-# ---------------------------------------------------------------------------
-
-def _safe_text(s) -> str:
-    if s is None:
-        return ""
-    t = str(s)
-    t = t.replace("\u2014", "-").replace("\u2013", "-").replace("\u2019", "'")
-    t = t.replace("\u201c", '"').replace("\u201d", '"').replace("\u00a7", "S ")
-    try:
-        t.encode("latin-1")
-        return t
-    except UnicodeEncodeError:
-        return t.encode("latin-1", errors="replace").decode("latin-1")
-
-
-def _section_overview_line(section: dict) -> str:
-    status = section.get("overall_status", "NOT_ASSESSED")
-    c = section.get("counts", {})
-    return (f"Status: {status}  |  total={c.get('total', 0)}  "
-            f"PASS={c.get('PASS', 0)}  WARN={c.get('WARN', 0)}  "
-            f"FAIL={c.get('FAIL', 0)}  SKIP={c.get('SKIP', 0)}")
-
-
 def render_bundle_pdf(bundle: HipaaEvidenceBundle) -> bytes:
-    """Render a draft summary PDF (requires fpdf2)."""
-    try:
-        from fpdf import FPDF
-    except ImportError as e:
-        raise RuntimeError(
-            "PDF rendering requires fpdf2 (add 'fpdf2' to your environment). "
-            "Use bundle_to_json / write_bundle_json for the structured JSON artifact."
-        ) from e
-
-    pdf = FPDF()
-    pdf.set_auto_page_break(auto=True, margin=15)
-
-    def _header_footer():
-        pdf.set_y(-15)
-        pdf.set_font("Helvetica", size=8)
-        pdf.cell(0, 5,
-                 _safe_text("HIPAA Draft Summary | UNVERIFIED | RiskRaven Arckon"),
-                 align="L")
-        pdf.cell(0, 5, _safe_text(f"Page {pdf.page_no()}"), align="R")
-
-    # Cover page
-    pdf.add_page()
-    pdf.set_font("Helvetica", "B", 16)
-    pdf.cell(0, 10, _safe_text("HIPAA Evidence Bundle"), ln=1)
-    pdf.set_font("Helvetica", size=10)
-    pdf.cell(0, 7, _safe_text("DRAFT / UNVERIFIED - not certification"), ln=1)
-    pdf.set_font("Helvetica", size=9)
-    pdf.multi_cell(0, 5, _safe_text(bundle.limitations))
-    pdf.ln(4)
-    meta = [
-        ("Schema version", bundle.schema_version),
-        ("Generated at", bundle.generated_at),
-        ("Target", bundle.target),
-        ("Profile", bundle.profile_name),
-        ("Report ID", bundle.report_id or "(unsigned)"),
-        ("Signature status", bundle.signature_status),
-        ("Signature (HMAC-SHA256)", bundle.signature_hex or "(unsigned)"),
-        ("Signing key fingerprint", bundle.signing_key_fingerprint or "(unsigned)"),
-    ]
-    for label, value in meta:
-        pdf.set_font("Helvetica", "B", 10)
-        pdf.cell(60, 6, _safe_text(label + ":"))
-        pdf.set_font("Helvetica", size=10)
-        pdf.cell(0, 6, _safe_text(str(value)), ln=1)
-    pdf.ln(4)
-    pdf.set_font("Helvetica", "B", 12)
-    pdf.cell(0, 7, _safe_text("Executive Summary"), ln=1)
-    pdf.set_font("Helvetica", size=10)
-    s = bundle.summary
-    pdf.cell(0, 6, _safe_text(f"Overall status: {s.get('overall_status', 'NOT_ASSESSED')}"), ln=1)
-    c = s.get("counts", {})
-    pdf.cell(0, 6, _safe_text(
-        f"Total checks: {c.get('total', 0)}  PASS={c.get('PASS', 0)}  "
-        f"WARN={c.get('WARN', 0)}  FAIL={c.get('FAIL', 0)}  SKIP={c.get('SKIP', 0)}"
-    ), ln=1)
-    _header_footer()
-
-    # Section pages
-    sections = [
-        ("1. Risk Analysis Draft Observations", bundle.security_risk_analysis),
-        ("2. Security Rule Scanner Observations", bundle.security_rule_assessment),
-        ("3. Encryption Scanner Observations", bundle.ephi_encryption),
-        ("4. BAA Scanner Observations", bundle.baa_inventory),
-        ("5. Breach Response Scanner Observations", bundle.breach_response),
-        ("6. De-Identification Scanner Observations", bundle.deidentification),
-    ]
-    for heading, section in sections:
-        pdf.add_page()
-        pdf.set_font("Helvetica", "B", 13)
-        pdf.cell(0, 8, _safe_text(heading), ln=1)
-        pdf.set_font("Helvetica", size=10)
-        pdf.cell(0, 6, _safe_text(_section_overview_line(section)), ln=1)
-        pdf.ln(2)
-        # Table header
-        pdf.set_font("Helvetica", "B", 9)
-        pdf.cell(30, 6, "Check ID", border=1)
-        pdf.cell(70, 6, "Title", border=1)
-        pdf.cell(20, 6, "Status", border=1)
-        pdf.cell(25, 6, "Severity", border=1)
-        pdf.cell(0, 6, "Framework refs", border=1, ln=1)
-        pdf.set_font("Helvetica", size=9)
-        for ctl in section.get("controls", []):
-            fws = ", ".join(f"{k}/{v}" for k, v in ctl.get("frameworks", {}).items())
-            x = pdf.get_x()
-            y = pdf.get_y()
-            pdf.cell(30, 6, _safe_text(ctl.get("check_id", "")), border=1)
-            title = _safe_text(ctl.get("title", ""))
-            pdf.multi_cell(70, 6, title, border=1)
-            row_h = pdf.get_y() - y
-            pdf.set_xy(x + 100, y)
-            pdf.cell(20, row_h, _safe_text(ctl.get("status", "")), border=1)
-            pdf.cell(25, row_h, _safe_text(ctl.get("severity", "")), border=1)
-            pdf.cell(0, row_h, _safe_text(fws[:80]), border=1, ln=1)
-        _header_footer()
-
-    # HITRUST cross-walk page
-    pdf.add_page()
-    pdf.set_font("Helvetica", "B", 13)
-    pdf.cell(0, 8, _safe_text("7. HITRUST Reference Mapping (not certification)"), ln=1)
-    pdf.set_font("Helvetica", size=10)
-    hx = bundle.hitrust_crosswalk
-    for label in ("controls_map_entries", "assessed_checks", "covered_checks",
-                  "coverage_ratio"):
-        pdf.cell(0, 6, _safe_text(f"{label}: {hx.get(label)}"), ln=1)
-    uncovered = hx.get("uncovered_relevant_checks", [])
-    if uncovered:
-        pdf.cell(0, 6, _safe_text(
-            f"uncovered_relevant_checks ({len(uncovered)}): "
-            f"{', '.join(uncovered[:20])}"
-        ), ln=1)
-    pdf.ln(2)
-    pdf.set_font("Helvetica", "B", 11)
-    pdf.cell(0, 7, _safe_text("Coverage by HITRUST CSF domain"), ln=1)
-    pdf.set_font("Helvetica", size=9)
-    for domain in sorted(hx.get("by_domain", {}).keys()):
-        ids = hx["by_domain"][domain]
-        pdf.cell(0, 6, _safe_text(f"Domain {domain}: {len(ids)} check(s)"), ln=1)
-        pdf.multi_cell(0, 5, _safe_text("  " + ", ".join(ids)), border=0)
-    _header_footer()
-
-    out = pdf.output()
-    if isinstance(out, str):
-        out = out.encode("latin-1")
-    return bytes(out)
+    raise NotImplementedError("PDF export is unsupported; use JSON")
 
 
 def write_bundle_pdf(path: str | Path, bundle: HipaaEvidenceBundle) -> None:
-    _write_exclusive(path, render_bundle_pdf(bundle))
+    raise NotImplementedError("PDF export is unsupported; use JSON")
 
 
 def write_signed_bundle(
@@ -396,15 +248,12 @@ def write_signed_bundle(
     hitrust_controls_map: dict | None = None,
     signing_key: bytes | None = None,
 ) -> HipaaEvidenceBundle:
-    """Explicit shared-secret export; missing key and writer errors propagate.
-
-    JSON and PDF are individually exclusive, not a multi-file transaction.
-    """
+    """Write a signed JSON export; PDF requests are rejected before writing."""
+    if pdf_path is not None:
+        raise NotImplementedError("PDF export is unsupported; use JSON")
     bundle = generate_bundle(
         results, target=target, profile_name=profile_name,
         hitrust_controls_map=hitrust_controls_map, sign=True, signing_key=signing_key,
     )
     write_bundle_json(json_path, bundle, pretty=True)
-    if pdf_path:
-        write_bundle_pdf(pdf_path, bundle)
     return bundle

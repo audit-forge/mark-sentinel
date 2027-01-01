@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.2.0 - 2027-01-01
+
+### PDF Retirement and Pillow Removal (CVE-2026-137940)
+- Remove all server-side and CLI PDF generation, eliminating the `fpdf2` dependency and its transitive `Pillow` dependency. The dependency audit now passes without any vulnerability ignores.
+- CSV exports remain for fleet findings, EU AI Act, AI-BOM, network inventory, risk register, shadow AI, and AI inventory. Added device and MCP CSV exports. Evidence ZIP manifest is now independent of PDF generation.
+- Spreadsheet formula injection protection applied to all CSV exports. Tiered CSV downloads match their report previews. Scheduled email reports attach organization-scoped CSV with coverage disclosure.
+- Evidence verification uses a bounded POST endpoint. Signed exports fail closed if the signing key is unavailable; CSV remains available independently.
+- Registry audit events now record endpoint-tool retirement and reactivation transitions transactionally.
+- 1.1.2 was tagged but superseded by this release, which takes the simpler and safer route of removing PDF rather than shipping a custom Pillow build.
+
+## 1.1.0 - 2026-12-31
+
+### Agent Identity Registry
+- Add a customer- and organization-scoped registry and dashboard for reported endpoint AI tools and MCP server observations, with operator-managed ownership, purpose, and approval.
+- Keep reported identities and categories distinct from verified identity; stale MCP observations require review, and approval does not establish security or compliance.
+- Record approval and ownership changes, preserve audit events after device removal, and support organization-scoped legal holds on the one-year post-deletion retention period.
+- Bound MCP ingestion and use transaction-scoped device credentials, observation revisions, and reassignment safeguards to protect registry updates.
+- Coverage depends on fresh agent reports. Historical inventory is not automatically backfilled; credential identity and risk tier remain unassessed where evidence is unavailable.
+
 ## 1.0.95 - 2026-12-09
 
 ### Coordinated Authentication Cutover

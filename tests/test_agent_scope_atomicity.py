@@ -3,6 +3,7 @@
 import io
 import json
 import sqlite3
+import time
 from http.client import HTTPMessage
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -27,6 +28,153 @@ def snapshot(store):
             "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
         return {name: [tuple(r) for r in conn.execute('SELECT * FROM "' + name + '"')]
                 for name in tables}
+
+
+def test_mcp_batch_failure_rolls_back_every_finding(store):
+    before = snapshot(store)
+    with store._conn() as conn:
+        conn.execute("""CREATE TRIGGER fail_second_mcp BEFORE INSERT ON mcp_servers
+                     WHEN NEW.host='second' BEGIN SELECT RAISE(ABORT, 'injected'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match='injected'):
+        store.upsert_mcp_batch('a', 'host', [{'host': 'first'}, {'host': 'second'}],
+                               trusted_scope=('org-a', 1))
+    assert snapshot(store) == before
+
+
+def test_mcp_evidence_does_not_survive_reassignment_or_deletion(store):
+    store.upsert_mcp_batch('a', 'host', [{'host': 'first', 'server_name': 'old',
+                                          'server_version': '1'}], trusted_scope=('org-a', 1))
+    store.set_device_client_org('a', 'org-b')
+    assert store.list_mcp_servers() == []
+    store.set_device_client_org('a', 'org-a')
+    assert store.list_agent_identity_registry('org-a') == []
+    store.upsert_mcp_batch('a', 'host', [{'host': 'first'}], trusted_scope=('org-a', 1))
+    assert store.list_mcp_servers()[0]['server_version'] == ''
+    store.delete_device('a')
+    assert store.list_mcp_servers() == []
+
+
+def test_mcp_change_invalidates_approval_and_processes_are_not_identities(store):
+    store.upsert_mcp_batch('a', 'host', [{'host': 'first', 'server_name': 'old',
+                                          'server_version': '1', 'tools': ['read']}],
+                           trusted_scope=('org-a', 1))
+    row = store.list_agent_identity_registry('org-a')[0]
+    assert store.update_agent_identity_registry(row['id'], owner='owner', purpose='test',
+        approval_status='approved', changed_by='admin', client_org_id='org-a')
+    store.upsert_mcp_batch('a', 'host', [{'host': 'first', 'server_name': 'new',
+                                          'server_version': '1', 'tools': ['read']}],
+                           trusted_scope=('org-a', 1))
+    assert store.list_agent_identity_registry('org-a')[0]['approval_status'] == 'under_review'
+    store.upsert_mcp_batch('a', 'host', [{'host': 'localhost', 'source': 'mcp_process'}],
+                           trusted_scope=('org-a', 1))
+    assert len(store.list_agent_identity_registry('org-a')) == 1
+
+
+def test_stale_mcp_observation_cannot_remain_approved(store, monkeypatch):
+    clock = [100000]
+    monkeypatch.setattr('storage.time.time', lambda: clock[0])
+    result = {'host': 'first', 'server_name': 'mcp', 'server_version': '1'}
+    store.upsert_mcp_batch('a', 'host', [result], trusted_scope=('org-a', 1))
+    row = store.list_agent_identity_registry('org-a')[0]
+    assert store.update_agent_identity_registry(row['id'], owner='owner', purpose='work',
+        approval_status='approved', changed_by='admin', client_org_id='org-a')
+    clock[0] += 86401
+    stale = store.list_agent_identity_registry('org-a')[0]
+    assert stale['observation_stale'] and stale['approval_status'] == 'under_review'
+    assert not store.update_agent_identity_registry(row['id'], owner='owner', purpose='work',
+        approval_status='approved', changed_by='admin', client_org_id='org-a')
+    store.upsert_mcp_batch('a', 'host', [result], trusted_scope=('org-a', 1))
+    fresh = store.list_agent_identity_registry('org-a')[0]
+    assert not fresh['observation_stale'] and fresh['approval_status'] == 'under_review'
+
+
+@pytest.mark.parametrize('change', ['auth', 'missing_version'])
+def test_mcp_security_posture_change_invalidates_approval(store, change):
+    original = {'host': 'first', 'server_name': 'mcp', 'server_version': '1', 'auth_status': 'required'}
+    store.upsert_mcp_batch('a', 'host', [original], trusted_scope=('org-a', 1))
+    row = store.list_agent_identity_registry('org-a')[0]
+    assert store.update_agent_identity_registry(row['id'], owner='owner', purpose='work',
+        approval_status='approved', changed_by='admin', client_org_id='org-a')
+    changed = dict(original, **({'auth_status': 'none'} if change == 'auth' else {'server_version': ''}))
+    store.upsert_mcp_batch('a', 'host', [changed], trusted_scope=('org-a', 1))
+    assert store.list_agent_identity_registry('org-a')[0]['approval_status'] == 'under_review'
+
+
+def test_background_mcp_expiry_is_durable_and_audited(store, monkeypatch):
+    monkeypatch.setattr('storage.time.time', lambda: 100000)
+    store.upsert_mcp_batch('a', 'host', [{'host': 'first'}], trusted_scope=('org-a', 1))
+    row = store.list_agent_identity_registry('org-a')[0]
+    assert store.update_agent_identity_registry(row['id'], owner='owner', purpose='work',
+        approval_status='approved', changed_by='admin', client_org_id='org-a')
+    assert store.expire_stale_mcp_approvals(now=100000 + 86401) == 1
+    assert store.expire_stale_mcp_approvals(now=100000 + 86402) == 0
+    with store._conn() as conn:
+        assert conn.execute('SELECT approval_status FROM agent_identity_registry WHERE id=?', (row['id'],)).fetchone()[0] == 'under_review'
+        assert conn.execute("SELECT COUNT(*) FROM agent_identity_registry_audit WHERE changed_by='system:mcp-expired'").fetchone()[0] == 1
+
+
+def test_device_deletion_archives_mcp_expiry_before_scheduler(store):
+    store.upsert_mcp_batch('a', 'host', [{'host': 'first', 'auth_status': 'required'}],
+                           trusted_scope=('org-a', 1))
+    row = store.list_agent_identity_registry('org-a')[0]
+    assert row['mcp_servers'][0]['auth_status'] == 'required'
+    assert store.update_agent_identity_registry(row['id'], owner='owner', purpose='work',
+        approval_status='approved', changed_by='admin', client_org_id='org-a')
+    with store._conn() as conn:
+        conn.execute('UPDATE agent_identity_registry SET last_seen=? WHERE id=?',
+                     (int(time.time()) - 86401, row['id']))
+    store.delete_device('a')
+    with store._conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM agent_identity_registry_audit_archive WHERE changed_by='system:mcp-expired'").fetchone()[0] == 1
+
+
+def test_registry_approval_rejects_observation_changed_during_review(store):
+    original = {'host': 'first', 'server_name': 'mcp', 'auth_status': 'required'}
+    store.upsert_mcp_batch('a', 'host', [original], trusted_scope=('org-a', 1))
+    reviewed = store.list_agent_identity_registry('org-a')[0]
+    store.upsert_mcp_batch('a', 'host', [dict(original, auth_status='none')], trusted_scope=('org-a', 1))
+    assert not store.update_agent_identity_registry(reviewed['id'], owner='owner', purpose='work',
+        approval_status='approved', changed_by='admin', client_org_id='org-a',
+        expected_revision=reviewed['observation_revision'])
+    assert store.list_agent_identity_registry('org-a')[0]['approval_status'] == 'unapproved'
+
+
+def test_mcp_freshness_is_evaluated_after_acquiring_write_lock(store, monkeypatch):
+    clock = [100000]
+    monkeypatch.setattr('storage.time.time', lambda: clock[0])
+    store.upsert_mcp_batch('a', 'host', [{'host': 'first'}], trusted_scope=('org-a', 1))
+    row = store.list_agent_identity_registry('org-a')[0]
+    lock = store._lock
+    class DelayedLock:
+        def __enter__(self):
+            lock.acquire()
+            clock[0] += 86401
+        def __exit__(self, *args):
+            lock.release()
+    monkeypatch.setattr(store, '_lock', DelayedLock())
+    assert not store.update_agent_identity_registry(row['id'], owner='owner', purpose='work',
+        approval_status='approved', changed_by='admin', client_org_id='org-a',
+        expected_revision=row['observation_revision'])
+
+
+def test_mcp_read_freshness_is_evaluated_after_acquiring_lock(store, monkeypatch):
+    clock = [100000]
+    monkeypatch.setattr('storage.time.time', lambda: clock[0])
+    store.upsert_mcp_batch('a', 'host', [{'host': 'first'}], trusted_scope=('org-a', 1))
+    row = store.list_agent_identity_registry('org-a')[0]
+    assert store.update_agent_identity_registry(row['id'], owner='owner', purpose='work',
+        approval_status='approved', changed_by='admin', client_org_id='org-a',
+        expected_revision=row['observation_revision'])
+    lock = store._lock
+    class DelayedLock:
+        def __enter__(self):
+            lock.acquire()
+            clock[0] += 86401
+        def __exit__(self, *args):
+            lock.release()
+    monkeypatch.setattr(store, '_lock', DelayedLock())
+    row = store.list_agent_identity_registry('org-a')[0]
+    assert row['observation_stale'] and row['approval_status'] == 'under_review'
 
 
 WRITES = [

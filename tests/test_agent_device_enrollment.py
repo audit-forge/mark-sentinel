@@ -760,6 +760,6 @@ def test_k8s_parser_accepts_current_and_legacy_check_lists(monkeypatch, tmp_path
     monkeypatch.setattr(agent, 'ROOT', tmp_path)
     monkeypatch.setattr(agent, '_k8s_env', lambda: {})
     process = Mock(return_value=SimpleNamespace(returncode=0, stdout=json.dumps(report), stderr=''))
-    monkeypatch.setattr(agent.subprocess, 'run', process)
+    monkeypatch.setattr(agent, '_run_scanner', process)
     assert agent.run_k8s_scan('synthetic-cluster') == report
     process.assert_called_once()

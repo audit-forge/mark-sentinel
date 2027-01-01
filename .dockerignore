@@ -17,6 +17,7 @@ master-key.*
 runtime.env
 outbound-private-origins.json
 siem_config.json
+output/sentinel_signing_key.txt
 *.db
 *.db-wal
 *.db-shm

@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from checks import FAIL, PASS
 from checks.deploy import _dockerignore_excludes, check_deploy_002
 from checks.supply_chain import check_supply_006
@@ -92,6 +94,14 @@ def test_dockerignore_directory_rule_excludes_nested_runtime_file():
 
 def test_dockerignore_directory_rule_does_not_exclude_same_named_file():
     assert not _dockerignore_excludes('secrets', 'secrets/\n')
+
+
+def test_root_dockerignore_excludes_report_signing_key_only():
+    dockerignore = (Path(__file__).resolve().parents[1] / '.dockerignore').read_text()
+
+    assert _dockerignore_excludes('output/sentinel_signing_key.txt', dockerignore)
+    assert not _dockerignore_excludes('output/pdf_report.py', dockerignore)
+    assert not _dockerignore_excludes('output/other_signing_key.txt', dockerignore)
 
 
 def test_docker_context_detection_covers_dot_slash_source():

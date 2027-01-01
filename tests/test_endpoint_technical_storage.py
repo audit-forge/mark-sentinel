@@ -260,9 +260,305 @@ def test_scope_is_derived_only_from_device_and_id_filter_cannot_widen_it(store):
     assert store.get_endpoint_technical_assessments(inventory_ids=[]) == {}
 
 
+def test_agent_registry_is_scoped_to_current_device_organization(store):
+    ingest(store, device='a', org='org-a')
+    ingest(store, device='b', org='org-b')
+    a_rows = store.list_agent_identity_registry('org-a')
+    b_rows = store.list_agent_identity_registry('org-b')
+    assert len(a_rows) == len(b_rows) == 1
+    assert a_rows[0]['device_id'] == 'a'
+    assert b_rows[0]['device_id'] == 'b'
+    assert not store.update_agent_identity_registry(
+        b_rows[0]['id'], owner='attacker', purpose='', approval_status='approved',
+        changed_by='attacker', client_org_id='org-a')
+    store.set_device_client_org('a', 'org-b')
+    assert store.list_agent_identity_registry('org-a') == []
+
+
+def test_registry_approval_does_not_survive_reassignment_or_device_deletion(store):
+    ingest(store, device='a', org='org-a')
+    row = store.list_agent_identity_registry('org-a')[0]
+    assert store.update_agent_identity_registry(row['id'], owner='owner', purpose='work',
+                                                approval_status='approved', changed_by='admin',
+                                                client_org_id='org-a')
+    store.set_device_client_org('a', 'org-b')
+    store.set_device_client_org('a', 'org-a')
+    assert store.list_agent_identity_registry('org-a') == []
+    ingest(store, device='a', org='org-a')
+    row = store.list_agent_identity_registry('org-a')[0]
+    assert (row['owner'], row['purpose'], row['approval_status']) == ('', '', 'unapproved')
+    store.delete_device('a')
+    store.upsert_report('a', 'host', {}, client_org_id='org-a')
+    assert store.list_agent_identity_registry('org-a') == []
+
+
+def test_reassignment_audits_only_current_identities_on_moved_device(store):
+    ingest(store, [entry(name='Current'), entry(name='Absent')], device='a', org='org-a')
+    ingest(store, [entry(name='Current')], device='a', org='org-a')
+    ingest(store, device='other', org='org-a')
+    with store._conn() as conn:
+        ids = {r['agent_name']: r['id'] for r in conn.execute('SELECT * FROM agent_identity_registry')}
+    store.set_device_client_org('a', 'org-b')
+    store.set_device_client_org('a', 'org-a')
+    ingest(store, [entry(name='Current')], device='a', org='org-a')
+    store.set_device_client_org('a', 'org-b')
+    with store._conn() as conn:
+        events = [tuple(row) for row in conn.execute('''SELECT registry_id, old_value, new_value, changed_by
+            FROM agent_identity_registry_audit WHERE field_name='is_current' ORDER BY id''')]
+    assert events == [(ids['Absent'], '1', '0', 'system:endpoint-change'),
+                      (ids['Current'], '1', '0', 'system:device-reassignment'),
+                      (ids['Current'], '0', '1', 'system:endpoint-change'),
+                      (ids['Current'], '1', '0', 'system:device-reassignment')]
+    assert store.list_agent_identity_registry('org-a')[0]['device_id'] == 'other'
+
+
+def test_registry_marks_tools_absent_on_empty_canonical_snapshot(store):
+    ingest(store, device='a', org='org-a')
+    assert len(store.list_agent_identity_registry('org-a')) == 1
+    ingest(store, [], device='a', org='org-a')
+    assert store.list_agent_identity_registry('org-a') == []
+
+
+def test_registry_retirement_audit_tracks_only_newly_absent_scoped_tools(store):
+    ingest(store, [entry(name='Keep'), entry(name='Remove'), entry(name='Later')])
+    ingest(store, [entry(name='Other device')], device='other', org='org-a')
+    ingest(store, [entry(name='Other org')], device='foreign', org='org-b')
+    with store._conn() as conn:
+        ids = {row['agent_name']: row['id'] for row in conn.execute('SELECT * FROM agent_identity_registry')}
+    # Legacy calls do not retire missing registry identities.
+    store.upsert_endpoint_ai_inventory('dev', 'dev', [entry(name='Keep')])
+    with store._conn() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM agent_identity_registry_audit').fetchone()[0] == 0
+    ingest(store, [entry(name='Keep'), entry(name='Later')])
+    ingest(store, [entry(name='Keep'), entry(name='Later')])
+    ingest(store, [])
+    ingest(store, [])
+    with store._conn() as conn:
+        events = [tuple(row) for row in conn.execute('''SELECT registry_id, field_name, old_value,
+            new_value, changed_by, changed_at FROM agent_identity_registry_audit ORDER BY id''')]
+        assert events == [(ids['Remove'], 'is_current', '1', '0', 'system:endpoint-change', 2000),
+                          *[(identity, 'is_current', '1', '0', 'system:endpoint-change', 2000)
+                            for identity in sorted([ids['Keep'], ids['Later']])]]
+        assert {row['agent_name'] for row in conn.execute(
+            'SELECT agent_name FROM agent_identity_registry WHERE is_current=1')} == {'Other device', 'Other org'}
+
+
+@pytest.mark.parametrize('fault', ['agent_identity_registry_audit', 'inventory_receipts'])
+def test_registry_retirement_and_audit_roll_back_on_failure(store, fault):
+    ingest(store, [entry(name='Keep'), entry(name='Remove')])
+    with store._conn() as conn:
+        before = {table: [tuple(row) for row in conn.execute(f'SELECT * FROM {table} ORDER BY id')]
+                  for table in ('agent_identity_registry', 'agent_identity_registry_audit')}
+        conn.execute(f"""CREATE TRIGGER fail_retirement BEFORE INSERT ON {fault}
+            BEGIN SELECT RAISE(ABORT, 'retirement failure'); END""")
+    snapshot_before = database_rows(store)
+    with pytest.raises(sqlite3.IntegrityError, match='retirement failure'):
+        store.upsert_endpoint_ai_inventory('dev', 'dev', [entry(name='Keep')], record_snapshot=True)
+    assert database_rows(store) == snapshot_before
+    with store._conn() as conn:
+        assert {table: [tuple(row) for row in conn.execute(f'SELECT * FROM {table} ORDER BY id')]
+                for table in before} == before
+
+
+@pytest.mark.parametrize('canonical', [False, True])
+def test_registry_retire_reappear_retire_audit(store, canonical):
+    ingest(store)
+    ingest(store, [])
+    store.upsert_endpoint_ai_inventory('dev', 'dev', [entry()], record_snapshot=canonical)
+    # Repeated legacy entries and retained canonical entries are not reactivations.
+    store.upsert_endpoint_ai_inventory('dev', 'dev', [entry(), *([] if canonical else [entry()])],
+                                       record_snapshot=canonical)
+    ingest(store, [])
+    events = store.list_agent_registry_audit('org-a')
+    assert [(e['old_value'], e['new_value']) for e in events] == [('1', '0'), ('0', '1'), ('1', '0')]
+    assert all(e['field_name'] == 'is_current' and e['changed_by'] == 'system:endpoint-change'
+               and e['changed_at'] == 2000 for e in events)
+
+
+@pytest.mark.parametrize('canonical', [False, True])
+@pytest.mark.parametrize('fault', ['audit', 'after_audit'])
+def test_registry_reactivation_rolls_back_on_failure(store, canonical, fault):
+    ingest(store)
+    ingest(store, [])
+    before = database_rows(store)
+    with store._conn() as conn:
+        registry_before = [tuple(row) for row in conn.execute('SELECT * FROM agent_identity_registry')]
+        audit_before = [tuple(row) for row in conn.execute('SELECT * FROM agent_identity_registry_audit')]
+        if fault == 'audit':
+            conn.execute("""CREATE TRIGGER fail_reactivation BEFORE INSERT ON agent_identity_registry_audit
+                WHEN NEW.field_name='is_current' AND NEW.new_value='1'
+                BEGIN SELECT RAISE(ABORT, 'reactivation failure'); END""")
+        else:
+            conn.execute("""CREATE TRIGGER fail_reactivation AFTER INSERT ON agent_identity_registry_audit
+                WHEN NEW.field_name='is_current' AND NEW.new_value='1'
+                BEGIN SELECT RAISE(ABORT, 'reactivation failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match='reactivation failure'):
+        store.upsert_endpoint_ai_inventory('dev', 'dev', [entry()], record_snapshot=canonical)
+    assert database_rows(store) == before
+    with store._conn() as conn:
+        assert [tuple(row) for row in conn.execute('SELECT * FROM agent_identity_registry')] == registry_before
+        assert [tuple(row) for row in conn.execute('SELECT * FROM agent_identity_registry_audit')] == audit_before
+
+
+def test_inventory_timestamp_is_taken_after_transaction_begins(store, monkeypatch):
+    ingest(store)
+    statements = []
+    original = store._conn
+
+    def traced():
+        conn = original()
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    def clock():
+        assert 'BEGIN IMMEDIATE' in statements
+        return 2001
+
+    monkeypatch.setattr(store, '_conn', traced)
+    monkeypatch.setattr('storage.time.time', clock)
+    store.upsert_endpoint_ai_inventory('dev', 'dev', [], record_snapshot=True)
+    with store._conn() as conn:
+        assert conn.execute('SELECT changed_at FROM agent_identity_registry_audit').fetchone()[0] == 2001
+        assert conn.execute('SELECT MAX(received_at) FROM endpoint_ai_snapshots').fetchone()[0] == 2001
+
+
+def test_registry_audit_same_second_order_and_pagination_across_sources(store):
+    ingest(store, device='archived')
+    ingest(store, [], device='archived')
+    ingest(store, device='archived')
+    store.delete_device('archived')
+    ingest(store, device='live')
+    ingest(store, [], device='live')
+    ingest(store, device='live')
+    assert store.set_agent_registry_audit_hold('org-a', True, 'admin')
+    assert store.set_agent_registry_audit_hold('org-a', False, 'admin')
+    events = store.list_agent_registry_audit('org-a')
+    assert [(e['device_id'], e['field_name'], e['new_value'], e['archived']) for e in events] == [
+        ('live', 'is_current', '1', 0), ('live', 'is_current', '0', 0),
+        ('archived', 'is_current', '1', 1), ('archived', 'is_current', '0', 1),
+        ('', 'legal_hold', 'released', 0), ('', 'legal_hold', 'enabled', 0)]
+    assert all(set(e) == {'client_org_id', 'device_id', 'identity_key', 'field_name', 'old_value',
+                          'new_value', 'changed_by', 'changed_at', 'archived'} for e in events)
+    assert [store.list_agent_registry_audit('org-a', limit=1, offset=i)[0]
+            for i in range(len(events))] == events
+    assert store.list_agent_registry_audit('org-b') == []
+
+
+def test_reported_category_cannot_spoof_mcp_record_kind(store):
+    tool = entry()
+    tool.update(tool_category='mcp_server', install_path='/private/tool', source='cli_tool')
+    ingest(store, [tool], device='a', org='org-a')
+    row = store.list_agent_identity_registry('org-a')[0]
+    assert row['record_kind'] == 'endpoint_tool'
+    assert row['endpoint_location']['install_path'] == '/private/tool'
+    assert row['endpoint_location']['source'] == 'cli_tool'
+
+
+@pytest.mark.parametrize('canonical', [False, True])
+def test_registry_requires_review_when_approved_tool_reappears(store, canonical):
+    ingest(store, device='a', org='org-a')
+    identity = store.list_agent_identity_registry('org-a')[0]
+    assert store.update_agent_identity_registry(identity['id'], owner='owner', purpose='work',
+        approval_status='approved', changed_by='admin', client_org_id='org-a')
+    ingest(store, [], device='a', org='org-a')
+    store.upsert_endpoint_ai_inventory('a', 'a', [entry()], record_snapshot=canonical)
+    assert store.list_agent_identity_registry('org-a')[0]['approval_status'] == 'under_review'
+    events = store.list_agent_registry_audit('org-a')
+    assert any(e['field_name'] == 'approval_status' and e['old_value'] == 'approved'
+               and e['new_value'] == 'under_review' and e['changed_by'] == 'system:endpoint-change'
+               for e in events)
+
+
+def test_registry_archive_preserves_source_event_order(store):
+    ingest(store)
+    ingest(store, [])
+    ingest(store)
+    ingest(store, [])
+    with store._conn() as conn:
+        before = [tuple(row) for row in conn.execute('''SELECT field_name, old_value, new_value, changed_by, changed_at
+            FROM agent_identity_registry_audit ORDER BY id''')]
+        conn.execute('PRAGMA reverse_unordered_selects=ON')
+        conn.execute('DELETE FROM agent_identity_registry')
+        after = [tuple(row) for row in conn.execute('''SELECT field_name, old_value, new_value, changed_by, changed_at
+            FROM agent_identity_registry_audit_archive ORDER BY id''')]
+    assert after == before
+
+
+def test_registry_audit_survives_deletion_and_expires_after_one_year(store):
+    ingest(store, device='a', org='org-a')
+    identity = store.list_agent_identity_registry('org-a')[0]
+    assert store.update_agent_identity_registry(identity['id'], owner='owner', purpose='work',
+        approval_status='approved', changed_by='admin', client_org_id='org-a')
+    store.delete_device('a')
+    with store._conn() as conn:
+        rows = conn.execute('SELECT * FROM agent_identity_registry_audit_archive').fetchall()
+        assert len(rows) == 3
+        assert all(row['client_org_id'] == 'org-a' and row['device_id'] == 'a' for row in rows)
+        archived_at = rows[0]['archived_at']
+        conn.execute('UPDATE agent_identity_registry_audit_archive SET legal_hold=1 WHERE id=?', (rows[0]['id'],))
+    assert store.prune_agent_registry_audit(now=archived_at + 365 * 86400) == 0
+    assert store.prune_agent_registry_audit(now=archived_at + 1 + 365 * 86400) == 2
+    with store._conn() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM agent_identity_registry_audit_archive').fetchone()[0] == 1
+
+
+def test_org_audit_hold_protects_events_archived_after_hold(store):
+    ingest(store, device='a', org='org-a')
+    identity = store.list_agent_identity_registry('org-a')[0]
+    assert store.update_agent_identity_registry(identity['id'], owner='owner', purpose='',
+        approval_status='approved', changed_by='admin', client_org_id='org-a')
+    assert store.set_agent_registry_audit_hold('org-a', True, 'admin')
+    store.delete_device('a')
+    with store._conn() as conn:
+        rows = conn.execute('SELECT * FROM agent_identity_registry_audit_archive').fetchall()
+        assert len(rows) == 2
+        archived_at = rows[0]['archived_at']
+    assert store.prune_agent_registry_audit(now=archived_at + 366 * 86400) == 0
+    assert len(store.list_agent_registry_audit('org-a')) == 3
+    assert store.list_agent_registry_audit('org-b') == []
+    assert store.set_agent_registry_audit_hold('org-a', False, 'admin')
+    assert store.prune_agent_registry_audit(now=archived_at + 366 * 86400) == 2
+    assert len(store.list_agent_registry_audit('org-a')) == 2
+
+
+def test_direct_device_deletion_archives_audit_even_with_foreign_keys_disabled(store):
+    ingest(store, device='a', org='org-a')
+    row = store.list_agent_identity_registry('org-a')[0]
+    assert store.update_agent_identity_registry(row['id'], owner='owner', purpose='',
+        approval_status='approved', changed_by='admin', client_org_id='org-a')
+    assert store.set_agent_registry_audit_hold('org-a', True, 'admin')
+    with sqlite3.connect(store._path) as conn:
+        assert conn.execute('PRAGMA foreign_keys').fetchone()[0] == 0
+        conn.execute('DELETE FROM devices WHERE device_id=?', ('a',))
+        assert conn.execute('SELECT COUNT(*) FROM agent_identity_registry_audit').fetchone()[0] == 0
+        assert conn.execute('SELECT COUNT(*) FROM agent_identity_registry_audit_archive').fetchone()[0] == 2
+    store.upsert_report('a', 'host', {}, client_org_id='org-a')
+    assert store.list_agent_identity_registry('org-a') == []
+    assert len(store.list_agent_registry_audit('org-a')) == 3
+
+
+def test_registry_schema_upgrades_intermediate_database_idempotently(store):
+    with store._conn() as conn:
+        conn.execute('DROP TRIGGER archive_agent_registry_audit_before_delete')
+        conn.execute('DROP TRIGGER reset_agent_registry_on_org_change')
+        conn.execute('DROP INDEX idx_agent_registry_archive_retention')
+        conn.execute('ALTER TABLE mcp_servers DROP COLUMN server_version')
+        conn.execute('ALTER TABLE agent_identity_registry DROP COLUMN is_current')
+        conn.execute('ALTER TABLE agent_identity_registry_audit_archive DROP COLUMN archived_at')
+        conn.execute('ALTER TABLE agent_identity_registry_audit_archive DROP COLUMN legal_hold')
+    upgraded = AgentStore(store._path)
+    upgraded = AgentStore(store._path)
+    with upgraded._conn() as conn:
+        assert 'server_version' in {row['name'] for row in conn.execute('PRAGMA table_info(mcp_servers)')}
+        assert 'is_current' in {row['name'] for row in conn.execute('PRAGMA table_info(agent_identity_registry)')}
+        archive_cols = {row['name'] for row in conn.execute('PRAGMA table_info(agent_identity_registry_audit_archive)')}
+        assert {'archived_at', 'legal_hold'} <= archive_cols
+
+
 def test_unknown_device_never_scores_before_or_after_first_report(store):
     store.upsert_endpoint_ai_inventory('unknown', 'host', [entry()], record_snapshot=True)
     with store._conn() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM agent_identity_registry').fetchone()[0] == 0
         assert conn.execute('SELECT COUNT(*) FROM endpoint_ai_technical_assessments').fetchone()[0] == 0
         assert conn.execute('SELECT COUNT(*) FROM endpoint_ai_snapshots').fetchone()[0] == 1
         assert conn.execute('SELECT COUNT(*) FROM inventory_receipts').fetchone()[0] == 1

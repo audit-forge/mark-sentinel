@@ -128,7 +128,8 @@ def test_effective_governance_exported_from_real_store(export, tmp_path):
     exported = {row[0]: row[2] for row in result[1:]}
     assert exported == {'Claude Code': 'restricted',
                         **{f'Tool {i}': 'tolerated' for i in range(600)}}
-    assert store.list_endpoint_ai_inventory('org-a')[0]['reported_governance_status'] == 'shadow'
+    original = next(item for item in store.list_endpoint_ai_inventory('org-a') if item['id'] == row['id'])
+    assert original['reported_governance_status'] == 'shadow'
 
 
 def test_session_scope_wins_over_query_in_real_csv_request(dashboard):

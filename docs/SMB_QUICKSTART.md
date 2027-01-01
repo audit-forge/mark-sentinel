@@ -12,8 +12,8 @@ Goal: get a small business to run a basic safety scan with one command and under
 3) Read the plain-English report
    - output/artifacts/hardened_run.txt (or .md) contains a human-friendly summary: what failed, why it matters, and suggested fixes.
 
-4) Share the PDF report with stakeholders
-   - Use the sample PDF generator (see docs/SAMPLE_PDF_REPORT.md)
+4) Share the report with stakeholders
+   - Share the plain-English output or download a CSV report from the fleet dashboard.
 
 5) Support
    - For help, open an issue on GitHub or email the maintainer.

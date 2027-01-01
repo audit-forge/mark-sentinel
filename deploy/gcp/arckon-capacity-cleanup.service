@@ -1,0 +1,27 @@
+[Unit]
+OnFailure=arckon-maintenance-notify@%n.service
+Description=Arckon orphan onefile scratch cleanup (24 hour minimum)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/opt/sentinel/venv/bin/python -I -B /opt/sentinel/scripts/host_capacity_maintenance.py cleanup --apply
+ExecStopPost=/opt/sentinel/venv/bin/python -I -B /opt/sentinel/scripts/host_capacity_maintenance.py recover-freeze
+TimeoutStartSec=5min
+TimeoutStopSec=60s
+NoNewPrivileges=true
+ProtectSystem=strict
+# One writable /opt bind keeps source/quarantine on one mount. Separate writable
+# scratch/state binds can cause EXDEV even with equal st_dev. Trusted fixed-path
+# root code is essential; this is deliberately wider than the deletion allowlist.
+ReadWritePaths=/opt /opt/arckon-deploy/poll.lock /opt/arckon-deploy/deploy.lock
+ReadOnlyPaths=/opt/sentinel /opt/sentinel-data -/opt/sentinel-secrets -/opt/licenses /opt/arckon-deploy
+ProtectHome=yes
+PrivateTmp=true
+Nice=10
+IOSchedulingClass=idle
+# Keep the host PID namespace and complete host /proc visible. No low MemoryMax:
+# full process maps must be inspected, and scan failures prohibit cleanup.

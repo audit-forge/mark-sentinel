@@ -8,9 +8,12 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
     rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./
+COPY scripts/assert_no_pdf_dependencies.py ./scripts/assert_no_pdf_dependencies.py
 RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
     python -c "from pathlib import Path; import re, subprocess, sys; requirements = Path('requirements.txt').read_text(); Path('requirements-compiler.txt').write_text('\n'.join(line for line in requirements.splitlines() if not re.match(r'^presidio[-_]analyzer(?:[=<>!~;\\s]|$)', line.strip(), re.I)) + '\n'); subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '-r', 'requirements-compiler.txt'], check=True)" && \
-    pip install --no-cache-dir "nuitka[onefile]" ordered-set zstandard
+    pip install --no-cache-dir "nuitka[onefile]" ordered-set zstandard && \
+    python scripts/assert_no_pdf_dependencies.py && \
+    python -m pip check
 
 # Copy source files while preserving Python package directories. A multi-source
 # COPY into ./ flattens directory contents and breaks Nuitka package discovery.
@@ -19,6 +22,7 @@ COPY checks/ ./checks/
 COPY profiles/ ./profiles/
 COPY output/ ./output/
 COPY connectors/ ./connectors/
+RUN python scripts/assert_no_pdf_dependencies.py
 
 # Compile scanner binary (audit.py)
 # Compiled endpoints use limited regex screening, disclosed by detector reports.
@@ -38,6 +42,7 @@ RUN python -m nuitka --onefile --assume-yes-for-downloads \
 # Copy remaining agent source files
 COPY agent.py discovery.py network_inventory.py shadow_ai_inventory.py ./
 COPY monitors/ ./monitors/
+RUN python scripts/assert_no_pdf_dependencies.py
 
 # Compile agent binary (agent.py + passive network inventory + connectors/)
 RUN python -m nuitka --onefile --assume-yes-for-downloads \

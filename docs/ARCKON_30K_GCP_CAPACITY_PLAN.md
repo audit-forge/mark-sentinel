@@ -81,7 +81,7 @@ Cloud Run dashboard and reporting API
 - Cloud SQL for PostgreSQL, high availability: tenant, device, policy, command,
   report-summary, and finding metadata. Use tenant IDs and database-enforced
   authorization controls.
-- Cloud Storage: raw reports, PDF/CSV exports, evidence packages, and lifecycle
+- Cloud Storage: raw reports, CSV exports, evidence packages, and lifecycle
   retention. Keep large artifacts out of PostgreSQL.
 - Pub/Sub: durable report, command, alert, retry, and scheduled-work queues.
 - Memorystore for Redis Standard Tier: distributed rate limits, short-lived

@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly approved Arckon orphan scratch cleanup
+
+[Timer]
+OnCalendar=Sun *-*-* 03:30:00 UTC
+Persistent=true
+Unit=arckon-capacity-cleanup.service
+
+[Install]
+WantedBy=timers.target

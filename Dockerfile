@@ -18,12 +18,16 @@ RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
 RUN groupadd -r sentinel && useradd -r -g sentinel -m -d /home/sentinel sentinel
 
 COPY requirements.txt ./
+COPY scripts/assert_no_pdf_dependencies.py ./scripts/assert_no_pdf_dependencies.py
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir --upgrade setuptools wheel && \
-    pip install --no-cache-dir -r requirements.txt
+    pip install --no-cache-dir -r requirements.txt && \
+    python scripts/assert_no_pdf_dependencies.py && \
+    python -m pip check
 
 # Copy all source (server.py and supporting server-side modules)
 COPY . .
+RUN python scripts/assert_no_pdf_dependencies.py
 
 # The dashboard is generated from a Python f-string, so source-only checks can
 # miss invalid JavaScript introduced during rendering. Fail the image build

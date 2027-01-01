@@ -28,7 +28,7 @@ def _ensure_packages():
     import subprocess as _sp
     import os as _os
     import time as _time
-    _needed = [('fpdf', 'fpdf2'), ('yaml', 'pyyaml')]
+    _needed = [('yaml', 'pyyaml')]
     installed_any = False
     for module, package in _needed:
         try:
@@ -67,6 +67,9 @@ import mimetypes
 import subprocess
 import threading
 import time
+import math
+
+_VERIFY_MAX_BODY = 1024 * 1024
 import webbrowser
 from collections import defaultdict
 from datetime import date, datetime, timezone
@@ -162,6 +165,21 @@ def _safe_filename_component(value: str, *, fallback: str = 'report',
     if len(cleaned) > max_len:
         cleaned = cleaned[:max_len].strip('._-') or fallback
     return cleaned
+
+
+def _csv_safe_cell(value):
+    """Neutralize spreadsheet formulas, including whitespace/control-prefixed cells."""
+    import unicodedata
+    if value is None:
+        return ''
+    if not isinstance(value, str):
+        value = json.dumps(value, ensure_ascii=False) if isinstance(value, (list, dict)) else str(value)
+    pos = 0
+    while pos < len(value) and (value[pos].isspace() or unicodedata.category(value[pos]) in ('Cc', 'Cf')):
+        pos += 1
+    if (pos and any(unicodedata.category(c) in ('Cc', 'Cf') for c in value[:pos])) or value[pos:pos + 1] in ('=', '+', '-', '@'):
+        return "'" + value
+    return value
 
 
 def _load_baseline_profile() -> str:
@@ -1065,8 +1083,7 @@ def _build_fleet_report_html(devices: list, tier: str, profile: str = '', profil
     if sev_filter:
         report_params['sev'] = sev_filter
     report_url = '/api/fleet/report?' + urlencode(report_params)
-    pdf_url = '/api/fleet/report?' + urlencode({**report_params, 'fmt': 'pdf'})
-    _pdf_fname_suffix  = ('_' + '_'.join(active_profiles)) if active_profiles else ''
+    csv_url = '/api/fleet/report?' + urlencode({**report_params, 'fmt': 'csv', 'csv_view': 'tiered'})
     _profile_label     = ', '.join(p.upper() for p in active_profiles) if active_profiles else ''
 
     btn_style = 'display:inline-block;padding:6px 14px;border-radius:6px;font-size:12px;font-weight:600;text-decoration:none;cursor:pointer;border:1px solid #30363d;background:#21262d;color:#c9d1d9'
@@ -1139,7 +1156,7 @@ function switchTier(t){{
   <span style="font-size:11px;color:#8b949e;white-space:nowrap;margin-left:6px">Profiles:</span>
   {_toolbar_cbs}
   <button onclick="applyProfiles()" style="{btn_style};color:#58a6ff;border-color:#1f6feb">Apply</button>
-  <a href="{esc(pdf_url)}" download="sentinel_fleet_{esc(tier)}{esc(_pdf_fname_suffix)}.pdf" style="{btn_style};color:#3fb950;border-color:#238636">&#8659; Download PDF</a>
+  <a href="{esc(csv_url)}" style="{btn_style};color:#3fb950;border-color:#238636">&#8659; Download {esc(tier)} CSV</a>
   <button onclick="window.print()" style="{btn_style}">&#128438; Print</button>
   {'<a href="' + esc(clear_url) + '" style="' + btn_style + ';color:#f85149;border-color:#30363d">&#10005; Clear filter</a>' if status_filter or sev_filter else ''}
   {_THEME_BTN}
@@ -1261,8 +1278,13 @@ function switchTier(t){{
         if status_filter:
             _target_st = {'fail': 'FAIL', 'warn': 'WARN', 'pass': 'PASS'}.get(status_filter, '')
             show = [r for r in results if r.get('status', '').upper() == _target_st]
+        elif sev_filter:
+            show = [r for r in results if r.get('status') != 'SKIP']
         else:
             show = [r for r in results if r.get('status') in ('FAIL', 'WARN')]
+        if sev_filter:
+            severities = {'ch': ('CRITICAL', 'HIGH'), 'med': ('MEDIUM',), 'li': ('LOW', 'INFO')}[sev_filter]
+            show = [r for r in show if r.get('severity') in severities]
         show.sort(key=lambda x: _SEV_ORDER_REPORT.index(x.get('severity', 'INFO')) if x.get('severity') in _SEV_ORDER_REPORT else 99)
         if not show:
             parts.append('<p style="color:#3fb950;font-size:13px;padding:8px 0">No failures on this device.</p>')
@@ -1524,6 +1546,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             scoped_reads = self._CLIENT_VIEWER_ALLOWED_EXACT | {
                 '/api/fleet/risk-register', '/api/fleet/risk-register/csv',
                 '/api/fleet/ai-inventory', '/api/fleet/ai-inventory/summary',
+                '/api/fleet/agent-registry',
+                '/api/fleet/agent-registry/audit',
                 '/api/fleet/network-assets.csv', '/api/fleet/network-assets/scans',
                 '/api/fleet/report', '/api/spend/by-client-org', '/api/spend/by-api-key',
             }
@@ -1531,6 +1555,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if not user or user.get('role') != 'client_viewer':
             return True
         if path in self._CLIENT_VIEWER_ALLOWED_EXACT:
+            return True
+        if path.startswith('/fleet/device/') and path.endswith('/report.csv'):
             return True
         return any(path.startswith(p) for p in self._CLIENT_VIEWER_ALLOWED_PREFIX)
 
@@ -1763,14 +1789,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     # ── routing ───────────────────────────────────────────────────────────────
 
     def do_GET(self):
-        print(f'[SENTINEL] GET {self.path}', flush=True)
+        logged_path = '/api/verify?[redacted]' if urlparse(self.path).path == '/api/verify' else self.path
+        print(f'[SENTINEL] GET {logged_path}', flush=True)
         try:
             self._do_GET_inner()
-            print(f'[SENTINEL] GET {self.path} done', flush=True)
+            print(f'[SENTINEL] GET {logged_path} done', flush=True)
         except BaseException as _e:
             import traceback as _tb
-            print(f'[SENTINEL] GET {self.path} EXCEPTION: {_e}\n{_tb.format_exc()}', flush=True)
-            log.error('Unhandled GET error for %s: %s', self.path, _e, exc_info=True)
+            print(f'[SENTINEL] GET {logged_path} EXCEPTION: {_e}\n{_tb.format_exc()}', flush=True)
+            log.error('Unhandled GET error for %s: %s', logged_path, _e, exc_info=True)
             try:
                 body = b'Internal server error'
                 self.send_response(500)
@@ -1884,11 +1911,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             '/api/fleet/network-assets/scans': self._api_fleet_network_asset_scans,
             '/api/fleet/mcp':        self._api_fleet_mcp,
             '/api/fleet/mcp/report': self._api_fleet_mcp_report,
+            '/api/fleet/agent-registry': self._api_agent_identity_registry,
+            '/api/fleet/agent-registry/audit': self._api_agent_registry_audit,
             '/api/fleet/eu-ai-act-report': self._api_eu_ai_act_report,
             '/api/fleet/aibom':            self._api_fleet_aibom,
             '/api/fleet/aibom.json':       self._api_fleet_aibom_json,
             '/api/fleet/aibom.csv':        self._api_fleet_aibom_csv,
-            '/api/fleet/aibom.pdf':        self._api_fleet_aibom_pdf,
+            '/api/fleet/aibom.pdf':        self._retired_pdf,
             '/api/branding':               self._api_get_branding,
             '/api/psa/config':             self._api_get_psa_config,
             '/api/wiki/config':            self._api_get_wiki_config,
@@ -1916,8 +1945,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             did = path[len('/fleet/device/'): -len('/dashboard')]
             self._serve_device_dashboard(did)
         elif path.startswith('/fleet/device/') and path.endswith('/report.pdf'):
-            did = path[len('/fleet/device/'): -len('/report.pdf')]
-            self._serve_device_pdf(did)
+            self._retired_pdf()
+        elif path.startswith('/fleet/device/') and path.endswith('/report.csv'):
+            did = path[len('/fleet/device/'): -len('/report.csv')]
+            self._serve_device_csv(did)
         elif path.startswith('/api/devices/'):
             self._api_device_report(path[len('/api/devices/'):])
         elif path == '/api/fleet/report' or path.startswith('/api/fleet/report?'):
@@ -2033,6 +2064,17 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._send(403, b'Forbidden: this account is not scoped to a valid client.', 'text/plain')
             return
 
+        if path == '/api/verify':
+            try:
+                if not self._client_viewer_gate(path):
+                    self._json({'error': 'forbidden'}, 403)
+                    return
+            except _TenantScopeError:
+                self._json({'error': 'invalid client scope'}, 403)
+                return
+            self._api_verify_signature_post()
+            return
+
         # Dashboard mutations are deny-by-default for all non-administrator roles.
         user = self._session_user()
         if not user or user.get('role') not in ('admin', 'customer_admin', 'super_admin'):
@@ -2054,6 +2096,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                         '/api/fleet/mcp/discover/all', '/api/fleet/ai-inventory/governance',
                         '/api/fleet/reinstall/all'}
         scoped_prefixes = ('/api/fleet/scan/', '/api/fleet/update/', '/api/fleet/remove/',
+                           '/api/fleet/agent-registry/',
                            '/api/fleet/discover/', '/api/fleet/network-assets/discover/',
                            '/api/fleet/network-assets/active-discover/')
         if self._scoped_client_org() is not None and path not in scoped_exact and not path.startswith(scoped_prefixes):
@@ -2180,6 +2223,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._api_fleet_mcp_discover_all()
         elif path.startswith('/api/fleet/mcp/dismiss/'):
             self._api_fleet_mcp_dismiss(path[len('/api/fleet/mcp/dismiss/'):])
+        elif path == '/api/fleet/agent-registry/audit-hold':
+            self._api_agent_registry_audit_hold()
+        elif path.startswith('/api/fleet/agent-registry/'):
+            self._api_update_agent_identity_registry(
+                path[len('/api/fleet/agent-registry/'):])
         elif path == '/api/users/add':
             self._api_users_add()
         elif path.startswith('/api/users/deactivate/'):
@@ -2959,7 +3007,7 @@ load();
 
     def _api_clients_report_config(self, org_id_str: str):
         """POST /api/clients/report-config/<org_id> — set the monthly
-        white-label PDF delivery email + cadence for one client org."""
+        white-label CSV delivery email + cadence for one client org."""
         me = self._session_user()
         if not me or me.get('role') not in ('admin', 'customer_admin', 'super_admin'):
             self._json({'error': 'forbidden'}, 403)
@@ -3145,8 +3193,14 @@ load();
             log.error('dashboard generation error for %s: %s', device_id, e)
             self._send(500, f'Dashboard generation failed: {e}'.encode(), 'text/plain')
 
-    def _serve_device_pdf(self, device_id: str):
-        """GET /fleet/device/<id>/report.pdf — download single-device audit report as PDF."""
+    def _retired_pdf(self):
+        self._send(410, b'PDF exports have been retired; use CSV instead.', 'text/plain')
+
+    def _serve_device_csv(self, device_id: str):
+        """Download the authorized device's findings as CSV."""
+        if not _has_technical_reports():
+            self._send(402, b'Technical reports require a Plus license. Contact sales@markai.io to upgrade.', 'text/plain')
+            return
         if not device_id:
             self._not_found()
             return
@@ -3163,37 +3217,26 @@ load();
             self._send(404, b'No report found for this device', 'text/plain')
             return
         try:
-            sys.path.insert(0, str(ROOT))
-            from output.pdf_report import format_pdf
-            results_raw = report.get('results', [])
-            profile = {'name': report.get('profile', 'AI-STIG')}
-            target = report.get('target', device_id)
-            mode = report.get('mode', 'config')
-
-            class _R:
-                def __init__(self, d):
-                    self.check_id  = d.get('check_id', '')
-                    self.title     = d.get('title', '')
-                    self.status    = d.get('status', '')
-                    self.severity  = d.get('severity', '')
-                    self.details   = d.get('details', '')
-                    self.remediation = d.get('remediation', '')
-
-            results = [_R(r) for r in results_raw]
-            pdf_bytes = format_pdf(results, profile, target, mode)
-            hostname = report.get('target', device_id).replace('/', '_').replace(' ', '_')
-            import re as _re
-            hostname = _re.sub(r'[^A-Za-z0-9._-]', '_', hostname)
-            filename = f'sentinel_{hostname}.pdf'
+            import csv
+            import io
+            buf = io.StringIO(newline='')
+            writer = csv.writer(buf)
+            fields = ('check_id', 'title', 'status', 'severity', 'details', 'remediation')
+            writer.writerow(fields)
+            for finding in report.get('findings', report.get('results', [])) or []:
+                writer.writerow(_csv_safe_cell(finding.get(field, '')) for field in fields)
+            data = buf.getvalue().encode('utf-8')
+            hostname = _safe_filename_component(report.get('target') or device_id, fallback='device')
+            filename = f'sentinel_{hostname}.csv'
             self.send_response(200)
-            self.send_header('Content-Type', 'application/pdf')
+            self.send_header('Content-Type', 'text/csv; charset=utf-8')
             self.send_header('Content-Disposition', f'attachment; filename="{filename}"')
-            self.send_header('Content-Length', str(len(pdf_bytes)))
+            self.send_header('Content-Length', str(len(data)))
             self.end_headers()
-            self.wfile.write(pdf_bytes)
+            self.wfile.write(data)
         except Exception as e:
-            log.error('device pdf generation error for %s: %s', device_id, e)
-            self._send(500, b'PDF generation failed', 'text/plain')
+            log.error('device CSV generation error for %s: %s', device_id, e)
+            self._send(500, b'CSV generation failed', 'text/plain')
 
     def _api_events(self):
         self.send_response(200)
@@ -4013,8 +4056,8 @@ load();
     def _api_agent_mcp(self):
         """POST /api/agent/mcp — receive MCP server findings from an agent."""
         length = _content_length(self.headers)
-        if not length:
-            self._json({'error': 'empty body'}, 400)
+        if not length or length > 1024 * 1024:
+            self._json({'error': 'invalid body size'}, 400)
             return
         try:
             data = json.loads(self.rfile.read(length))
@@ -4028,37 +4071,34 @@ load();
         principal = self._require_agent_device(device_id)
         if principal is None:
             return
-        reporter_host = data.get('hostname',   '').strip()
+        reporter_host = data.get('hostname', '')
         results       = data.get('results',    [])
-        if not device_id or not isinstance(results, list):
+        if (not device_id or not isinstance(reporter_host, str) or len(reporter_host) > 255
+                or not isinstance(results, list) or len(results) > 100):
             self._json({'error': 'missing fields'}, 400)
             return
+        reporter_host = reporter_host.strip()
         if not self._agent_batch_matches(results, device_id):
             return
-        store = _get_store(principal['id'])
-        stored  = 0
         for r in results:
-            host         = str(r.get('host', '')).strip()
-            port         = r.get('port', 0)
-            server_name  = str(r.get('server_name', '')).strip()
-            tools        = r.get('tools', [])
-            auth_status  = str(r.get('auth_status', 'unknown')).strip()
-            source       = 'process' if r.get('source') == 'mcp_process' else 'network'
-            process_info = str(r.get('process_info', '')).strip()
-            if not host:
-                continue
-            if not isinstance(tools, list):
-                tools = []
-            try:
-                store.upsert_mcp_server(
-                    device_id, reporter_host, host, int(port), server_name,
-                    tools, auth_status, source, process_info,
-                    trusted_scope=(principal['client_org_id'], principal['credential_generation']),
-                )
-            except AgentScopeMismatch:
-                self._json({'error': 'forbidden'}, 403)
+            if (not isinstance(r, dict) or not isinstance(r.get('host'), str)
+                    or not r['host'].strip() or len(r['host']) > 255
+                    or type(r.get('port', 0)) is not int or not 0 <= r.get('port', 0) <= 65535
+                    or any(not isinstance(r.get(k, ''), str) or len(r.get(k, '')) > limit
+                           for k, limit in (('server_name', 256), ('server_version', 128),
+                                            ('auth_status', 32), ('source', 32), ('process_info', 1024)))
+                    or not isinstance(r.get('tools', []), list) or len(r.get('tools', [])) > 100
+                    or any(not isinstance(tool, str) or len(tool) > 256 for tool in r.get('tools', []))):
+                self._json({'error': 'invalid MCP finding'}, 400)
                 return
-            stored += 1
+        store = _get_store(principal['id'])
+        try:
+            store.upsert_mcp_batch(device_id, reporter_host, results,
+                trusted_scope=(principal['client_org_id'], principal['credential_generation']))
+        except AgentScopeMismatch:
+            self._json({'error': 'forbidden'}, 403)
+            return
+        stored = len(results)
         log.info('agent mcp: %s reported %d MCP servers', device_id, stored)
         self._json({'status': 'accepted', 'stored': stored})
 
@@ -4069,6 +4109,121 @@ load();
             self._json({'servers': servers, 'count': len(servers)})
         except Exception as e:
             self._json({'error': str(e)}, 500)
+
+    def _api_agent_identity_registry(self):
+        """GET /api/fleet/agent-registry — tenant-scoped agent identities."""
+        user = self._session_user()
+        if not user or user.get('role') not in ('admin', 'customer_admin', 'super_admin'):
+            self._json({'error': 'forbidden'}, 403)
+            return
+        try:
+            from urllib.parse import parse_qs
+            params = parse_qs(urlparse(self.path).query)
+            limit = int(params.get('limit', ['100'])[0])
+            offset = int(params.get('offset', ['0'])[0])
+            if not 1 <= limit <= 200 or not 0 <= offset <= 1000000:
+                raise ValueError('invalid pagination')
+            items = self._agent_registry_store().list_agent_identity_registry(
+                client_org_id=self._scoped_client_org(), limit=limit + 1, offset=offset)
+            self._json({'items': items[:limit], 'next_offset': offset + limit if len(items) > limit else None,
+                        'coverage': 'reported_observations_only'})
+        except _TenantScopeError:
+            self._json({'error': 'invalid client-org scope'}, 403)
+        except (ValueError, TypeError):
+            self._json({'error': 'invalid pagination'}, 400)
+        except Exception:
+            self._json({'error': 'agent registry unavailable'}, 503)
+
+    def _agent_registry_store(self):
+        # The legacy top-level database has no reliable customer ownership when
+        # the dedicated tenant binding is missing. Never expose it as a registry.
+        if os.environ.get('SENTINEL_CUSTOMER_ID') is None and (ROOT / 'data' / 'agents.db').exists():
+            raise RuntimeError('registry store lacks dedicated customer binding')
+        return self._store()
+
+    def _agent_registry_audit_scope(self):
+        user = self._session_user()
+        if not user or user.get('role') not in ('admin', 'customer_admin', 'super_admin'):
+            raise _TenantScopeError('administrator required')
+        scope = self._scoped_client_org()
+        if scope is None:
+            raise _TenantScopeError('explicit client organization required')
+        if scope:
+            org = _get_registry().get_client_org(scope)
+            if not org or org.get('customer_id') != user.get('customer_id'):
+                raise _TenantScopeError('invalid client organization')
+        return user, scope
+
+    def _api_agent_registry_audit(self):
+        try:
+            _, scope = self._agent_registry_audit_scope()
+            from urllib.parse import parse_qs
+            params = parse_qs(urlparse(self.path).query)
+            limit, offset = int(params.get('limit', ['100'])[0]), int(params.get('offset', ['0'])[0])
+            if not 1 <= limit <= 200 or not 0 <= offset <= 1000000:
+                raise ValueError('invalid pagination')
+            store = self._agent_registry_store()
+            events = store.list_agent_registry_audit(scope, limit=limit + 1, offset=offset)
+            self._json({'events': events[:limit], 'next_offset': offset + limit if len(events) > limit else None,
+                        'hold_active': store.agent_registry_audit_hold_active(scope)})
+        except _TenantScopeError:
+            self._json({'error': 'forbidden or explicit scope required'}, 403)
+        except (ValueError, TypeError):
+            self._json({'error': 'invalid pagination'}, 400)
+        except Exception:
+            self._json({'error': 'agent registry unavailable'}, 503)
+
+    def _api_agent_registry_audit_hold(self):
+        try:
+            user, scope = self._agent_registry_audit_scope()
+            length = _content_length(self.headers)
+            if not length or length > 1024:
+                raise ValueError('invalid body')
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict) or set(body) != {'enabled'} or type(body['enabled']) is not bool:
+                raise ValueError('invalid hold')
+            actor = user.get('email') or str(user.get('id', 'unknown'))
+            changed = self._agent_registry_store().set_agent_registry_audit_hold(scope, body['enabled'], actor)
+            self._json({'ok': True, 'changed': changed})
+        except _TenantScopeError:
+            self._json({'error': 'forbidden or explicit scope required'}, 403)
+        except (ValueError, TypeError):
+            self._json({'error': 'invalid hold request'}, 400)
+        except Exception:
+            self._json({'error': 'agent registry unavailable'}, 503)
+
+    def _api_update_agent_identity_registry(self, identity_id: str):
+        """POST /api/fleet/agent-registry/<id> — update operator-owned fields only."""
+        user = self._session_user()
+        if not user or user.get('role') not in ('admin', 'customer_admin', 'super_admin'):
+            self._json({'error': 'forbidden'}, 403)
+            return
+        try:
+            registry_id = int(identity_id.strip('/'))
+            if not 0 < registry_id <= 9223372036854775807:
+                raise ValueError
+            length = _content_length(self.headers)
+            if not length or length > 4096:
+                raise ValueError
+            body = json.loads(self.rfile.read(length))
+            if (not isinstance(body, dict) or set(body) != {'owner', 'purpose', 'approval_status', 'observation_revision'}
+                    or not all(isinstance(body[key], str)
+                               for key in ('owner', 'purpose', 'approval_status'))
+                    or type(body['observation_revision']) is not int
+                    or not 0 < body['observation_revision'] <= 9223372036854775807):
+                raise ValueError
+            actor = user.get('email') or str(user.get('id', 'unknown'))
+            changed = self._agent_registry_store().update_agent_identity_registry(
+                registry_id, owner=body['owner'].strip(), purpose=body['purpose'].strip(),
+                approval_status=body['approval_status'], changed_by=actor,
+                client_org_id=self._scoped_client_org(), expected_revision=body['observation_revision'])
+            self._json({'ok': changed}, 200 if changed else 409)
+        except _TenantScopeError:
+            self._json({'error': 'invalid client-org scope'}, 403)
+        except (ValueError, TypeError, json.JSONDecodeError):
+            self._json({'error': 'invalid registry update'}, 400)
+        except Exception:
+            self._json({'error': 'agent registry unavailable'}, 503)
 
     def _api_fleet_mcp_discover_all(self):
         """POST /api/fleet/mcp/discover/all — push discover_mcp to every agent."""
@@ -4097,33 +4252,44 @@ load();
         self._json({'status': 'dismissed' if found else 'not_found'})
 
     def _api_fleet_mcp_report(self):
-        """GET /api/fleet/mcp/report?tier=executive|ciso|technical[&fmt=pdf|html]"""
+        """GET /api/fleet/mcp/report?tier=executive|ciso|technical[&fmt=csv|html]"""
         from urllib.parse import parse_qs, urlparse as _up
         qs   = parse_qs(_up(self.path).query)
         tier = (qs.get('tier', ['ciso'])[0]).lower()
         fmt  = (qs.get('fmt',  ['html'])[0]).lower()
+        if fmt == 'pdf':
+            self._retired_pdf()
+            return
         if tier not in ('executive', 'ciso', 'technical'):
             tier = 'ciso'
         if tier == 'technical' and not _has_technical_reports():
             self._send(402, b'Technical MCP reports require a Plus license. Contact sales@markai.io to upgrade.', 'text/plain')
             return
         servers = self._store().list_mcp_servers()
-        if fmt == 'pdf':
-            try:
-                from output.fleet_report import generate_mcp_pdf
-                pdf_bytes = generate_mcp_pdf(servers, tier=tier, demo=_is_demo())
-                fname = f'sentinel_mcp_{tier}.pdf'
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/pdf')
-                self.send_header('Content-Disposition', f'attachment; filename="{fname}"')
-                self.send_header('Content-Length', str(len(pdf_bytes)))
-                self.end_headers()
-                self.wfile.write(pdf_bytes)
-            except Exception as pdf_err:
-                import traceback
-                tb = traceback.format_exc()
-                log.error('MCP PDF generation error:\n%s', tb)
-                self._send(500, b'PDF generation failed', 'text/plain')
+        if fmt == 'csv':
+            import csv
+            import io
+            buf = io.StringIO(newline='')
+            writer = csv.writer(buf)
+            if tier == 'executive':
+                writer.writerow(['Servers', 'No authentication', 'Authentication required', 'Other or unknown auth'])
+                none = sum(s.get('auth_status') == 'none' for s in servers)
+                authenticated = sum(s.get('auth_status') == 'required' for s in servers)
+                writer.writerow([len(servers), none, authenticated, len(servers) - none - authenticated])
+            else:
+                fields = ('host', 'port', 'server_name', 'server_version', 'tools', 'auth_status', 'source')
+                if tier == 'technical':
+                    fields += ('reporter_device_id', 'reporter_hostname', 'process_info', 'first_seen', 'last_seen')
+                writer.writerow(fields)
+                for server in servers:
+                    writer.writerow(_csv_safe_cell(server.get(field, '')) for field in fields)
+            data = buf.getvalue().encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/csv; charset=utf-8')
+            self.send_header('Content-Disposition', f'attachment; filename="sentinel_mcp_{tier}.csv"')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
             return
         html = _build_mcp_report_html(servers, tier)
         body = html.encode('utf-8')
@@ -4143,11 +4309,14 @@ load();
             self._json({'error': str(e)}, 500)
 
     def _api_fleet_report(self):
-        """GET /api/fleet/report?tier=executive|ciso|technical&fmt=pdf|html|json|csv[&profile=fedramp,cmmc][&status=fail|warn|pass][&sev=ch|med|li]"""
+        """GET /api/fleet/report with HTML, JSON, or CSV output."""
         from urllib.parse import parse_qs, urlparse as _up
         qs = parse_qs(_up(self.path).query)
         tier          = (qs.get('tier',    ['ciso'])[0]).lower()
         fmt           = (qs.get('fmt',     ['html'])[0]).lower()
+        if fmt == 'pdf':
+            self._retired_pdf()
+            return
         profile_raw   = (qs.get('profile', [''])[0]).lower().strip()
         status_filter = (qs.get('status',  [''])[0]).lower().strip()
         sev_filter    = (qs.get('sev',     [''])[0]).lower().strip()
@@ -4191,21 +4360,43 @@ load();
                 if fmt == 'json':
                     self._json({'tier': tier, 'devices': payload})
                     return
-                # CSV — one row per finding, not one row per device, so
-                # severity/status are actually filterable in a spreadsheet.
                 import csv as _csv
                 import io as _io
-                buf = _io.StringIO()
+                buf = _io.StringIO(newline='')
                 writer = _csv.writer(buf)
-                writer.writerow(['Device', 'Platform', 'Last Seen', 'Check ID', 'Title', 'Status', 'Severity'])
-                for d in payload:
-                    findings = d['results'] or [{}]
-                    for f in findings:
-                        writer.writerow([
-                            d['hostname'], d['platform'], d.get('last_seen', ''),
-                            f.get('check_id', ''), f.get('title', ''),
-                            f.get('status', ''), f.get('severity', ''),
-                        ])
+                severity_set = {'ch': ('CRITICAL', 'HIGH'), 'med': ('MEDIUM',), 'li': ('LOW', 'INFO')}.get(sev_filter)
+                def included(f):
+                    status = str(f.get('status', '')).upper()
+                    return ((not status_filter or status == status_filter.upper())
+                            and (not severity_set or (status != 'SKIP' and f.get('severity') in severity_set)))
+                if (qs.get('csv_view', [''])[0]).lower() != 'tiered':
+                    writer.writerow(['Device', 'Platform', 'Last Seen', 'Check ID', 'Title', 'Status', 'Severity'])
+                    for d in payload:
+                        for f in d['results'] or [{}]:
+                            writer.writerow(_csv_safe_cell(value) for value in (
+                                d['hostname'], d['platform'], d.get('last_seen', ''),
+                                f.get('check_id', ''), f.get('title', ''),
+                                f.get('status', ''), f.get('severity', '')))
+                elif tier == 'executive':
+                    findings = [f for d in payload for f in (d['results'] or []) if included(f)]
+                    writer.writerow(['Devices', 'Fail', 'Warn', 'Pass', 'Other findings'])
+                    counts = [sum(str(f.get('status', '')).upper() == status for f in findings)
+                              for status in ('FAIL', 'WARN', 'PASS')]
+                    writer.writerow([len(payload), *counts, len(findings) - sum(counts)])
+                else:
+                    fields = ('check_id', 'title', 'status', 'severity')
+                    if tier == 'technical':
+                        fields += ('details', 'remediation')
+                    writer.writerow(['Device', 'Platform', 'Last Seen', *fields])
+                    for d in payload:
+                        for f in d['results'] or []:
+                            if not included(f):
+                                continue
+                            if tier == 'ciso' and not (status_filter or sev_filter) and str(f.get('status', '')).upper() not in ('FAIL', 'WARN'):
+                                continue
+                            writer.writerow(_csv_safe_cell(value) for value in (
+                                d['hostname'], d['platform'], d.get('last_seen', ''),
+                                *(f.get(field, '') for field in fields)))
                 csv_bytes = buf.getvalue().encode('utf-8')
                 fname = f'sentinel_fleet_{tier}.csv'
                 self.send_response(200)
@@ -4215,25 +4406,6 @@ load();
                 self.end_headers()
                 self.wfile.write(csv_bytes)
                 return
-
-            if fmt == 'pdf':
-                try:
-                    from output.fleet_report import generate_fleet_pdf
-                    pdf_bytes = generate_fleet_pdf(devices, tier=tier, demo=_is_demo())
-                    fname = f'sentinel_fleet_{tier}{"_" + profile.replace(",","_") if profile else ""}.pdf'
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'application/pdf')
-                    self.send_header('Content-Disposition', f'attachment; filename="{fname}"')
-                    self.send_header('Content-Length', str(len(pdf_bytes)))
-                    self.end_headers()
-                    self.wfile.write(pdf_bytes)
-                    return
-                except Exception as pdf_err:
-                    import traceback
-                    tb = traceback.format_exc()
-                    log.error('fleet PDF generation error:\n%s', tb)
-                    self._send(500, b'PDF generation failed', 'text/plain')
-                    return
 
             html = _build_fleet_report_html(devices, tier, profile=profile, profiles=profiles, status_filter=status_filter, sev_filter=sev_filter, demo=_is_demo(), client_org=org_scope)
             data = html.encode('utf-8')
@@ -4249,7 +4421,7 @@ load();
             self._json({'error': str(e)}, 500)
 
     def _api_evidence_export(self):
-        """GET /api/fleet/evidence-export[?profile=fedramp,cmmc] — ZIP bundle: cover letter, findings CSV, fleet PDF, per-device JSON."""
+        """Export findings, an HMAC-signed findings payload, and per-device JSON."""
         if not _has_evidence_package():
             self._send(402, b'Evidence Package requires a Plus license. Contact sales@markai.io to upgrade.', 'text/plain')
             return
@@ -4287,11 +4459,13 @@ load();
                     f"CONTENTS\n--------\n"
                     f"1. cover_letter.txt       — This document\n"
                     f"2. findings.csv           — All findings across all devices\n"
-                    f"3. fleet_report.pdf       — CISO-tier fleet summary (cryptographically signed)\n"
-                    f"4. manifest.json          — Report ID, signature, and key fingerprint\n"
+                    f"3. manifest.json          — Signature metadata for signed_findings.json\n"
+                    f"4. signed_findings.json   — Exact HMAC-signed findings payload\n"
                     f"5. device_reports/<host>.json — Per-device raw scan data\n"
                     f"6. ai_asset_inventory.csv     — All discovered AI assets with approval status\n"
                     f"7. ai_asset_approval_log.csv  — Full audit trail: who approved each asset and when\n\n"
+                    f"Only signed_findings.json is signed; the other files and manifest metadata are not.\n"
+                    f"Verification requires access to this server and its HMAC key.\n\n"
                     f"ATTESTATION\n-----------\n"
                     f"Generated automatically by Arckon by RiskRaven. All findings\n"
                     f"reflect the most recent scan for each enrolled device. Scan\n"
@@ -4311,38 +4485,38 @@ load();
                     findings = d['_report'].get('findings', d['_report'].get('results', []))
                     for f in findings:
                         fw = f.get('frameworks', {}) if isinstance(f.get('frameworks'), dict) else {}
-                        writer.writerow([
+                        writer.writerow(map(_csv_safe_cell, [
                             hostname,
                             f.get('check_id', ''), f.get('title', ''),
                             f.get('status', ''), f.get('severity', ''), f.get('category', ''),
                             fw.get('NIST AI RMF', ''), fw.get('FedRAMP', ''),
                             fw.get('OWASP LLM', ''), fw.get('MITRE ATLAS', ''), fw.get('ISO/IEC 42001', ''),
                             str(f.get('details', ''))[:200],
-                        ])
+                        ]))
                 zf.writestr('findings.csv', csv_buf.getvalue())
 
-                try:
-                    from output.fleet_report import generate_fleet_pdf
-                    from output.signing import sign_content, key_fingerprint
-                    findings_json = json.dumps([{
-                        'device': d.get('hostname',''), 'findings': d['_report'].get('findings', [])
-                    } for d in devices], sort_keys=True)
-                    report_id, sig_hex = sign_content(findings_json)
-                    pdf_bytes = generate_fleet_pdf(devices, tier='ciso', report_id=report_id)
-                    zf.writestr('fleet_report.pdf', pdf_bytes)
-                    manifest = {
-                        'report_id': report_id,
-                        'generated': now.strftime('%Y-%m-%d %H:%M UTC'),
-                        'devices': len(devices),
-                        'profile': profile_label,
-                        'signature': sig_hex,
-                        'key_fingerprint': key_fingerprint(),
-                        'algorithm': 'HMAC-SHA256',
-                        'note': 'Signature covers findings JSON. Verify at /api/verify with report_id + signature.',
-                    }
-                    zf.writestr('manifest.json', json.dumps(manifest, indent=2))
-                except Exception as _pe:
-                    zf.writestr('fleet_report_error.txt', f'PDF generation failed: {_pe}')
+                from output.signing import sign_content, key_fingerprint
+                findings_json = json.dumps([{
+                    'device': d.get('hostname',''), 'findings': d['_report'].get('findings', d['_report'].get('results', []))
+                } for d in devices], sort_keys=True, ensure_ascii=True)
+                verify_body = json.dumps({'sig': '0' * 64, 'content': findings_json}, ensure_ascii=True, separators=(',', ':')).encode('utf-8')
+                if len(verify_body) > _VERIFY_MAX_BODY:
+                    self._json({'error': 'Evidence findings exceed the verifiable size limit; narrow the profile selection.'}, 413)
+                    return
+                report_id, sig_hex = sign_content(findings_json)
+                zf.writestr('signed_findings.json', findings_json.encode('utf-8'))
+                manifest = {
+                    'report_id': report_id,
+                    'generated': now.strftime('%Y-%m-%d %H:%M UTC'),
+                    'devices': len(devices),
+                    'profile': profile_label,
+                    'signature': sig_hex,
+                    'key_fingerprint': key_fingerprint(),
+                    'algorithm': 'HMAC-SHA256',
+                    'signed_file': 'signed_findings.json',
+                    'note': 'Only the exact bytes of signed_findings.json are signed. Other ZIP files and manifest metadata are not covered. To verify on the originating server, send an authenticated POST to /api/verify with an allowed Origin or Referer header. Encode the JSON object {"sig": signature, "content": exact UTF-8 text of signed_findings.json} as UTF-8 using Python json.dumps with ensure_ascii=True and separators=(",", ":"). The request body is limited to 1 MiB. HMAC verification requires the originating server key, which may change on restart; verification may fail if that key is not persisted.',
+                }
+                zf.writestr('manifest.json', json.dumps(manifest, indent=2))
 
                 for d in devices:
                     safe_name = d.get('hostname', d.get('device_id', 'unknown')).replace('/', '_').replace('\\', '_')
@@ -4366,7 +4540,7 @@ load();
                             approved_at = _dt2.utcfromtimestamp(item['approved_at']).strftime('%Y-%m-%d %H:%M UTC')
                         first_seen = _dt.utcfromtimestamp(item['first_seen']).strftime('%Y-%m-%d %H:%M UTC') if item.get('first_seen') else ''
                         last_seen  = _dt.utcfromtimestamp(item['last_seen']).strftime('%Y-%m-%d %H:%M UTC') if item.get('last_seen') else ''
-                        inv_writer.writerow([
+                        inv_writer.writerow(map(_csv_safe_cell, [
                             item['id'],
                             item.get('host', ''),
                             item.get('port', ''),
@@ -4378,7 +4552,7 @@ load();
                             item.get('approval_status', 'unapproved'),
                             item.get('approved_by', ''),
                             approved_at,
-                        ])
+                        ]))
                     zf.writestr('ai_asset_inventory.csv', inv_buf.getvalue())
 
                     ev_buf = io.StringIO()
@@ -4389,12 +4563,12 @@ load();
                     ])
                     for ev in events:
                         ts = _dt.utcfromtimestamp(ev['changed_at']).strftime('%Y-%m-%d %H:%M:%S UTC') if ev.get('changed_at') else ''
-                        ev_writer.writerow([
+                        ev_writer.writerow(map(_csv_safe_cell, [
                             ev['id'], ev['shadow_id'],
                             ev.get('host', ''), ev.get('port', ''), ev.get('service', ''),
                             ev.get('from_status', ''), ev.get('to_status', ''),
                             ev.get('changed_by', ''), ev.get('ip_address', ''), ts,
-                        ])
+                        ]))
                     zf.writestr('ai_asset_approval_log.csv', ev_buf.getvalue())
                 except Exception as _ie:
                     zf.writestr('ai_asset_inventory_error.txt', f'Inventory export failed: {_ie}')
@@ -4633,15 +4807,6 @@ load();
         import csv
         import io
 
-        def safe_cell(value):
-            # Quoting alone does not prevent spreadsheets from executing formulas.
-            if isinstance(value, str):
-                stripped = value.lstrip()
-                leading = value[:len(value) - len(stripped)]
-                if stripped.startswith(('=', '+', '-', '@')) or '\t' in leading or '\r' in leading:
-                    return "'" + value
-            return value
-
         def fmt(ts):
             return datetime.fromtimestamp(ts, timezone.utc).strftime('%Y-%m-%d %H:%M UTC') if ts else ''
 
@@ -4655,7 +4820,7 @@ load();
                              'First Seen', 'Last Seen'])
             for row in store.list_endpoint_ai_inventory(client_org_id=org, limit=None):
                 row = project_endpoint_ai_risk(row)
-                writer.writerow(map(safe_cell, [
+                writer.writerow(map(_csv_safe_cell, [
                     row.get('tool_name', ''), row.get('tool_category', ''),
                     row.get('governance_status', ''), row['assessment_status'],
                     row['assessment_status'], 'yes' if row.get('running') else 'no',
@@ -5048,6 +5213,37 @@ load();
             self._json({'error': 'Provide sig= and content= parameters', 'key_fingerprint': key_fingerprint()}, 400)
             return
         valid = verify_content(content, sig)
+        self._json({'valid': valid, 'key_fingerprint': key_fingerprint()})
+
+    def _api_verify_signature_post(self):
+        """Verify exact UTF-8 content from a bounded JSON request body."""
+        from output.signing import verify_content, key_fingerprint
+        limit = _VERIFY_MAX_BODY
+        raw_length = self.headers.get('Content-Length', '')
+        lengths = self.headers.get_all('Content-Length', []) if hasattr(self.headers, 'get_all') else [raw_length]
+        if self.headers.get('Transfer-Encoding') or len(lengths) != 1 or not re.fullmatch(r'[0-9]{1,10}', raw_length):
+            self.close_connection = True
+            self._json({'error': 'A single valid Content-Length is required'}, 400)
+            return
+        length = int(raw_length)
+        if length > limit:
+            self.close_connection = True
+            self._json({'error': 'Request body exceeds 1 MiB limit'}, 413)
+            return
+        try:
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                self.close_connection = True
+                raise ValueError('incomplete body')
+            body = json.loads(raw.decode('utf-8'))
+            if not isinstance(body, dict) or not isinstance(body.get('content'), str) or not isinstance(body.get('sig'), str):
+                raise ValueError('content and sig must be strings')
+            if not re.fullmatch(r'[0-9a-fA-F]{64}', body['sig']):
+                raise ValueError('signature must be 64 hexadecimal characters')
+            valid = verify_content(body['content'], body['sig'])
+        except (UnicodeError, ValueError, TypeError, RecursionError):
+            self._json({'error': 'Invalid verification request'}, 400)
+            return
         self._json({'valid': valid, 'key_fingerprint': key_fingerprint()})
 
     def _api_schedules_list(self):
@@ -5811,19 +6007,16 @@ load();
             self._json({'ok': False, 'error': str(e)}, 500)
 
     def _api_eu_ai_act_report(self):
-        """GET /api/fleet/eu-ai-act-report?org=...&fmt=html|pdf|csv
-
-        fmt=html (default) is unchanged — an in-browser page with its own
-        Print/Save-PDF button. fmt=pdf and fmt=csv are real server-side
-        exports, generated and downloaded directly rather than relying on
-        the browser's print-to-PDF (which produced a blank single-page PDF
-        for at least one real user — Safari specifically)."""
+        """GET /api/fleet/eu-ai-act-report?org=...&fmt=html|csv."""
         try:
             import urllib.parse as _up
             qs       = _up.parse_qs(_up.urlparse(self.path).query)
             org_name = qs.get('org', [''])[0]
             fmt      = qs.get('fmt', ['html'])[0].lower()
-            if fmt not in ('html', 'pdf', 'csv'):
+            if fmt == 'pdf':
+                self._retired_pdf()
+                return
+            if fmt not in ('html', 'csv'):
                 fmt = 'html'
             store    = self._store()
             devices  = store.list_devices(client_org_id=self._scoped_client_org())
@@ -5835,16 +6028,7 @@ load();
             branding = json.loads(branding_path.read_text()) if branding_path.exists() else {}
 
             safe_org = _safe_filename_component(org_name, fallback='Report')
-            if fmt == 'pdf':
-                from eu_ai_act_report import generate_eu_ai_act_report_pdf
-                pdf_bytes = generate_eu_ai_act_report_pdf(enriched, org_name, branding)
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/pdf')
-                self.send_header('Content-Disposition', f'attachment; filename="EU_AI_Act_Report_{safe_org}.pdf"')
-                self.send_header('Content-Length', str(len(pdf_bytes)))
-                self.end_headers()
-                self.wfile.write(pdf_bytes)
-            elif fmt == 'csv':
+            if fmt == 'csv':
                 from eu_ai_act_report import generate_eu_ai_act_report_csv
                 csv_bytes = generate_eu_ai_act_report_csv(enriched, org_name)
                 self.send_response(200)
@@ -5927,27 +6111,6 @@ load();
             self.wfile.write(data)
         except Exception as e:
             self._send(500, f'AI-BOM CSV failed: {e}'.encode(), 'text/plain')
-
-    def _api_fleet_aibom_pdf(self):
-        """GET /api/fleet/aibom.pdf?org=... — printable AI-BOM download."""
-        try:
-            import urllib.parse as _up
-            qs = _up.parse_qs(_up.urlparse(self.path).query)
-            org_name = qs.get('org', [''])[0]
-            store = self._store()
-            devices = [{**d, '_report': store.get_latest_report(d['device_id'])}
-                       for d in store.list_devices(client_org_id=self._scoped_client_org())]
-            from aibom_generator import generate_aibom_pdf
-            data = generate_aibom_pdf(devices, org_name, store.list_shadow_devices())
-            safe_org = _safe_filename_component(org_name, fallback='Fleet')
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/pdf')
-            self.send_header('Content-Disposition', f'attachment; filename="AI_BOM_{safe_org}.pdf"')
-            self.send_header('Content-Length', str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-        except Exception as e:
-            self._send(500, f'AI-BOM PDF failed: {e}'.encode(), 'text/plain')
 
     # ── Alert event log API ───────────────────────────────────────────────────
 
@@ -7231,7 +7394,7 @@ td{padding:10px 14px;border-top:1px solid #21262d}
 <a class="back" href="/">&larr; Full fleet (all clients)</a>
 <h1>Clients</h1>
 <table>
-<tr><th></th><th>Client</th><th>Status</th><th>Devices</th><th>Critical</th><th>Warning</th><th>Clean</th><th>Last scan</th><th>Monthly PDF Report</th><th></th></tr>
+<tr><th></th><th>Client</th><th>Status</th><th>Devices</th><th>Critical</th><th>Warning</th><th>Clean</th><th>Last scan</th><th>Monthly CSV Report</th><th></th></tr>
 """ + row_html + """
 </table>
 <div class="add-form">
@@ -7405,11 +7568,11 @@ async function moveSelectedDevices(){
     def _serve_fleet(self):
         print('[SENTINEL] _serve_fleet: start', flush=True)
         store = None
+        org_scope = self._scoped_client_org()
         ai_technical_assessments = None
         ai_technical_unavailable = False
         try:
             store = self._store()
-            org_scope = self._scoped_client_org()
             devices = store.list_devices(client_org_id=org_scope)
             if org_scope is not None:
                 for device in devices:
@@ -7482,6 +7645,7 @@ async function moveSelectedDevices(){
                 ai_governance_audit=ai_governance_audit,
                 ai_technical_assessments=ai_technical_assessments,
                 ai_technical_unavailable=ai_technical_unavailable,
+                client_org_id=org_scope,
             ).encode('utf-8')
             print(f'[SENTINEL] _serve_fleet: body built {len(body)} bytes', flush=True)
         except Exception as _e:
@@ -7819,7 +7983,7 @@ body{{background:#0d1117;color:#e6edf3;font-family:-apple-system,BlinkMacSystemF
                 body += '</div>'
 
         body += '<a class="run-again" href="/probe">Run Another Test</a>'
-        body += '<button class="export-btn" onclick="window.print()">Export to PDF</button>'
+        body += '<button class="export-btn" onclick="window.print()">Print</button>'
         body += '</div></body></html>'
         return body.encode('utf-8')
 
@@ -8492,7 +8656,7 @@ def _build_mcp_section(servers: list[dict], ts_now: int) -> str:
 
 
 def send_client_org_report(customer_id: str, org_id: str, org_name: str, report_email: str) -> tuple[bool, str]:
-    """Build a white-labeled fleet PDF scoped to one client org and email it
+    """Build a white-labeled fleet CSV scoped to one client org and email it
     to report_email. Called both by the daily scheduler tick (main()) and
     the manual 'Send Now' test endpoint — same code path either way, so a
     successful manual test is a real guarantee the scheduled version works.
@@ -8503,9 +8667,25 @@ def send_client_org_report(customer_id: str, org_id: str, org_name: str, report_
     """
     try:
         store = _get_store(customer_id)
-        devices = store.list_devices(client_org_id=org_id)
-        for d in devices:
-            d['_report'] = store.get_latest_report(d['device_id']) or {}
+        if not org_id:
+            return False, 'Client organization is required'
+        devices = []
+        stale_count = 0
+        summaries = {s['device_id']: s for s in store.list_device_risk_summaries(client_org_id=org_id)}
+        scoped_devices = store.list_devices(client_org_id=org_id)
+        for d in scoped_devices:
+            summary = summaries.get(d['device_id'], {})
+            expires = summary.get('expires_at')
+            valid_expiry = type(expires) in (int, float) and math.isfinite(expires)
+            if summary.get('status') == 'Stale' or (valid_expiry and expires <= time.time()):
+                stale_count += 1
+                continue
+            if not valid_expiry:
+                continue
+            report_id = summary.get('report_id')
+            report = store.get_device_risk_report(d['device_id'], report_id, client_org_id=org_id) if report_id is not None else None
+            if report is not None:
+                devices.append({**d, '_report': report})
 
         try:
             branding_path = ROOT / 'data' / 'branding.json'
@@ -8513,8 +8693,21 @@ def send_client_org_report(customer_id: str, org_id: str, org_name: str, report_
         except Exception:
             branding = {}
 
-        from output.fleet_report import generate_fleet_pdf
-        pdf_bytes = generate_fleet_pdf(devices, tier='ciso', client_name=org_name, branding=branding)
+        import csv
+        import io
+        buf = io.StringIO(newline='')
+        writer = csv.writer(buf)
+        fields = ('check_id', 'title', 'status', 'severity')
+        writer.writerow(('Device', 'Platform', *fields))
+        for device in devices:
+            findings = device['_report'].get('findings', device['_report'].get('results', [])) or []
+            for finding in findings:
+                if str(finding.get('status', '')).upper() not in ('FAIL', 'WARN'):
+                    continue
+                writer.writerow(_csv_safe_cell(value) for value in (
+                    device.get('hostname', ''), device.get('platform', ''),
+                    *(finding.get(field, '') for field in fields)))
+        csv_bytes = buf.getvalue().encode('utf-8')
 
         from alerts import load_alert_config, send_email_with_attachment
         alert_cfg = load_alert_config(ROOT / 'data' / 'alerts_config.json') or {}
@@ -8525,14 +8718,20 @@ def send_client_org_report(customer_id: str, org_id: str, org_name: str, report_
         msp_name = (branding.get('msp_name') or 'Arckon').strip()
         month = datetime.now(timezone.utc).strftime('%B %Y')
         subject = f'{msp_name} Security Report — {org_name} — {month}'
+        excluded = len(scoped_devices) - len(devices)
         body = (
             f'Attached is the {month} security report for {org_name}, prepared by {msp_name}.\n\n'
-            f'{len(devices)} monitored device(s).\n\n'
-            f'This report is generated automatically each month — no action needed unless '
-            f'critical findings are listed inside.'
+            f'Device coverage: {len(scoped_devices)} device(s) in the organization, '
+            f'{len(devices)} covered by a current authorized, organization-bound report, '
+            f'{excluded} excluded, including {stale_count} with stale reports; '
+            f'other exclusions lack an eligible report with verified freshness.\n'
+            f'The CSV contains FAIL and WARN findings only, without remediation; '
+            f'covered devices without such findings have no row. A current report does not guarantee complete scan coverage.\n\n'
+            + ('Review excluded devices and obtain current organization-bound reports.\n' if excluded else '')
+            + 'Review the findings and investigate any coverage gaps. This report is generated automatically each month.'
         )
-        fname = f'{org_name.replace(" ", "_")}_security_report_{datetime.now(timezone.utc).strftime("%Y_%m")}.pdf'
-        ok = send_email_with_attachment(email_cfg, report_email, subject, body, pdf_bytes, fname)
+        fname = f'{_safe_filename_component(org_name, fallback="client")}_security_report_{datetime.now(timezone.utc).strftime("%Y_%m")}.csv'
+        ok = send_email_with_attachment(email_cfg, report_email, subject, body, csv_bytes, fname)
         return (True, 'sent') if ok else (False, 'SMTP send failed — check server logs')
     except Exception as e:
         log.error('send_client_org_report failed for org %s: %s', org_id, e, exc_info=True)
@@ -8594,7 +8793,7 @@ def _build_fleet_html(devices: list[dict], shadow: list[dict] | None = None,
     ai_inventory_summary = ai_inventory_summary or {}
     ts_now = int(time.time())
     import html as _html
-    from urllib.parse import quote
+    from urllib.parse import quote, urlencode
     current_user_email = _html.escape(current_user_email)
     current_user_impersonated_by = _html.escape(current_user_impersonated_by)
     governance_audit_html = ''
@@ -8684,6 +8883,7 @@ def _build_fleet_html(devices: list[dict], shadow: list[dict] | None = None,
         return 'r-pass'
 
     rows = ''
+    device_scope_query = ('?' + urlencode({'client_org': client_org_id or '__unassigned__'})) if client_org_id is not None else ''
     for d in devices:
         fail = d.get('fail_count', 0) or 0
         warn = d.get('warn_count', 0) or 0
@@ -8711,7 +8911,7 @@ def _build_fleet_html(devices: list[dict], shadow: list[dict] | None = None,
             <button class="scan-btn" id="sb-{did}" onclick="openScanModal(this.closest('tr').dataset.deviceId,this)">Scan ▾</button>
             <button class="scan-btn" id="ub-{did}" onclick="updateDevice(this.closest('tr').dataset.deviceId)"
                     style="margin-left:4px;color:#CA8A04;border-color:#D1D5DB">Update</button>
-            <a href="/fleet/device/{did_url}/dashboard" target="_blank"
+            <a href="/fleet/device/{did_url}/dashboard{_html.escape(device_scope_query, quote=True)}" target="_blank"
                style="margin-left:8px;background:#fff;border:1px solid #D1D5DB;color:#6B7280;
                       border-radius:6px;padding:3px 10px;font-size:12px;text-decoration:none;
                       display:inline-block;white-space:nowrap;font-weight:500"
@@ -8757,9 +8957,9 @@ def _build_fleet_html(devices: list[dict], shadow: list[dict] | None = None,
         ' class="scan-btn" style="color:#484f58;border-color:#21262d;font-size:12px;cursor:default">'
         '&#128274; Technical (Plus)</button>'
     )
-    _btn_technical_pdf = (
-        '<button class="scan-btn" onclick="rptDownloadPdf(\'technical\',this)"'
-        ' style="color:#3fb950;border-color:#238636;font-size:12px">&#8659; Download PDF</button>'
+    _btn_technical_csv = (
+        '<button class="scan-btn" onclick="rptDownloadCsv(\'technical\',this)"'
+        ' style="color:#3fb950;border-color:#238636;font-size:12px">&#8659; Download CSV</button>'
         '<button class="scan-btn" onclick="rptPreview(\'technical\')"'
         ' style="color:#8b949e;font-size:12px">&#128065; Preview</button>'
         if _has_technical_reports() else
@@ -8767,15 +8967,35 @@ def _build_fleet_html(devices: list[dict], shadow: list[dict] | None = None,
         '&#128274; Plus Plan Required</button>'
         '<div style="font-size:11px;color:#484f58;margin-top:8px">Contact sales@markai.io to upgrade</div>'
     )
+    _scoped_export_disabled = 'disabled title="Unavailable in an organization-scoped view"' if client_org_id is not None else ''
+    _mcp_card_attrs = ('aria-disabled="true" title="MCP reports are unavailable in an organization-scoped view"'
+                       if client_org_id is not None else
+                       'onclick="rptPreviewMcp(\'ciso\')" title="MCP servers and AI agent tool call exposure — click to open report"')
     _btn_mcp_technical = (
-        '<button class="scan-btn" onclick="rptDownloadMcpPdf(\'technical\',this)"'
-        ' style="color:#3fb950;border-color:#238636;font-size:12px">&#8659; Download PDF</button>'
-        '<button class="scan-btn" onclick="rptPreviewMcp(\'technical\')"'
+        f'<button {_scoped_export_disabled} class="scan-btn" onclick="rptDownloadMcpCsv(\'technical\',this)"'
+        ' style="color:#3fb950;border-color:#238636;font-size:12px">&#8659; Download CSV</button>'
+        f'<button {_scoped_export_disabled} class="scan-btn" onclick="rptPreviewMcp(\'technical\')"'
         ' style="color:#8b949e;font-size:12px">&#128065; Preview</button>'
         if _has_technical_reports() else
         '<button disabled class="scan-btn" style="color:#484f58;border-color:#21262d;font-size:12px;cursor:default">'
         '&#128274; Plus Plan Required</button>'
         '<div style="font-size:11px;color:#484f58;margin-top:8px">Contact sales@markai.io to upgrade</div>'
+    )
+    _evidence_dashboard_button = (
+        '<button disabled title="Unavailable in an organization-scoped view" class="scan-btn">Evidence Package (unavailable)</button>'
+        if client_org_id is not None else
+        '<button id="btn-evidence-export" class="scan-btn" onclick="downloadEvidencePackage(this)" style="color:#a371f7;border-color:#E5E7EB;font-size:12px">&#8659; Evidence Package</button>'
+        if _has_evidence_package() else
+        '<button disabled title="Evidence Package requires a Plus license" class="scan-btn" style="color:#9CA3AF;border-color:#F3F4F6;font-size:12px;cursor:default">&#128274; Evidence Pkg (Plus)</button>'
+    )
+    _evidence_report_button = (
+        '<button disabled title="Unavailable in an organization-scoped view" class="scan-btn">Evidence Package (unavailable)</button>'
+        if client_org_id is not None else
+        '<button id="btn-evidence-export-rpt" class="scan-btn" onclick="downloadEvidencePackage(this)" style="color:#a371f7;border-color:#6e40c9;font-size:12px">&#8659; Download ZIP</button>'
+        if _has_evidence_package() else
+        '<button class="scan-btn" disabled style="color:#6B7280;border-color:#E5E7EB;font-size:12px;cursor:not-allowed;opacity:.55">&#128274; Plus Plan Required</button>'
+        + ('<div style="font-size:11px;color:#f0a500;margin-top:8px">&#9888; Available in evaluation — upgrade to Plus for production use.</div>'
+           if _is_demo() else '<div style="font-size:11px;color:#f0a500;margin-top:8px">&#9888; Evidence Package is a Plus plan feature. Contact sales@markai.io to upgrade.</div>')
     )
 
     return f"""<!DOCTYPE html>
@@ -8936,6 +9156,7 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
       <div id="fleet-section" style="display:block">
         <button class="sb-item" id="nav-shadow" onclick="navTo('shadow')">&#9888; Shadow AI</button>
         <button class="sb-item" id="nav-endpoint-ai" onclick="navTo('endpoint-ai')">&#129302; Endpoint AI</button>
+        <button class="sb-item" id="nav-agent-registry" onclick="navTo('agent-registry')">Agent Registry</button>
         <button class="sb-item" id="nav-network-assets" onclick="navTo('network-assets')">&#127760; Network Inventory</button>
         <button class="sb-item" id="nav-inventory" onclick="navTo('inventory')">&#129302; AI Asset Inventory</button>
         <button class="sb-item" id="nav-spend" onclick="navTo('spend')">&#128176; AI Spend</button>
@@ -9006,17 +9227,17 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
   <div class="stat-row">
     <div class="scard" id="sf-all" onclick="window.open('/','_blank')" title="Open all devices in new tab">
       <div class="scard-n c-blue" id="sc-count">{len(devices)}</div><div class="scard-l">Devices</div></div>
-    <div class="scard" id="sf-fail" onclick="window.open('/api/fleet/report?tier=ciso&amp;sev=ch&amp;fmt=html','_blank')" title="View Critical &amp; High severity findings only">
+    <div class="scard" id="sf-fail" onclick="openSeverityReport('ch')" title="View Critical &amp; High severity findings only">
       <div class="scard-n c-red" id="sc-fail">{_dash_ch}</div><div class="scard-l">Critical / High</div></div>
-    <div class="scard" id="sf-warn" onclick="window.open('/api/fleet/report?tier=ciso&amp;sev=med&amp;fmt=html','_blank')" title="View Medium severity findings only">
+    <div class="scard" id="sf-warn" onclick="openSeverityReport('med')" title="View Medium severity findings only">
       <div class="scard-n c-yellow" id="sc-warn">{_dash_med}</div><div class="scard-l">Medium</div></div>
-    <div class="scard" id="sf-pass" onclick="window.open('/api/fleet/report?tier=ciso&amp;sev=li&amp;fmt=html','_blank')" title="View Low and Informational findings only">
+    <div class="scard" id="sf-pass" onclick="openSeverityReport('li')" title="View Low and Informational findings only">
       <div class="scard-n c-blue" id="sc-pass">{_dash_li}</div><div class="scard-l">Low / Info</div></div>
     <div class="scard" id="sf-shadow" onclick="document.getElementById('shadow-section').scrollIntoView({{behavior:'smooth'}})" title="Unmanaged AI devices discovered on your network — click to view">
       <div class="scard-n" id="sc-shadow" style="color:#a371f7">{len(shadow)}</div><div class="scard-l">Shadow AI</div></div>
     <div class="scard" id="sf-endpoint-ai" onclick="document.getElementById('endpoint-ai-section').scrollIntoView({{behavior:'smooth'}})" title="AI tools discovered on endpoints — click to view">
       <div class="scard-n" id="sc-endpoint-ai" style="color:#DC2626">{_ai_total}</div><div class="scard-l">Endpoint AI Tools</div></div>
-    <div class="scard" id="sf-mcp" onclick="window.open('/api/fleet/mcp/report?tier=ciso','_blank')" title="MCP servers and AI agent tool call exposure — click to open report">
+    <div class="scard" id="sf-mcp" {_mcp_card_attrs}>
       <div class="scard-n" id="sc-mcp" style="color:#4F46E5">{len(mcp)}</div><div class="scard-l">MCP Servers</div></div>
   </div>
 
@@ -9035,7 +9256,7 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
       <button onclick="openReport('ciso')" class="scan-btn"
          style="color:#4F46E5;border-color:#E5E7EB;font-size:12px">&#9654; CISO Report</button>
       {_btn_technical_report}
-      {'<button id="btn-evidence-export" class="scan-btn" onclick="downloadEvidencePackage(this)" style="color:#a371f7;border-color:#E5E7EB;font-size:12px">&#8659; Evidence Package</button>' if _has_evidence_package() else '<button disabled title="Evidence Package requires a Plus license" class="scan-btn" style="color:#9CA3AF;border-color:#F3F4F6;font-size:12px;cursor:default">&#128274; Evidence Pkg (Plus)</button>'}
+      {_evidence_dashboard_button}
       <div style="position:relative;display:inline-block">
         <button id="scan-profile-btn" onclick="toggleScanProfileMenu(event)" class="form-select" style="font-size:12px;padding:3px 10px;height:28px;cursor:pointer;min-width:160px;text-align:left;background:#fff">Customer default &#9660;</button>
         <div id="scan-profile-menu" style="display:none;position:absolute;top:31px;left:0;z-index:200;background:#fff;border:1px solid #E5E7EB;border-radius:6px;box-shadow:0 4px 16px rgba(0,0,0,0.12);padding:8px 12px;min-width:240px">
@@ -9148,6 +9369,25 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
   <p style="font-size:12px;color:#6B7280">Running counts reflect stored last reports, including stale entries, not real-time activity. Row freshness uses server time: reports older than 900 seconds show Unknown (stale); missing, invalid, or future report times show Unknown.</p>
   {governance_audit_html}
    </div>
+
+    <div class="page" id="page-agent-registry" data-can-edit="{1 if current_user_role in ('admin', 'customer_admin', 'super_admin') else 0}">
+      <div class="sec-hdr">Agent Identity Registry</div>
+      <p>Based on reported observations only; coverage is incomplete. MCP observations older than 24 hours require review. Approval does not verify identity or security posture.</p>
+      <p id="agent-registry-status" role="status">Select this page to load the registry.</p>
+      <div style="overflow-x:auto"><table class="dev-table"><thead><tr><th>Identity</th><th>Type / version</th><th>Endpoint</th><th>Observation</th><th>Owner</th><th>Purpose</th><th>Approval</th><th>Last seen</th><th>Action</th></tr></thead><tbody id="agent-registry-rows"></tbody></table></div>
+      <button type="button" id="agent-registry-prev" onclick="loadAgentRegistry(Math.max(0, agentRegistryOffset-100))">Previous</button>
+      <button type="button" id="agent-registry-next" onclick="loadAgentRegistry(agentRegistryNext)">Next</button>
+      <div id="agent-registry-audit-controls" hidden style="margin-top:20px">
+        <div class="sec-hdr">Audit and Legal Hold</div>
+        <p>Choose a client organization before managing its audit history or legal hold.</p>
+        <button type="button" onclick="loadAgentRegistryAudit(0)">View audit history</button>
+        <button type="button" onclick="setAgentRegistryHold(true)">Place legal hold</button>
+        <button type="button" onclick="setAgentRegistryHold(false)">Release legal hold</button>
+        <p id="agent-registry-audit-status" role="status"></p>
+        <ol id="agent-registry-audit-events"></ol>
+        <button type="button" id="agent-registry-audit-next" onclick="loadAgentRegistryAudit(agentRegistryAuditNext)" disabled>Next audit page</button>
+      </div>
+    </div>
 
     <div class="page" id="page-etmf">
     <div id="etmf-section" style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:8px">
@@ -10023,27 +10263,27 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
 
     <div style="background:#ffffff;border:1px solid #F3F4F6;border-radius:8px;padding:20px">
       <div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:6px">&#128200; Executive Summary</div>
-      <div style="font-size:12px;color:#6B7280;line-height:1.6;margin-bottom:16px">High-level posture for leadership. Fleet score, top risks, business context. No individual findings or technical detail.</div>
+      <div style="font-size:12px;color:#6B7280;line-height:1.6;margin-bottom:16px">Leadership preview with posture and business context. CSV contains aggregate device and finding-status counts only.</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="scan-btn" onclick="rptDownloadPdf('executive',this)" style="color:#16A34A;border-color:#238636;font-size:12px">&#8659; Download PDF</button>
+        <button class="scan-btn" onclick="rptDownloadCsv('executive',this)" style="color:#16A34A;border-color:#238636;font-size:12px">&#8659; Download CSV</button>
         <button class="scan-btn" onclick="rptPreview('executive')" style="color:#6B7280;font-size:12px">&#128065; Preview</button>
       </div>
     </div>
 
     <div style="background:#ffffff;border:1px solid #F3F4F6;border-radius:8px;padding:20px">
       <div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:6px">&#128203; CISO Report</div>
-      <div style="font-size:12px;color:#6B7280;line-height:1.6;margin-bottom:16px">Per-device FAIL and WARN findings grouped by severity. Risk exposure and compliance posture. No remediation steps.</div>
+      <div style="font-size:12px;color:#6B7280;line-height:1.6;margin-bottom:16px">CISO preview covers risk and compliance posture. CSV contains per-device FAIL and WARN findings by default; active filters can include other statuses. Details and remediation are excluded.</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="scan-btn" onclick="rptDownloadPdf('ciso',this)" style="color:#16A34A;border-color:#238636;font-size:12px">&#8659; Download PDF</button>
+        <button class="scan-btn" onclick="rptDownloadCsv('ciso',this)" style="color:#16A34A;border-color:#238636;font-size:12px">&#8659; Download CSV</button>
         <button class="scan-btn" onclick="rptPreview('ciso')" style="color:#6B7280;font-size:12px">&#128065; Preview</button>
       </div>
     </div>
 
     <div style="background:#ffffff;border:1px solid #F3F4F6;border-radius:8px;padding:20px">
       <div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:6px">&#128295; Technical Report</div>
-      <div style="font-size:12px;color:#6B7280;line-height:1.6;margin-bottom:16px">All findings including pass/fail/warn with full details and step-by-step remediation for each check. For security engineers.</div>
+      <div style="font-size:12px;color:#6B7280;line-height:1.6;margin-bottom:16px">All recorded findings, including any available details and remediation, for security engineers.</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        {_btn_technical_pdf}
+        {_btn_technical_csv}
       </div>
     </div>
   </div>
@@ -10053,27 +10293,25 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
 
     <div style="background:#ffffff;border:1px solid #F3F4F6;border-radius:8px;padding:20px">
       <div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:6px">&#127466;&#127482; EU AI Act Readiness</div>
-      <div style="font-size:12px;color:#6B7280;line-height:1.6;margin-bottom:12px">Compliance readiness report mapping scan findings to EU AI Act articles (Art. 9–53). Export as PDF or CSV — generated server-side, not a browser print (Safari's print-to-PDF was producing blank pages).</div>
+      <div style="font-size:12px;color:#6B7280;line-height:1.6;margin-bottom:12px">Compliance readiness report mapping scan findings to EU AI Act articles (Art. 9–53). Export as CSV.</div>
       <input id="euai-org-name" class="form-input" type="text" placeholder="Organization name for this report"
              style="font-size:12px;margin-bottom:10px;max-width:280px"
              onchange="localStorage.setItem('euai_org_name', this.value)">
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button class="scan-btn" onclick="openEuaiReport('html')" style="color:#4F46E5;border-color:#C7D2FE;font-size:12px">&#128065; Preview</button>
-        <button class="scan-btn" onclick="openEuaiReport('pdf')" style="color:#16A34A;border-color:#238636;font-size:12px">&#8659; Download PDF</button>
         <button class="scan-btn" onclick="openEuaiReport('csv')" style="color:#CA8A04;border-color:#FDE68A;font-size:12px">&#8659; Download CSV</button>
       </div>
     </div>
 
     <div style="background:#ffffff;border:1px solid #F3F4F6;border-radius:8px;padding:20px">
       <div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:6px">&#129302; AI Bill of Materials</div>
-       <div style="font-size:12px;color:#6B7280;line-height:1.6;margin-bottom:12px">Complete inventory of AI models, packages, developer tools, and SaaS services detected across the fleet. JSON supports automation, CSV supports audits and spreadsheets, and PDF is suitable for review and sharing.</div>
+       <div style="font-size:12px;color:#6B7280;line-height:1.6;margin-bottom:12px">Complete inventory of AI models, packages, developer tools, and SaaS services detected across the fleet. JSON supports automation and CSV supports audits and spreadsheets.</div>
       <input id="aibom-org-name" class="form-input" type="text" placeholder="Organization name for this report"
              style="font-size:12px;margin-bottom:10px;max-width:280px"
              onchange="localStorage.setItem('aibom_org_name', this.value)">
       <div style="display:flex;gap:8px;flex-wrap:wrap">
          <button class="scan-btn" onclick="openAibomReport('html')" style="color:#4F46E5;border-color:#C7D2FE;font-size:12px">&#128065; Preview</button>
          <button class="scan-btn" onclick="openAibomReport('json')" style="color:#16A34A;border-color:#238636;font-size:12px">&#8659; Download JSON</button>
-         <button class="scan-btn" onclick="openAibomReport('pdf')" style="color:#16A34A;border-color:#238636;font-size:12px">&#8659; Download PDF</button>
          <button class="scan-btn" onclick="openAibomReport('csv')" style="color:#CA8A04;border-color:#FDE68A;font-size:12px">&#8659; Download CSV</button>
       </div>
     </div>
@@ -10085,25 +10323,25 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
 
     <div style="background:#ffffff;border:1px solid #F3F4F6;border-radius:8px;padding:20px">
       <div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:6px">&#128279; Executive — Agent Risk</div>
-      <div style="font-size:12px;color:#6B7280;line-height:1.6;margin-bottom:16px">Business risk summary of AI agent tool exposure. No server inventory or technical detail. Safe for board-level distribution.</div>
+      <div style="font-size:12px;color:#6B7280;line-height:1.6;margin-bottom:16px">Business risk preview. CSV contains aggregate server and authentication counts only, without server inventory.</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="scan-btn" onclick="rptDownloadMcpPdf('executive',this)" style="color:#16A34A;border-color:#238636;font-size:12px">&#8659; Download PDF</button>
-        <button class="scan-btn" onclick="rptPreviewMcp('executive')" style="color:#6B7280;font-size:12px">&#128065; Preview</button>
+        <button {_scoped_export_disabled} class="scan-btn" onclick="rptDownloadMcpCsv('executive',this)" style="color:#16A34A;border-color:#238636;font-size:12px">&#8659; Download CSV</button>
+        <button {_scoped_export_disabled} class="scan-btn" onclick="rptPreviewMcp('executive')" style="color:#6B7280;font-size:12px">&#128065; Preview</button>
       </div>
     </div>
 
     <div style="background:#ffffff;border:1px solid #F3F4F6;border-radius:8px;padding:20px">
       <div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:6px">&#128279; CISO — Agent Governance</div>
-      <div style="font-size:12px;color:#6B7280;line-height:1.6;margin-bottom:16px">Full MCP server inventory, auth status, OWASP Agentic AI risks, and EU AI Act exposure mapping. No remediation steps.</div>
+      <div style="font-size:12px;color:#6B7280;line-height:1.6;margin-bottom:16px">Governance preview includes risk mappings. CSV contains server inventory, tools, and auth status without remediation or process details.</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="scan-btn" onclick="rptDownloadMcpPdf('ciso',this)" style="color:#16A34A;border-color:#238636;font-size:12px">&#8659; Download PDF</button>
-        <button class="scan-btn" onclick="rptPreviewMcp('ciso')" style="color:#6B7280;font-size:12px">&#128065; Preview</button>
+        <button {_scoped_export_disabled} class="scan-btn" onclick="rptDownloadMcpCsv('ciso',this)" style="color:#16A34A;border-color:#238636;font-size:12px">&#8659; Download CSV</button>
+        <button {_scoped_export_disabled} class="scan-btn" onclick="rptPreviewMcp('ciso')" style="color:#6B7280;font-size:12px">&#128065; Preview</button>
       </div>
     </div>
 
     <div style="background:#ffffff;border:1px solid #F3F4F6;border-radius:8px;padding:20px">
       <div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:6px">&#128279; Technical — Per-Server Detail</div>
-      <div style="font-size:12px;color:#6B7280;line-height:1.6;margin-bottom:16px">Per-server auth status, exposed tools, high-risk tool flags, and remediation steps for each unauthenticated server.</div>
+      <div style="font-size:12px;color:#6B7280;line-height:1.6;margin-bottom:16px">Technical preview includes risk flags and guidance. CSV contains server inventory, tools, auth status, and recorded process and reporter details; it does not include remediation.</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         {_btn_mcp_technical}
       </div>
@@ -10113,9 +10351,9 @@ body{{background:#F9FAFB;color:#111827;font-family:ui-sans-serif,system-ui,sans-
   <div style="font-size:11px;font-weight:700;letter-spacing:.8px;text-transform:uppercase;color:#6B7280;margin-bottom:12px">Evidence &amp; Compliance</div>
   <div style="background:#ffffff;border:1px solid #F3F4F6;border-radius:8px;padding:20px;max-width:520px">
     <div style="font-size:15px;font-weight:700;color:#111827;margin-bottom:6px">&#128230; Evidence Package</div>
-    <div style="font-size:12px;color:#6B7280;line-height:1.6;margin-bottom:6px">Complete audit bundle for compliance review: cover letter, findings CSV, signed fleet PDF, per-device JSON reports, and cryptographic manifest.</div>
-    <div style="font-size:12px;color:#6B7280;margin-bottom:16px">Contents are cryptographically signed with HMAC-SHA256 — tamper-evident for auditor submission.</div>
-    {'<button id="btn-evidence-export-rpt" class="scan-btn" onclick="downloadEvidencePackage(this)" style="color:#a371f7;border-color:#6e40c9;font-size:12px">&#8659; Download ZIP</button>' if _has_evidence_package() else '<button class="scan-btn" disabled style="color:#6B7280;border-color:#E5E7EB;font-size:12px;cursor:not-allowed;opacity:.55">&#128274; Plus Plan Required</button><div style="font-size:11px;color:#f0a500;margin-top:8px">{"&#9888; Available in evaluation — upgrade to Plus for production use." if _is_demo() else "&#9888; Evidence Package is a Plus plan feature. Contact sales@markai.io to upgrade."}</div>'}
+    <div style="font-size:12px;color:#6B7280;line-height:1.6;margin-bottom:6px">Complete audit bundle for compliance review: cover letter, findings CSV, per-device JSON reports, and cryptographic manifest.</div>
+    <div style="font-size:12px;color:#6B7280;margin-bottom:16px">Only signed_findings.json is HMAC-signed. Other ZIP files and manifest metadata are not covered. Verification requires authenticated access to the originating server and its key.</div>
+    {_evidence_report_button}
   </div>
   </div>
 
@@ -10301,6 +10539,114 @@ function toggleSbSection(id) {{
   }}
 }}
 
+let agentRegistryOffset = 0;
+let agentRegistryNext = null;
+let agentRegistryRequest = 0;
+const agentRegistryCanEdit = document.getElementById('page-agent-registry').dataset.canEdit === '1';
+document.getElementById('agent-registry-audit-controls').hidden = !agentRegistryCanEdit;
+let agentRegistryAuditNext = null;
+let agentRegistryAuditRequest = 0;
+let agentRegistryHoldBusy = false;
+function agentRegistryUrl(path) {{
+  const url = new URL(path, window.location.origin);
+  const org = new URL(window.location.href).searchParams.get('client_org');
+  if (org !== null) url.searchParams.set('client_org', org);
+  return url;
+}}
+async function loadAgentRegistry(offset) {{
+  const requestId = ++agentRegistryRequest;
+  const status = document.getElementById('agent-registry-status');
+  const rows = document.getElementById('agent-registry-rows');
+  status.textContent = 'Loading registry...';
+  try {{
+    const url = agentRegistryUrl('/api/fleet/agent-registry');
+    url.searchParams.set('limit', '100'); url.searchParams.set('offset', String(offset));
+    const response = await fetch(url);
+    if (!response.ok) throw new Error('Registry unavailable');
+    const result = await response.json();
+    if (!Array.isArray(result.items)) throw new Error('Invalid registry response');
+    if (requestId !== agentRegistryRequest) return;
+    rows.replaceChildren(); agentRegistryOffset = offset; agentRegistryNext = result.next_offset;
+    for (const item of result.items) {{
+      const tr = document.createElement('tr');
+      const mcpAuth = item.record_kind === 'mcp_server' ? ' / auth: ' + (item.mcp_servers?.[0]?.auth_status || 'unknown') : '';
+      const location = item.endpoint_location || {{}};
+      const tools = item.mcp_servers?.[0]?.tools;
+      const observation = item.record_kind === 'mcp_server'
+        ? ['host: ' + (location.host || 'unknown'), 'port: ' + (location.port ?? 'unknown'),
+           'tools: ' + (Array.isArray(tools) ? tools.join(', ') : 'unknown')].join(' | ')
+        : ['source: ' + (location.source || 'unknown'), 'path: ' + (location.install_path || 'unknown')].join(' | ');
+      const values = [item.agent_name, [item.record_kind, 'reported category: ' + item.agent_type,
+        item.agent_version || 'version unknown'].join(' / ') + mcpAuth,
+        location.hostname || item.device_id, observation, item.owner || 'Unassigned',
+        item.purpose || 'Not specified', item.approval_status + (item.observation_stale ? ' (stale observation)' : ''), item.last_seen ? new Date(item.last_seen*1000).toISOString() : 'Unknown'];
+      for (const value of values) {{ const td = document.createElement('td'); td.textContent = String(value ?? 'Unknown'); tr.appendChild(td); }}
+      const actions = document.createElement('td');
+      if (agentRegistryCanEdit && !item.observation_stale) {{
+        const button = document.createElement('button'); button.type = 'button'; button.textContent = 'Review';
+        button.addEventListener('click', () => reviewAgentIdentity(item)); actions.appendChild(button);
+      }}
+      tr.appendChild(actions); rows.appendChild(tr);
+    }}
+    status.textContent = result.items.length ? 'Showing reported observations; some agents may be missing.' : 'No current records. This does not prove there are no agents.';
+    document.getElementById('agent-registry-prev').disabled = offset === 0;
+    document.getElementById('agent-registry-next').disabled = result.next_offset === null;
+  }} catch (_) {{ if (requestId === agentRegistryRequest) {{ rows.replaceChildren(); status.textContent = 'Registry unavailable. Results are not shown.'; }} }}
+}}
+async function reviewAgentIdentity(item) {{
+  const owner = prompt('Owner', item.owner || ''); if (owner === null) return;
+  const purpose = prompt('Business purpose', item.purpose || ''); if (purpose === null) return;
+  const approval = prompt('Status: unapproved, under_review, or approved', item.approval_status); if (approval === null) return;
+  if (!['unapproved', 'under_review', 'approved'].includes(approval)) {{ alert('Invalid status'); return; }}
+  try {{
+    const response = await fetch(agentRegistryUrl('/api/fleet/agent-registry/' + encodeURIComponent(item.id)), {{
+      method: 'POST', headers: {{'Content-Type': 'application/json'}},
+      body: JSON.stringify({{owner: owner, purpose: purpose, approval_status: approval, observation_revision: item.observation_revision}})
+    }});
+    if (!response.ok) throw new Error('Update failed');
+    await loadAgentRegistry(agentRegistryOffset);
+  }} catch (_) {{ alert('Registry update failed. No changes are confirmed.'); }}
+}}
+async function loadAgentRegistryAudit(offset) {{
+  if (agentRegistryHoldBusy) return;
+  const requestId = ++agentRegistryAuditRequest;
+  const status = document.getElementById('agent-registry-audit-status');
+  status.textContent = 'Loading audit history; legal-hold state unknown.';
+  try {{
+    const url = agentRegistryUrl('/api/fleet/agent-registry/audit');
+    url.searchParams.set('limit', '100'); url.searchParams.set('offset', String(offset));
+    const response = await fetch(url);
+    if (!response.ok) throw new Error('Audit unavailable');
+    const result = await response.json();
+    if (!Array.isArray(result.events)) throw new Error('Invalid audit response');
+    if (requestId !== agentRegistryAuditRequest) return;
+    const list = document.getElementById('agent-registry-audit-events'); list.replaceChildren();
+    for (const event of result.events) {{
+      const li = document.createElement('li');
+      li.textContent = [event.changed_at, event.device_id, event.identity_key, event.field_name,
+        event.old_value, event.new_value, event.changed_by].join(' | ');
+      list.appendChild(li);
+    }}
+    agentRegistryAuditNext = result.next_offset;
+    document.getElementById('agent-registry-audit-next').disabled = result.next_offset === null;
+    status.textContent = 'Legal hold: ' + (result.hold_active ? 'active' : 'not active');
+  }} catch (_) {{ if (requestId === agentRegistryAuditRequest) status.textContent = 'Audit unavailable; legal-hold state unknown.'; }}
+}}
+async function setAgentRegistryHold(enabled) {{
+  if (agentRegistryHoldBusy) return;
+  if (!confirm(enabled ? 'Place a legal hold on this organization registry audit?' : 'Release this organization legal hold? Expired records may be deleted.')) return;
+  agentRegistryHoldBusy = true;
+  agentRegistryAuditRequest++;
+  document.getElementById('agent-registry-audit-status').textContent = 'Updating legal hold; state unknown.';
+  try {{
+    const response = await fetch(agentRegistryUrl('/api/fleet/agent-registry/audit-hold'), {{
+      method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{enabled: enabled}})
+    }});
+    if (!response.ok) throw new Error('Hold update failed');
+    agentRegistryHoldBusy = false;
+    await loadAgentRegistryAudit(0);
+  }} catch (_) {{ agentRegistryHoldBusy = false; document.getElementById('agent-registry-audit-status').textContent = 'Hold update failed; legal-hold state unknown.'; }}
+}}
 function navTo(page) {{
   document.querySelectorAll('.page').forEach(function(n) {{ n.classList.remove('active'); }});
   document.querySelectorAll('.sb-item').forEach(function(n) {{ n.classList.remove('sb-active'); }});
@@ -10323,6 +10669,7 @@ function navTo(page) {{
   if (page === 'users') {{ loadUsers(); loadCustomerInfo(); }}
   if (page === 'alerts') {{ loadActiveIssues(); loadAlertEvents(); }}
    if (page === 'network-assets') {{ loadNetworkAssetScans(); }}
+   if (page === 'agent-registry') {{ loadAgentRegistry(0); }}
    if (page === 'spend') {{ loadSpend(); }}
     if (page === 'ai-optimization') {{ loadAIOptimization(); }}
     if (page === 'protected-files') {{ loadProtectedPaths(); loadAccessEvents(); loadPFAuditLog(); loadPFChainStatus(); }}
@@ -10345,6 +10692,10 @@ function navTo(page) {{
     }}
   }}
 }}
+setInterval(function() {{
+  const registry = document.getElementById('page-agent-registry');
+  if (!document.hidden && registry?.classList.contains('active')) loadAgentRegistry(agentRegistryOffset);
+}}, 30000);
 setInterval(function() {{
   const alertsPage = document.getElementById('page-alerts');
   if (document.hidden || !alertsPage?.classList.contains('active')) return;
@@ -11436,6 +11787,8 @@ async function refreshMcp() {{
 
 async function selectDevice(id) {{
   navTo('findings');
+  const deviceOrg = typeof window === 'undefined' ? '' : new URLSearchParams(window.location.search).get('client_org');
+  const deviceScope = deviceOrg ? '?client_org=' + encodeURIComponent(deviceOrg) : '';
   const sel = document.getElementById('findings-device-sel');
   if (sel && sel.value !== id) sel.value = id;
   const panel = document.getElementById('detail-panel');
@@ -11455,17 +11808,17 @@ async function selectDevice(id) {{
       </div>
       <div style="display:flex;gap:8px;align-items:center">
         <span id="dash-title" style="font-size:12px;color:#6B7280"></span>
-        <a id="dash-ext" href="/fleet/device/${{esc(encodeURIComponent(id))}}/dashboard" target="_blank"
+        <a id="dash-ext" href="/fleet/device/${{esc(encodeURIComponent(id))}}/dashboard${{esc(deviceScope)}}" target="_blank"
            style="font-size:11px;color:#4F46E5;text-decoration:none">open in new tab ↗</a>
-        <a href="/fleet/device/${{esc(encodeURIComponent(id))}}/report.pdf"
-           style="font-size:11px;color:#16A34A;text-decoration:none">&#8659; Download PDF</a>
+        <a href="/fleet/device/${{esc(encodeURIComponent(id))}}/report.csv${{esc(deviceScope)}}"
+           style="font-size:11px;color:#16A34A;text-decoration:none">&#8659; Download CSV</a>
         <button onclick="closeDevice()"
                 style="background:none;border:1px solid #E5E7EB;color:#6B7280;
                        border-radius:4px;padding:2px 9px;font-size:12px;cursor:pointer">✕</button>
       </div>
     </div>
     <div id="device-dash-pane">
-      <iframe src="/fleet/device/${{esc(encodeURIComponent(id))}}/dashboard"
+      <iframe src="/fleet/device/${{esc(encodeURIComponent(id))}}/dashboard${{esc(deviceScope)}}"
               style="width:100%;height:calc(100vh - 280px);min-height:580px;
                      border:none;display:block;border-radius:0 0 8px 8px">
       </iframe>
@@ -11474,7 +11827,7 @@ async function selectDevice(id) {{
       <div id="trend-chart" style="color:#6B7280;font-size:13px">Loading trend data…</div>
     </div>`;
   try {{
-    const r = await fetch('/api/devices/' + encodeURIComponent(id));
+    const r = await fetch('/api/devices/' + encodeURIComponent(id) + deviceScope);
     if (r.ok) {{
       const d = await r.json();
       const el = document.getElementById('dash-title');
@@ -11508,7 +11861,7 @@ async function showTrendTab(id) {{
   if (!chart) return;
   chart.textContent = 'Loading…';
   try {{
-    const r = await fetch('/fleet/device/' + encodeURIComponent(id) + '/timeseries.json');
+    const r = await fetch('/fleet/device/' + encodeURIComponent(id) + '/timeseries.json' + _rptOrgParam().replace(/^&/, '?'));
     const data = await r.json();
     chart.innerHTML = renderTrendChart(data.points || []);
   }} catch (e) {{
@@ -11584,26 +11937,45 @@ function _rptProfileParam() {{
   const checked = [...document.querySelectorAll('.rpt-profile:checked')].map(c => c.value);
   return checked.length ? '&profile=' + checked.join(',') : '';
 }}
+function _rptOrgParam() {{
+  const org = new URLSearchParams(window.location.search).get('client_org');
+  return org ? '&client_org=' + encodeURIComponent(org) : '';
+}}
+function _rptFilterParam() {{
+  const current = new URLSearchParams(window.location.search);
+  const filters = new URLSearchParams();
+  for (const key of ['status', 'sev']) if (current.has(key)) filters.set(key, current.get(key));
+  return filters.toString() ? '&' + filters.toString() : '';
+}}
+function openSeverityReport(severity) {{
+  const url = new URL('/api/fleet/report', window.location.origin);
+  url.searchParams.set('tier', 'ciso');
+  url.searchParams.set('sev', severity);
+  url.searchParams.set('fmt', 'html');
+  const org = new URLSearchParams(window.location.search).get('client_org');
+  if (org) url.searchParams.set('client_org', org);
+  window.open(url.pathname + url.search, '_blank');
+}}
 function openReport(tier) {{
-  window.open('/api/fleet/report?tier=' + tier + '&fmt=html' + _rptProfileParam(), '_blank');
+  window.open('/api/fleet/report?tier=' + tier + '&fmt=html' + _rptProfileParam() + _rptOrgParam() + _rptFilterParam(), '_blank');
 }}
 function rptPreview(tier) {{
-  window.open('/api/fleet/report?tier=' + tier + '&fmt=html' + _rptProfileParam(), '_blank');
+  window.open('/api/fleet/report?tier=' + tier + '&fmt=html' + _rptProfileParam() + _rptOrgParam() + _rptFilterParam(), '_blank');
 }}
 function rptPreviewMcp(tier) {{
-  window.open('/api/fleet/mcp/report?tier=' + tier, '_blank');
+  window.open('/api/fleet/mcp/report?tier=' + tier + _rptOrgParam(), '_blank');
 }}
-async function rptDownloadPdf(tier, btn) {{
+async function rptDownloadCsv(tier, btn) {{
   const orig = btn.textContent;
   btn.disabled = true; btn.textContent = 'Generating…';
   try {{
-    const r = await fetch('/api/fleet/report?tier=' + tier + '&fmt=pdf' + _rptProfileParam());
+    const r = await fetch('/api/fleet/report?tier=' + tier + '&fmt=csv&csv_view=tiered' + _rptProfileParam() + _rptOrgParam() + _rptFilterParam());
     if (!r.ok) {{ alert('Report failed: ' + await r.text().catch(() => r.status)); return; }}
     const blob = await r.blob();
-    if (!blob.size) {{ alert('Server returned an empty PDF — check server log.'); return; }}
+    if (!blob.size) {{ alert('Server returned an empty CSV — check server log.'); return; }}
     const a = Object.assign(document.createElement('a'), {{
       href: URL.createObjectURL(blob),
-      download: 'sentinel_fleet_' + tier + '.pdf'
+      download: 'sentinel_fleet_' + tier + '.csv'
     }});
     document.body.appendChild(a); a.click();
     document.body.removeChild(a);
@@ -11611,17 +11983,17 @@ async function rptDownloadPdf(tier, btn) {{
   }} catch(e) {{ alert('Download error: ' + e); }}
   finally {{ btn.disabled = false; btn.textContent = orig; }}
 }}
-async function rptDownloadMcpPdf(tier, btn) {{
+async function rptDownloadMcpCsv(tier, btn) {{
   const orig = btn.textContent;
   btn.disabled = true; btn.textContent = 'Generating…';
   try {{
-    const r = await fetch('/api/fleet/mcp/report?tier=' + tier + '&fmt=pdf');
+    const r = await fetch('/api/fleet/mcp/report?tier=' + tier + '&fmt=csv' + _rptOrgParam());
     if (!r.ok) {{ alert('Report failed: ' + await r.text().catch(() => r.status)); return; }}
     const blob = await r.blob();
-    if (!blob.size) {{ alert('Server returned an empty PDF — check server log.'); return; }}
+    if (!blob.size) {{ alert('Server returned an empty CSV — check server log.'); return; }}
     const a = Object.assign(document.createElement('a'), {{
       href: URL.createObjectURL(blob),
-      download: 'sentinel_mcp_' + tier + '.pdf'
+      download: 'sentinel_mcp_' + tier + '.csv'
     }});
     document.body.appendChild(a); a.click();
     document.body.removeChild(a);
@@ -11635,7 +12007,7 @@ async function downloadFleetReport(tier, btn) {{
   btn.disabled = true;
   btn.textContent = 'Generating…';
   try {{
-    const r = await fetch('/api/fleet/report?tier=' + tier + '&fmt=pdf');
+    const r = await fetch('/api/fleet/report?tier=' + tier + '&fmt=csv&csv_view=tiered' + _rptOrgParam() + _rptFilterParam());
     if (!r.ok) {{
       const msg = await r.text().catch(() => r.status);
       alert('Report failed: ' + msg);
@@ -11643,13 +12015,13 @@ async function downloadFleetReport(tier, btn) {{
     }}
     const blob = await r.blob();
     if (blob.size === 0) {{
-      alert('Server returned an empty PDF. Check .sentinel.log for details.');
+      alert('Server returned an empty CSV. Check .sentinel.log for details.');
       return;
     }}
     const url  = URL.createObjectURL(blob);
     const a    = document.createElement('a');
     a.href     = url;
-    a.download = 'sentinel_fleet_' + tier + '.pdf';
+    a.download = 'sentinel_fleet_' + tier + '.csv';
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -12590,7 +12962,7 @@ async function downloadEvidencePackage(btn) {{
   btn.disabled = true;
   btn.textContent = 'Building…';
   try {{
-    const p = _rptProfileParam().replace('&profile=','?profile=');
+    const p = (_rptProfileParam() + _rptOrgParam()).replace(/^&/, '?');
     const r = await fetch('/api/fleet/evidence-export' + p);
     if (!r.ok) {{ alert('Export failed: ' + await r.text().catch(() => r.status)); return; }}
     const blob = await r.blob();
@@ -14592,6 +14964,8 @@ def main():
         except Exception as _re:
             log.error('client org report scheduler error: %s', _re)
 
+    audit_prune_days = {}
+
     def _schedule_ticker():
         import time as _t
         while True:
@@ -14602,6 +14976,11 @@ def main():
                 for cid in cids:
                     try:
                         _st = _get_store(cid)
+                        _st.expire_stale_mcp_approvals()
+                        today = datetime.now(timezone.utc).date()
+                        if audit_prune_days.get(cid) != today:
+                            _st.prune_agent_registry_audit()
+                            audit_prune_days[cid] = today
                         for sched in _st.get_due_schedules():
                             device_id = sched.get('device_id', 'all')
                             if device_id == 'all':

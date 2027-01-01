@@ -91,7 +91,7 @@ def test_pinned_admin_denied_customer_wide_mutations(handler, path):
     handler._store.assert_not_called()
 
 
-@pytest.mark.parametrize('method', ['_serve_device_dashboard', '_serve_device_pdf', '_api_device_report', '_api_device_timeseries'])
+@pytest.mark.parametrize('method', ['_serve_device_dashboard', '_serve_device_csv', '_api_device_report', '_api_device_timeseries'])
 @pytest.mark.parametrize('role', ['admin', 'viewer', 'client_viewer'])
 def test_device_reads_reject_cross_org_before_report_access(handler, store, monkeypatch, method, role):
     handler.user.update(role=role, client_org_id='org-a')

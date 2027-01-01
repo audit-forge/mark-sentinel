@@ -951,9 +951,7 @@ def _send_email(cfg: dict, subject: str, body: str) -> bool:
 def send_email_with_attachment(cfg: dict, to_addr: str, subject: str, body_text: str,
                                 attachment_bytes: bytes, attachment_filename: str) -> bool:
     """Same SMTP config shape as _send_email's 'email' block, but delivers
-    to an explicit recipient (to_addr) with a binary attachment — used for
-    scheduled per-client PDF report delivery, where the recipient is the
-    client org's own report_email, not the customer-wide alert 'to'."""
+    to an explicit recipient (to_addr) with a binary attachment."""
     host      = cfg.get('smtp_host', 'smtp.gmail.com')
     port      = int(cfg.get('smtp_port', 587))
     user      = cfg.get('smtp_user', '')

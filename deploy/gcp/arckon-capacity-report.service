@@ -1,0 +1,21 @@
+[Unit]
+OnFailure=arckon-maintenance-notify@%n.service
+Description=Arckon host capacity report (no scratch deletion)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+ExecStart=/opt/sentinel/venv/bin/python -I -B /opt/sentinel/scripts/host_capacity_maintenance.py report
+TimeoutStartSec=5min
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/arckon-maintenance /opt/arckon-deploy/poll.lock /opt/arckon-deploy/deploy.lock
+ProtectHome=yes
+PrivateTmp=true
+Nice=10
+IOSchedulingClass=idle
+# Host PID namespace and unrestricted host /proc are required. No PrivateUsers,
+# ProtectProc, ProcSubset, or PrivatePIDs; process paths never enter the journal.
