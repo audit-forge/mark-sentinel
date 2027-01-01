@@ -4162,9 +4162,15 @@ load();
             limit, offset = int(params.get('limit', ['100'])[0]), int(params.get('offset', ['0'])[0])
             if not 1 <= limit <= 200 or not 0 <= offset <= 1000000:
                 raise ValueError('invalid pagination')
+            cursor_raw = params.get('cursor', [None])[0]
+            cursor = int(cursor_raw) if cursor_raw not in (None, '') else None
+            if cursor is not None and not 0 <= cursor <= 2**63 - 1:
+                raise ValueError('invalid cursor')
             store = self._agent_registry_store()
-            events = store.list_agent_registry_audit(scope, limit=limit + 1, offset=offset)
-            self._json({'events': events[:limit], 'next_offset': offset + limit if len(events) > limit else None,
+            events = store.list_agent_registry_audit(scope, limit=limit + 1, offset=offset, cursor=cursor)
+            next_cursor = events[limit - 1]['event_seq'] if len(events) > limit and limit > 0 else None
+            self._json({'events': events[:limit], 'next_cursor': next_cursor,
+                        'next_offset': offset + limit if len(events) > limit else None,
                         'hold_active': store.agent_registry_audit_hold_active(scope)})
         except _TenantScopeError:
             self._json({'error': 'forbidden or explicit scope required'}, 403)

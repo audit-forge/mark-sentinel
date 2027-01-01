@@ -584,7 +584,8 @@ class AgentStore:
                     old_value TEXT NOT NULL DEFAULT '',
                     new_value TEXT NOT NULL DEFAULT '',
                     changed_by TEXT NOT NULL,
-                    changed_at INTEGER NOT NULL
+                    changed_at INTEGER NOT NULL,
+                    event_seq INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS agent_identity_registry_audit_archive (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -597,7 +598,8 @@ class AgentStore:
                     changed_by TEXT NOT NULL,
                     changed_at INTEGER NOT NULL,
                     archived_at INTEGER NOT NULL,
-                    legal_hold INTEGER NOT NULL DEFAULT 0
+                    legal_hold INTEGER NOT NULL DEFAULT 0,
+                    event_seq INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS agent_registry_audit_holds (
                     client_org_id TEXT PRIMARY KEY,
@@ -609,24 +611,31 @@ class AgentStore:
                     client_org_id TEXT NOT NULL,
                     enabled INTEGER NOT NULL,
                     changed_by TEXT NOT NULL,
-                    changed_at INTEGER NOT NULL
+                    changed_at INTEGER NOT NULL,
+                    event_seq INTEGER NOT NULL DEFAULT 0
                 );
                 DROP TRIGGER IF EXISTS archive_agent_registry_audit_before_delete;
                 CREATE TRIGGER archive_agent_registry_audit_before_delete
                 BEFORE DELETE ON agent_identity_registry
                 BEGIN
                     INSERT INTO agent_identity_registry_audit
-                        (registry_id, field_name, old_value, new_value, changed_by, changed_at)
+                        (registry_id, field_name, old_value, new_value, changed_by, changed_at, event_seq)
                     SELECT OLD.id, 'approval_status', 'approved', 'under_review', 'system:mcp-expired',
-                           CAST(strftime('%s','now') AS INTEGER)
+                           CAST(strftime('%s','now') AS INTEGER),
+                           (SELECT next_value FROM audit_event_seq)
+                    WHERE OLD.identity_key LIKE 'mcp-server:%' AND OLD.approval_status='approved'
+                      AND (OLD.last_seen < CAST(strftime('%s','now') AS INTEGER) - 86400
+                           OR OLD.last_seen > CAST(strftime('%s','now') AS INTEGER));
+                    UPDATE audit_event_seq SET next_value = next_value + 1
                     WHERE OLD.identity_key LIKE 'mcp-server:%' AND OLD.approval_status='approved'
                       AND (OLD.last_seen < CAST(strftime('%s','now') AS INTEGER) - 86400
                            OR OLD.last_seen > CAST(strftime('%s','now') AS INTEGER));
                     INSERT INTO agent_identity_registry_audit_archive
                         (client_org_id, device_id, identity_key, field_name, old_value,
-                         new_value, changed_by, changed_at, archived_at)
+                         new_value, changed_by, changed_at, archived_at, event_seq)
                     SELECT OLD.client_org_id, OLD.device_id, OLD.identity_key, field_name,
-                           old_value, new_value, changed_by, changed_at, CAST(strftime('%s','now') AS INTEGER)
+                           old_value, new_value, changed_by, changed_at,
+                           CAST(strftime('%s','now') AS INTEGER), event_seq
                     FROM agent_identity_registry_audit WHERE registry_id=OLD.id ORDER BY id;
                     DELETE FROM agent_identity_registry_audit WHERE registry_id=OLD.id;
                 END;
@@ -642,22 +651,38 @@ class AgentStore:
                 WHEN COALESCE(OLD.client_org_id, '') != COALESCE(NEW.client_org_id, '')
                 BEGIN
                     INSERT INTO agent_identity_registry_audit
-                        (registry_id, field_name, old_value, new_value, changed_by, changed_at)
+                        (registry_id, field_name, old_value, new_value, changed_by, changed_at, event_seq)
                     SELECT id, 'approval_status', approval_status, 'unapproved', 'system:device-reassignment',
-                           CAST(strftime('%s','now') AS INTEGER)
+                           CAST(strftime('%s','now') AS INTEGER),
+                           (SELECT next_value FROM audit_event_seq) + ROW_NUMBER() OVER (ORDER BY id) - 1
                     FROM agent_identity_registry WHERE device_id=OLD.device_id AND approval_status != 'unapproved';
+                    UPDATE audit_event_seq SET next_value = next_value + (
+                        SELECT COUNT(*) FROM agent_identity_registry
+                        WHERE device_id=OLD.device_id AND approval_status != 'unapproved');
                     INSERT INTO agent_identity_registry_audit
-                        (registry_id, field_name, old_value, new_value, changed_by, changed_at)
-                    SELECT id, 'owner', owner, '', 'system:device-reassignment', CAST(strftime('%s','now') AS INTEGER)
+                        (registry_id, field_name, old_value, new_value, changed_by, changed_at, event_seq)
+                    SELECT id, 'owner', owner, '', 'system:device-reassignment', CAST(strftime('%s','now') AS INTEGER),
+                           (SELECT next_value FROM audit_event_seq) + ROW_NUMBER() OVER (ORDER BY id) - 1
                     FROM agent_identity_registry WHERE device_id=OLD.device_id AND owner != '';
+                    UPDATE audit_event_seq SET next_value = next_value + (
+                        SELECT COUNT(*) FROM agent_identity_registry
+                        WHERE device_id=OLD.device_id AND owner != '');
                     INSERT INTO agent_identity_registry_audit
-                        (registry_id, field_name, old_value, new_value, changed_by, changed_at)
-                    SELECT id, 'purpose', purpose, '', 'system:device-reassignment', CAST(strftime('%s','now') AS INTEGER)
+                        (registry_id, field_name, old_value, new_value, changed_by, changed_at, event_seq)
+                    SELECT id, 'purpose', purpose, '', 'system:device-reassignment', CAST(strftime('%s','now') AS INTEGER),
+                           (SELECT next_value FROM audit_event_seq) + ROW_NUMBER() OVER (ORDER BY id) - 1
                     FROM agent_identity_registry WHERE device_id=OLD.device_id AND purpose != '';
+                    UPDATE audit_event_seq SET next_value = next_value + (
+                        SELECT COUNT(*) FROM agent_identity_registry
+                        WHERE device_id=OLD.device_id AND purpose != '');
                     INSERT INTO agent_identity_registry_audit
-                        (registry_id, field_name, old_value, new_value, changed_by, changed_at)
-                    SELECT id, 'is_current', '1', '0', 'system:device-reassignment', CAST(strftime('%s','now') AS INTEGER)
+                        (registry_id, field_name, old_value, new_value, changed_by, changed_at, event_seq)
+                    SELECT id, 'is_current', '1', '0', 'system:device-reassignment', CAST(strftime('%s','now') AS INTEGER),
+                           (SELECT next_value FROM audit_event_seq) + ROW_NUMBER() OVER (ORDER BY id) - 1
                     FROM agent_identity_registry WHERE device_id=OLD.device_id AND is_current=1;
+                    UPDATE audit_event_seq SET next_value = next_value + (
+                        SELECT COUNT(*) FROM agent_identity_registry
+                        WHERE device_id=OLD.device_id AND is_current=1);
                     UPDATE agent_identity_registry SET owner='', purpose='', approval_status='unapproved', is_current=0,
                         observation_revision=observation_revision+1
                     WHERE device_id=OLD.device_id;
@@ -797,6 +822,49 @@ class AgentStore:
             conn.execute('UPDATE agent_identity_registry_audit_archive SET archived_at=? WHERE archived_at<=0',
                          (int(time.time()),))
             conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_registry_archive_retention ON agent_identity_registry_audit_archive(archived_at, legal_hold)")
+
+            # Persisted global audit event sequence: a single-row counter table
+            # allocates monotonically increasing event_seq values so same-second
+            # events across the live, archive, and hold tables have a stable,
+            # chronological total order that survives archive moves and pruning.
+            conn.execute("""CREATE TABLE IF NOT EXISTS audit_event_seq (
+                next_value INTEGER NOT NULL DEFAULT 1
+            )""")
+            audit_live_cols = {r[1] for r in conn.execute("PRAGMA table_info(agent_identity_registry_audit)")}
+            audit_archive_seq_cols = {r[1] for r in conn.execute("PRAGMA table_info(agent_identity_registry_audit_archive)")}
+            hold_cols = {r[1] for r in conn.execute("PRAGMA table_info(agent_registry_audit_hold_events)")}
+            event_seq_is_new = 'event_seq' not in audit_live_cols
+            if event_seq_is_new:
+                conn.execute("ALTER TABLE agent_identity_registry_audit ADD COLUMN event_seq INTEGER NOT NULL DEFAULT 0")
+            if 'event_seq' not in audit_archive_seq_cols:
+                conn.execute("ALTER TABLE agent_identity_registry_audit_archive ADD COLUMN event_seq INTEGER NOT NULL DEFAULT 0")
+            if 'event_seq' not in hold_cols:
+                conn.execute("ALTER TABLE agent_registry_audit_hold_events ADD COLUMN event_seq INTEGER NOT NULL DEFAULT 0")
+            # Ensure the single allocation row exists (default start at 1).
+            if conn.execute('SELECT COUNT(*) FROM audit_event_seq').fetchone()[0] == 0:
+                conn.execute('INSERT INTO audit_event_seq VALUES (1)')
+            if event_seq_is_new:
+                # Backfill deterministic synthetic sequences to all pre-existing
+                # rows across the three audit tables, ordered by changed_at, then
+                # source_table name, then id. Rows written by old-version processes
+                # keep the column DEFAULT 0 and sort last; their relative order is
+                # undefined. Set the counter past the highest backfilled value.
+                backfill = conn.execute('''SELECT source_table, id FROM (
+                    SELECT 'agent_identity_registry_audit' AS source_table, id, changed_at
+                    FROM agent_identity_registry_audit
+                    UNION ALL
+                    SELECT 'agent_identity_registry_audit_archive' AS source_table, id, changed_at
+                    FROM agent_identity_registry_audit_archive
+                    UNION ALL
+                    SELECT 'agent_registry_audit_hold_events' AS source_table, id, changed_at
+                    FROM agent_registry_audit_hold_events
+                ) ORDER BY changed_at ASC, source_table ASC, id ASC''').fetchall()
+                for synthetic_seq, row in enumerate(backfill, start=1):
+                    conn.execute(
+                        f'UPDATE {row["source_table"]} SET event_seq=? WHERE id=?',
+                        (synthetic_seq, row['id']))
+                conn.execute('UPDATE audit_event_seq SET next_value=?',
+                             (len(backfill) + 1,))
 
             cols = {r[1] for r in conn.execute("PRAGMA table_info(devices)")}
             if 'ip_address' not in cols:
@@ -1737,9 +1805,9 @@ class AgentStore:
                              or previous['agent_type'] != e.get('tool_category', '')
                              or previous['endpoint_location_json'] != location)):
                     conn.execute('''INSERT INTO agent_identity_registry_audit
-                        (registry_id, field_name, old_value, new_value, changed_by, changed_at)
-                        VALUES (?, 'approval_status', 'approved', 'under_review', 'system:endpoint-change', ?)''',
-                        (previous['id'], now))
+                        (registry_id, field_name, old_value, new_value, changed_by, changed_at, event_seq)
+                        VALUES (?, 'approval_status', 'approved', 'under_review', 'system:endpoint-change', ?, ?)''',
+                        (previous['id'], now, self._allocate_audit_seq(conn)))
                     conn.execute("UPDATE agent_identity_registry SET approval_status='under_review' WHERE id=?",
                                  (previous['id'],))
                 conn.execute("""INSERT INTO agent_identity_registry
@@ -1756,15 +1824,19 @@ class AgentStore:
                      e.get('tool_category', ''), location, evidence, now, now, now, int(device is not None)))
                 if device is not None and reappeared:
                     conn.execute('''INSERT INTO agent_identity_registry_audit
-                        (registry_id, field_name, old_value, new_value, changed_by, changed_at)
-                        VALUES (?, 'is_current', '0', '1', 'system:endpoint-change', ?)''',
-                        (previous['id'], now))
+                        (registry_id, field_name, old_value, new_value, changed_by, changed_at, event_seq)
+                        VALUES (?, 'is_current', '0', '1', 'system:endpoint-change', ?, ?)''',
+                        (previous['id'], now, self._allocate_audit_seq(conn)))
                 evidence_by_name[tool_name] = e.get('technical_evidence')
             if record_snapshot:
-                conn.executemany('''INSERT INTO agent_identity_registry_audit
-                    (registry_id, field_name, old_value, new_value, changed_by, changed_at)
-                    VALUES (?, 'is_current', '1', '0', 'system:endpoint-change', ?)''',
-                    ((registry_id, now) for registry_id in sorted(current_registry_ids - retained_registry_ids)))
+                retired_ids = sorted(current_registry_ids - retained_registry_ids)
+                if retired_ids:
+                    start_seq = self._allocate_audit_seq(conn, count=len(retired_ids))
+                    conn.executemany('''INSERT INTO agent_identity_registry_audit
+                        (registry_id, field_name, old_value, new_value, changed_by, changed_at, event_seq)
+                        VALUES (?, 'is_current', '1', '0', 'system:endpoint-change', ?, ?)''',
+                        ((registry_id, now, start_seq + i)
+                         for i, registry_id in enumerate(retired_ids)))
             # Mark tools not in this snapshot as not running
             if seen_names:
                 placeholders = ','.join('?' * len(seen_names))
@@ -2159,6 +2231,21 @@ class AgentStore:
                 row[field.removesuffix('_json')] = json.loads(row.pop(field, '')) if row.get(field) else fallback
         return rows
 
+    def _allocate_audit_seq(self, conn: sqlite3.Connection, count: int = 1) -> int:
+        """Atomically reserve ``count`` global audit sequence values.
+
+        Returns the first allocated value; the reserved range is
+        ``[first, first + count)``. Callers assign ``first + i`` to the i-th
+        row so multi-row inserts receive distinct, monotonically increasing
+        sequences within the same transaction.
+        """
+        if count < 1:
+            raise ValueError('count must be positive')
+        current = conn.execute('SELECT next_value FROM audit_event_seq').fetchone()[0]
+        conn.execute('UPDATE audit_event_seq SET next_value=? WHERE next_value=?',
+                     (current + count, current))
+        return current
+
     def prune_agent_registry_audit(self, *, now: int | None = None) -> int:
         """Remove unheld audit events one year after the associated identity was deleted."""
         cutoff = (int(time.time()) if now is None else now) - 365 * 86400
@@ -2187,38 +2274,49 @@ class AgentStore:
             else:
                 conn.execute('DELETE FROM agent_registry_audit_holds WHERE client_org_id=?', (client_org_id,))
             conn.execute('''INSERT INTO agent_registry_audit_hold_events
-                (client_org_id, enabled, changed_by, changed_at) VALUES (?, ?, ?, ?)''',
-                         (client_org_id, int(enabled), changed_by, now))
+                (client_org_id, enabled, changed_by, changed_at, event_seq) VALUES (?, ?, ?, ?, ?)''',
+                         (client_org_id, int(enabled), changed_by, now,
+                          self._allocate_audit_seq(conn)))
             return True
 
-    def list_agent_registry_audit(self, client_org_id: str, limit: int = 200, offset: int = 0) -> list[dict]:
-        """Read scoped events with stable source and ID tie-breakers.
+    def list_agent_registry_audit(self, client_org_id: str, limit: int = 200, offset: int = 0,
+                                  cursor: int | None = None) -> list[dict]:
+        """Read scoped events ordered by the persisted global event sequence.
 
-        Same-second events across live, archive, and hold tables have no globally
-        chronological ordering; their independent IDs cannot establish one.
+        Same-second events across the live, archive, and hold tables are sorted
+        by ``event_seq`` (allocated atomically at insert time) so the order is
+        stable across archive moves and pagination; ``changed_at DESC`` is a
+        secondary tie-breaker for human readability. ``event_seq=0`` rows were
+        written by old-version processes that predate the column: they sort last
+        and their relative order is undefined. When ``cursor`` is provided, only
+        rows with ``event_seq < cursor`` are returned, enabling stable cursor
+        pagination; ``offset`` is retained for backward compatibility.
         """
         if not isinstance(client_org_id, str):
             raise ValueError('explicit organization required')
         with self._lock, self._conn() as conn:
             rows = conn.execute('''SELECT client_org_id, device_id, identity_key, field_name,
-                    old_value, new_value, changed_by, changed_at, archived FROM (
+                    old_value, new_value, changed_by, changed_at, archived, event_seq FROM (
                     SELECT r.client_org_id, r.device_id, r.identity_key, a.field_name,
                            a.old_value, a.new_value, a.changed_by, a.changed_at, 0 AS archived,
-                           0 AS source_order, a.id AS source_id
+                           0 AS source_order, a.id AS source_id, a.event_seq AS event_seq
                     FROM agent_identity_registry_audit a
                     JOIN agent_identity_registry r ON r.id=a.registry_id WHERE r.client_org_id=?
                     UNION ALL
                     SELECT client_org_id, device_id, identity_key, field_name,
                            old_value, new_value, changed_by, changed_at, 1 AS archived,
-                           1 AS source_order, id AS source_id
+                           1 AS source_order, id AS source_id, event_seq AS event_seq
                     FROM agent_identity_registry_audit_archive WHERE client_org_id=?
                     UNION ALL
                     SELECT client_org_id, '', '', 'legal_hold', '',
                            CASE enabled WHEN 1 THEN 'enabled' ELSE 'released' END,
-                           changed_by, changed_at, 0, 2 AS source_order, id AS source_id
+                           changed_by, changed_at, 0, 2 AS source_order, id AS source_id,
+                           event_seq AS event_seq
                     FROM agent_registry_audit_hold_events WHERE client_org_id=?
-                ) ORDER BY changed_at DESC, source_order, source_id DESC LIMIT ? OFFSET ?''',
-                (client_org_id, client_org_id, client_org_id, max(1, min(limit, 500)), max(0, offset))).fetchall()
+                ) WHERE ? IS NULL OR event_seq < ?
+                ORDER BY event_seq DESC, changed_at DESC LIMIT ? OFFSET ?''',
+                (client_org_id, client_org_id, client_org_id, cursor, cursor,
+                 max(1, min(limit, 500)), max(0, offset))).fetchall()
             return [dict(row) for row in rows]
 
     def agent_registry_audit_hold_active(self, client_org_id: str) -> bool:
@@ -2235,9 +2333,13 @@ class AgentStore:
                            AND (last_seen<? OR last_seen>?)'''
             params = (now - MCP_REGISTRY_FRESHNESS_SECONDS, now)
             conn.execute('''INSERT INTO agent_identity_registry_audit
-                (registry_id, field_name, old_value, new_value, changed_by, changed_at)
-                SELECT id, 'approval_status', 'approved', 'under_review', 'system:mcp-expired', ?
+                (registry_id, field_name, old_value, new_value, changed_by, changed_at, event_seq)
+                SELECT id, 'approval_status', 'approved', 'under_review', 'system:mcp-expired', ?,
+                       (SELECT next_value FROM audit_event_seq) + ROW_NUMBER() OVER (ORDER BY id) - 1
                 FROM agent_identity_registry WHERE ''' + condition, (now, *params))
+            conn.execute('UPDATE audit_event_seq SET next_value = next_value + ('
+                         'SELECT COUNT(*) FROM agent_identity_registry WHERE ' + condition + ')',
+                         params)
             return conn.execute("UPDATE agent_identity_registry SET approval_status='under_review', updated_at=?, observation_revision=observation_revision+1 WHERE "
                                 + condition, (now, *params)).rowcount
 
@@ -2272,9 +2374,10 @@ class AgentStore:
             for field, value in (('owner', owner), ('purpose', purpose), ('approval_status', approval_status)):
                 if previous[field] != value:
                     conn.execute('''INSERT INTO agent_identity_registry_audit
-                        (registry_id, field_name, old_value, new_value, changed_by, changed_at)
-                        VALUES (?, ?, ?, ?, ?, ?)''',
-                                 (registry_id, field, previous[field], value, changed_by, now))
+                        (registry_id, field_name, old_value, new_value, changed_by, changed_at, event_seq)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)''',
+                                 (registry_id, field, previous[field], value, changed_by, now,
+                                  self._allocate_audit_seq(conn)))
             return True
 
     def upsert_shadow_device(self, reporter_device_id: str, reporter_hostname: str,
@@ -3618,9 +3721,9 @@ class AgentStore:
                             or previous_mcp is None or auth_status != previous_mcp['auth_status']
                             or tools != previous_tools):
                         conn.execute('''INSERT INTO agent_identity_registry_audit
-                            (registry_id, field_name, old_value, new_value, changed_by, changed_at)
-                            VALUES (?, 'approval_status', 'approved', 'under_review', 'system:mcp-change', ?)''',
-                            (existing['id'], now))
+                            (registry_id, field_name, old_value, new_value, changed_by, changed_at, event_seq)
+                            VALUES (?, 'approval_status', 'approved', 'under_review', 'system:mcp-change', ?, ?)''',
+                            (existing['id'], now, self._allocate_audit_seq(conn)))
                         conn.execute("UPDATE agent_identity_registry SET approval_status='under_review' WHERE id=?",
                                      (existing['id'],))
                 location = json.dumps({'hostname': reporter_hostname, 'platform': device['platform'],
