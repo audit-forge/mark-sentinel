@@ -15,7 +15,6 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-      id-token: write
     env:
       SECRET_KEY: release-validation-synthetic-key-not-for-production
     steps:
@@ -42,35 +41,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt -r admin/requirements.txt pytest httpx pip-audit
-
-      # UNAPPROVED custom Pillow build (GHSA-rr9w-vmjp-9cg9 fix): fetched from the
-      # private wheelhouse, hash-verified, and installed AFTER all requirements so
-      # the test suite runs against it. This does not replace or relax the audit.
-      - name: Authenticate to private wheelhouse
-        id: wheelhouse-auth
-        uses: google-github-actions/auth@v2
-        with:
-          workload_identity_provider: ${{ vars.ARCKON_WHEELHOUSE_PROVIDER }}
-          service_account: ${{ vars.ARCKON_WHEELHOUSE_SERVICE_ACCOUNT }}
-          token_format: access_token
-          access_token_lifetime: 300s
-          create_credentials_file: false
-          export_environment_variables: false
-
-      - name: Fetch and install verified Pillow wheel
-        env:
-          WHEELHOUSE_TOKEN: ${{ steps.wheelhouse-auth.outputs.access_token }}
-          WHEELHOUSE_BUCKET: ${{ vars.ARCKON_WHEELHOUSE_BUCKET }}
-        run: |
-          python scripts/fetch_verified_pillow_wheel.py linux "$RUNNER_TEMP/pillow-wheelhouse"
-          python scripts/verified_pillow_wheel.py linux "$RUNNER_TEMP/pillow-wheelhouse" --install
+          python scripts/assert_no_pdf_dependencies.py
           python -m pip check
 
       - name: Audit server and admin dependencies
-        # EXCEPTION (approved): ignore ONLY CVE-2026-137940 (Pillow ImageMath SIGFPE). It is fixed by the
-        # hash-verified custom Pillow wheel that this job has already installed above; the job fails
-        # earlier if that wheel is missing or differs. Remove once Pillow 13.1.0 is on PyPI.
-        run: pip-audit -r requirements.txt -r admin/requirements.txt --ignore-vuln CVE-2026-137940
+        run: pip-audit -r requirements.txt -r admin/requirements.txt
 
       - name: Run full test suite
         run: python -m pytest -q
@@ -84,7 +59,6 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-      id-token: write
     steps:
       - name: Checkout tagged source
         uses: actions/checkout@v4
@@ -92,31 +66,11 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
 
-      # ubuntu-latest's default Python is no longer 3.12; pin it so the host packaging
-      # environment matches the CPython 3.12 wheel and every other release job.
+      # Keep the host packaging environment aligned with the release jobs.
       - name: Set up Python
         uses: actions/setup-python@v4
         with:
           python-version: '3.12'
-
-      # UNAPPROVED custom Pillow build: the wheel is hash-verified on the runner and
-      # again inside the compiler container. There is no fallback to PyPI Pillow.
-      - name: Authenticate to private wheelhouse
-        id: wheelhouse-auth
-        uses: google-github-actions/auth@v2
-        with:
-          workload_identity_provider: ${{ vars.ARCKON_WHEELHOUSE_PROVIDER }}
-          service_account: ${{ vars.ARCKON_WHEELHOUSE_SERVICE_ACCOUNT }}
-          token_format: access_token
-          access_token_lifetime: 300s
-          create_credentials_file: false
-          export_environment_variables: false
-
-      - name: Fetch verified Pillow wheel
-        env:
-          WHEELHOUSE_TOKEN: ${{ steps.wheelhouse-auth.outputs.access_token }}
-          WHEELHOUSE_BUCKET: ${{ vars.ARCKON_WHEELHOUSE_BUCKET }}
-        run: python scripts/fetch_verified_pillow_wheel.py linux "$RUNNER_TEMP/pillow-wheelhouse"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -125,7 +79,6 @@ jobs:
         run: |
           docker buildx build \
             --platform linux/amd64 \
-            --build-context pillow_wheelhouse="$RUNNER_TEMP/pillow-wheelhouse" \
             --file scripts/Dockerfile.build \
             --output type=local,dest=dist \
             .
@@ -141,7 +94,7 @@ jobs:
           test "$VERSION" = "$(python -c 'from arckon_version import VERSION; print(VERSION)')"
           ARTIFACT="arckon-agent-${VERSION}-linux-amd64.tar.gz"
           python -m pip install -r requirements.txt 'nuitka[onefile]' zstandard ordered-set
-          python scripts/verified_pillow_wheel.py linux "$RUNNER_TEMP/pillow-wheelhouse" --install
+          python scripts/assert_no_pdf_dependencies.py
           python -m pip check
           python -c "from pathlib import Path; from scripts.package_release import package_release; package_release(Path('.'), Path('$ARTIFACT'), 'linux', build=False)"
           python scripts/create_release.py "$ARTIFACT" \
@@ -194,7 +147,6 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
-      id-token: write
     steps:
       - name: Checkout tagged source
         uses: actions/checkout@v4
@@ -209,29 +161,9 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install nuitka[onefile] zstandard ordered-set
-
-      # UNAPPROVED custom Pillow build, installed after all dependencies; no fallback.
-      - name: Authenticate to private wheelhouse
-        id: wheelhouse-auth
-        uses: google-github-actions/auth@v2
-        with:
-          workload_identity_provider: ${{ vars.ARCKON_WHEELHOUSE_PROVIDER }}
-          service_account: ${{ vars.ARCKON_WHEELHOUSE_SERVICE_ACCOUNT }}
-          token_format: access_token
-          access_token_lifetime: 300s
-          create_credentials_file: false
-          export_environment_variables: false
-
-      - name: Fetch and install verified Pillow wheel
-        shell: bash
-        env:
-          WHEELHOUSE_TOKEN: ${{ steps.wheelhouse-auth.outputs.access_token }}
-          WHEELHOUSE_BUCKET: ${{ vars.ARCKON_WHEELHOUSE_BUCKET }}
-        run: |
-          python scripts/fetch_verified_pillow_wheel.py macos "$RUNNER_TEMP/pillow-wheelhouse"
-          python scripts/verified_pillow_wheel.py macos "$RUNNER_TEMP/pillow-wheelhouse" --install
+          python -m pip install -r requirements.txt
+          python -m pip install 'nuitka[onefile]' zstandard ordered-set
+          python scripts/assert_no_pdf_dependencies.py
           python -m pip check
 
       - name: Package macOS release artifact
@@ -304,7 +236,6 @@ jobs:
     timeout-minutes: 150
     permissions:
       contents: read
-      id-token: write
     steps:
       - name: Checkout tagged source
         uses: actions/checkout@v4
@@ -317,31 +248,12 @@ jobs:
           python-version: '3.12'
 
       - name: Install dependencies
+        shell: bash
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install nuitka[onefile] zstandard ordered-set
-
-      # UNAPPROVED custom Pillow build, installed after all dependencies; no fallback.
-      - name: Authenticate to private wheelhouse
-        id: wheelhouse-auth
-        uses: google-github-actions/auth@v2
-        with:
-          workload_identity_provider: ${{ vars.ARCKON_WHEELHOUSE_PROVIDER }}
-          service_account: ${{ vars.ARCKON_WHEELHOUSE_SERVICE_ACCOUNT }}
-          token_format: access_token
-          access_token_lifetime: 300s
-          create_credentials_file: false
-          export_environment_variables: false
-
-      - name: Fetch and install verified Pillow wheel
-        shell: bash
-        env:
-          WHEELHOUSE_TOKEN: ${{ steps.wheelhouse-auth.outputs.access_token }}
-          WHEELHOUSE_BUCKET: ${{ vars.ARCKON_WHEELHOUSE_BUCKET }}
-        run: |
-          python scripts/fetch_verified_pillow_wheel.py windows "$RUNNER_TEMP/pillow-wheelhouse"
-          python scripts/verified_pillow_wheel.py windows "$RUNNER_TEMP/pillow-wheelhouse" --install
+          python -m pip install -r requirements.txt
+          python -m pip install 'nuitka[onefile]' zstandard ordered-set
+          python scripts/assert_no_pdf_dependencies.py
           python -m pip check
 
       - name: Package Windows release artifact

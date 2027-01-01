@@ -627,7 +627,7 @@ class AgentStore:
                          new_value, changed_by, changed_at, archived_at)
                     SELECT OLD.client_org_id, OLD.device_id, OLD.identity_key, field_name,
                            old_value, new_value, changed_by, changed_at, CAST(strftime('%s','now') AS INTEGER)
-                    FROM agent_identity_registry_audit WHERE registry_id=OLD.id;
+                    FROM agent_identity_registry_audit WHERE registry_id=OLD.id ORDER BY id;
                     DELETE FROM agent_identity_registry_audit WHERE registry_id=OLD.id;
                 END;
                 CREATE TRIGGER IF NOT EXISTS retire_agent_registry_before_device_delete
@@ -654,6 +654,10 @@ class AgentStore:
                         (registry_id, field_name, old_value, new_value, changed_by, changed_at)
                     SELECT id, 'purpose', purpose, '', 'system:device-reassignment', CAST(strftime('%s','now') AS INTEGER)
                     FROM agent_identity_registry WHERE device_id=OLD.device_id AND purpose != '';
+                    INSERT INTO agent_identity_registry_audit
+                        (registry_id, field_name, old_value, new_value, changed_by, changed_at)
+                    SELECT id, 'is_current', '1', '0', 'system:device-reassignment', CAST(strftime('%s','now') AS INTEGER)
+                    FROM agent_identity_registry WHERE device_id=OLD.device_id AND is_current=1;
                     UPDATE agent_identity_registry SET owner='', purpose='', approval_status='unapproved', is_current=0,
                         observation_revision=observation_revision+1
                     WHERE device_id=OLD.device_id;
@@ -1637,9 +1641,9 @@ class AgentStore:
         Only incoming tools on registered devices earn assessment revisions;
         absent tools are invalidated by membership without cloning history.
         """
-        now = int(time.time())
         with self._lock, self._conn() as conn:
             conn.execute('BEGIN IMMEDIATE')
+            now = int(time.time())
             self._assert_agent_scope(conn, device_id, trusted_scope)
             device = conn.execute('SELECT client_org_id, platform FROM devices WHERE device_id=?',
                                   (device_id,)).fetchone()
@@ -1674,6 +1678,7 @@ class AgentStore:
                     WHERE device_id=? AND client_org_id=? AND identity_key LIKE 'endpoint-tool:%'""",
                     (device_id, registry_org))
             seen_names = set()
+            retained_registry_ids = set()
             evidence_by_name = {}
             for e in entries:
                 tool_name = e['tool_name']
@@ -1719,11 +1724,16 @@ class AgentStore:
                     {'kind': 'endpoint_ai_inventory', 'id': inventory_id},
                     *([{'kind': 'endpoint_ai_snapshot', 'id': snapshot_id}] if snapshot_id else []),
                 ], separators=(',', ':'))
-                previous = conn.execute('''SELECT id, agent_type, endpoint_location_json, approval_status
+                previous = conn.execute('''SELECT id, agent_type, endpoint_location_json, approval_status, is_current
                     FROM agent_identity_registry WHERE client_org_id=? AND device_id=? AND identity_key=?''',
                     (registry_org, device_id, 'endpoint-tool:' + tool_name)).fetchone()
+                if previous:
+                    retained_registry_ids.add(previous['id'])
+                reappeared = bool(previous and
+                    (previous['id'] not in current_registry_ids if record_snapshot
+                     else not previous['is_current']))
                 if (previous and previous['approval_status'] == 'approved'
-                        and ((record_snapshot and previous['id'] not in current_registry_ids)
+                        and (reappeared
                              or previous['agent_type'] != e.get('tool_category', '')
                              or previous['endpoint_location_json'] != location)):
                     conn.execute('''INSERT INTO agent_identity_registry_audit
@@ -1744,7 +1754,17 @@ class AgentStore:
                      observation_revision=observation_revision+1""",
                     (registry_org, device_id, 'endpoint-tool:' + tool_name, tool_name,
                      e.get('tool_category', ''), location, evidence, now, now, now, int(device is not None)))
+                if device is not None and reappeared:
+                    conn.execute('''INSERT INTO agent_identity_registry_audit
+                        (registry_id, field_name, old_value, new_value, changed_by, changed_at)
+                        VALUES (?, 'is_current', '0', '1', 'system:endpoint-change', ?)''',
+                        (previous['id'], now))
                 evidence_by_name[tool_name] = e.get('technical_evidence')
+            if record_snapshot:
+                conn.executemany('''INSERT INTO agent_identity_registry_audit
+                    (registry_id, field_name, old_value, new_value, changed_by, changed_at)
+                    VALUES (?, 'is_current', '1', '0', 'system:endpoint-change', ?)''',
+                    ((registry_id, now) for registry_id in sorted(current_registry_ids - retained_registry_ids)))
             # Mark tools not in this snapshot as not running
             if seen_names:
                 placeholders = ','.join('?' * len(seen_names))
@@ -2172,24 +2192,32 @@ class AgentStore:
             return True
 
     def list_agent_registry_audit(self, client_org_id: str, limit: int = 200, offset: int = 0) -> list[dict]:
-        """Read live and archived events only for a single explicit organization."""
+        """Read scoped events with stable source and ID tie-breakers.
+
+        Same-second events across live, archive, and hold tables have no globally
+        chronological ordering; their independent IDs cannot establish one.
+        """
         if not isinstance(client_org_id, str):
             raise ValueError('explicit organization required')
         with self._lock, self._conn() as conn:
-            rows = conn.execute('''SELECT * FROM (
+            rows = conn.execute('''SELECT client_org_id, device_id, identity_key, field_name,
+                    old_value, new_value, changed_by, changed_at, archived FROM (
                     SELECT r.client_org_id, r.device_id, r.identity_key, a.field_name,
-                           a.old_value, a.new_value, a.changed_by, a.changed_at, 0 AS archived
+                           a.old_value, a.new_value, a.changed_by, a.changed_at, 0 AS archived,
+                           0 AS source_order, a.id AS source_id
                     FROM agent_identity_registry_audit a
                     JOIN agent_identity_registry r ON r.id=a.registry_id WHERE r.client_org_id=?
                     UNION ALL
                     SELECT client_org_id, device_id, identity_key, field_name,
-                           old_value, new_value, changed_by, changed_at, 1 AS archived
+                           old_value, new_value, changed_by, changed_at, 1 AS archived,
+                           1 AS source_order, id AS source_id
                     FROM agent_identity_registry_audit_archive WHERE client_org_id=?
                     UNION ALL
                     SELECT client_org_id, '', '', 'legal_hold', '',
                            CASE enabled WHEN 1 THEN 'enabled' ELSE 'released' END,
-                           changed_by, changed_at, 0 FROM agent_registry_audit_hold_events WHERE client_org_id=?
-                ) ORDER BY changed_at DESC, device_id, identity_key LIMIT ? OFFSET ?''',
+                           changed_by, changed_at, 0, 2 AS source_order, id AS source_id
+                    FROM agent_registry_audit_hold_events WHERE client_org_id=?
+                ) ORDER BY changed_at DESC, source_order, source_id DESC LIMIT ? OFFSET ?''',
                 (client_org_id, client_org_id, client_org_id, max(1, min(limit, 500)), max(0, offset))).fetchall()
             return [dict(row) for row in rows]
 

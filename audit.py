@@ -244,7 +244,7 @@ examples:
     parser.add_argument(
         '--output',
         default='plain',
-        help='Output format(s), comma-separated: plain, json, sarif, pdf, compliance, rego, kyverno, defectdojo (default: plain)',
+        help='Output format(s), comma-separated: plain, json, sarif, compliance, rego, kyverno, defectdojo (default: plain)',
     )
     parser.add_argument(
         '--out-file',
@@ -415,6 +415,9 @@ examples:
         return
 
     args = parser.parse_args()
+    output_formats = [f.strip().lower() for f in args.output.split(',')]
+    if 'pdf' in output_formats:
+        parser.error('PDF output is unsupported; use JSON or another supported format')
 
     # --compare: short-circuit the CLI to compare two existing JSON reports
     if getattr(args, 'compare', None):
@@ -628,8 +631,6 @@ examples:
     results = filter_results(results, profile)
 
     # Format and output
-    output_formats = [f.strip().lower() for f in args.output.split(',')]
-
     output_text = None
     if 'plain' in output_formats:
         _model = args.model if args.mode not in ('config', 'hash') else ''
@@ -662,22 +663,6 @@ examples:
             with open(out_path, 'w', encoding='utf-8') as f:
                 f.write(sarif_text)
             print(f"\n[SARIF report written to {out_path}]", file=sys.stderr)
-
-    if 'pdf' in output_formats:
-        _model = args.model if args.mode not in ('config', 'hash') else ''
-        try:
-            from output.pdf_report import format_pdf
-            pdf_bytes = format_pdf(results, profile, str(target), mode=args.mode, model=_model)
-            out_path = args.out_file
-            if out_path:
-                out_path = out_path if out_path.endswith('.pdf') else out_path + '.pdf'
-            else:
-                out_path = 'sentinel_report.pdf'
-            with open(out_path, 'wb') as f:
-                f.write(pdf_bytes)
-            print(f"\n[PDF report written to {out_path}]", file=sys.stderr)
-        except Exception as _e:
-            print(f"[ERROR] Failed to generate PDF: {_e}", file=sys.stderr)
 
     # Compliance output (Phase 3)
     if 'compliance' in output_formats:

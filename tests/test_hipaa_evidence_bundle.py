@@ -144,31 +144,32 @@ def test_hitrust_crosswalk_reports_uncovered_relevant_checks():
     assert hx["assessed_checks"] == len(_sample_results()) + 1
 
 
-def test_render_bundle_pdf_returns_bytes():
-    pytest.importorskip("fpdf")
+def test_render_bundle_pdf_is_unsupported():
     bundle = generate_bundle(_sample_results(), target="/t", profile_name="p",
                              hitrust_controls_map=_sample_hitrust_map(), sign=True, signing_key=b'K' * 32)
-    pdf_bytes = render_bundle_pdf(bundle)
-    assert isinstance(pdf_bytes, (bytes, bytearray))
-    assert pdf_bytes[:4] == b"%PDF"
+    with pytest.raises(NotImplementedError, match="PDF export is unsupported"):
+        render_bundle_pdf(bundle)
 
 
-def test_write_signed_bundle_writes_json_and_pdf(tmp_path):
-    pytest.importorskip("fpdf")
+def test_write_signed_bundle_writes_json(tmp_path):
     json_path = tmp_path / "hipaa_bundle.json"
-    pdf_path = tmp_path / "hipaa_bundle.pdf"
     bundle = write_signed_bundle(
-        json_path, pdf_path, _sample_results(),
+        json_path, None, _sample_results(),
         target="/t", profile_name="HIPAA PHI Compliance",
         hitrust_controls_map=_sample_hitrust_map(),
         signing_key=b'K' * 32,
     )
     assert json_path.exists()
-    assert pdf_path.exists()
-    assert pdf_path.read_bytes()[:4] == b"%PDF"
     data = json.loads(json_path.read_text(encoding="utf-8"))
     assert data["report_id"] == bundle.report_id
     assert data["signature_hex"] == bundle.signature_hex
+
+
+def test_signed_bundle_pdf_request_has_no_side_effects(tmp_path):
+    with pytest.raises(NotImplementedError, match="PDF export is unsupported"):
+        write_signed_bundle(tmp_path / 'bundle.json', tmp_path / 'bundle.pdf',
+                            _sample_results(), target='/t', signing_key=b'K' * 32)
+    assert not list(tmp_path.iterdir())
 
 
 def test_overall_status_unverified_when_all_scanner_checks_pass():

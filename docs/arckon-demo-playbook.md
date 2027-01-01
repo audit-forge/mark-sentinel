@@ -117,9 +117,8 @@ Arckon includes a live adversarial probe tool that tests any AI API endpoint dir
 
 Arckon produces reports in multiple formats:
 - **Dashboard:** Live web UI showing current posture, trends over time, and active findings
-- **Executive Summary PDF:** Non-technical summary for business owners and leadership
-- **CISO Report PDF:** Technical risk breakdown with severity analysis and framework mapping
-- **Technical Findings PDF:** Full remediation steps with specific commands and verification steps (Plus plan)
+- **Executive, CISO, and technical reports:** Browser-based views for different audiences
+- **CSV and JSON:** Export findings for spreadsheets and integrations
 - **Evidence Package:** Exportable compliance evidence bundle for auditors (Plus plan)
 
 ### 2.8 Remediation Guidance
@@ -263,7 +262,7 @@ Show the tool exposure breakdown and risk scores.
 
 ### Step 5: The Report (5 min)
 
-Generate or open a PDF report.
+Open a report in the dashboard and download the findings as CSV.
 
 > "This is what gets delivered to leadership. Plain English, prioritized by risk, specific next steps. The executive can read this without a security background."
 

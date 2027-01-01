@@ -57,6 +57,15 @@ def report_data():
             'providers': [provider, provider]}
 
 
+def test_standalone_dashboard_does_not_advertise_pdf_export():
+    html = dashboard._build_html(report_data())
+    assert 'Export PDF' not in html
+    assert 'window.print()' not in html
+    assert "openReport('exec')" in html
+    assert "openReport('ciso')" in html
+    assert "openReport('analyst')" in html
+
+
 def run_js(data, code):
     node = shutil.which('node')
     if not node:

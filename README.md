@@ -17,7 +17,6 @@ Requirements
 - Windows 10/11, Linux, or macOS
 - Python 3.11+ installed (https://www.python.org/downloads/)
   - Windows: check "Add Python to PATH" during installation
-- Optional: pandoc + wkhtmltopdf (for PDF report generation)
 
 Install and run — Windows
 
@@ -53,8 +52,6 @@ python3 audit.py --mode config --profile smb --target test/fixtures/deploy-harde
 # Read the plain-English report
 less output/artifacts/hardened_run.md
 
-# Optional: produce a PDF (requires pandoc + wkhtmltopdf)
-pandoc output/artifacts/hardened_run.md -o output/artifacts/hardened_run.pdf
 ```
 
 Example plain-English output (trimmed)

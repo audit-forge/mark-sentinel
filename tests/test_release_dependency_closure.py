@@ -177,8 +177,7 @@ def test_release_validation_runs_full_suite_on_exact_tag_sha():
     workflow = yaml.safe_load((ROOT / '.github' / 'workflows' / 'release.yml').read_text())
     validation = workflow['jobs']['validate-release']
     assert validation['if'] == "github.ref_type == 'tag'"
-    # id-token is only for read-only OIDC access to the private Pillow wheelhouse.
-    assert validation['permissions'] == {'contents': 'read', 'id-token': 'write'}
+    assert validation['permissions'] == {'contents': 'read'}
     assert validation['env']['SECRET_KEY'] == 'release-validation-synthetic-key-not-for-production'
     assert not validation.get('continue-on-error', False)
     steps = validation['steps']

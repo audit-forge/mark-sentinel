@@ -31,10 +31,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install --upgrade pip pip-audit cyclonedx-bom
-      # EXCEPTION (approved): ignore ONLY CVE-2026-137940 (Pillow ImageMath SIGFPE). Unlike release.yml and
-      # deploy.yml, this scheduled audit does not install the custom wheel, so the ignore is unconditional
-      # here. Remove once Pillow 13.1.0 is on PyPI.
-      - run: pip-audit -r requirements.txt -r admin/requirements.txt --ignore-vuln CVE-2026-137940
+      - run: pip-audit -r requirements.txt -r admin/requirements.txt
       - run: cyclonedx-py requirements --output-file sbom.json
       - uses: actions/upload-artifact@v4
         with:

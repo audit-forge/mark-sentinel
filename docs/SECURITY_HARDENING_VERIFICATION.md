@@ -11,7 +11,8 @@ The core SEC-001 and SEC-002 fixes already existed in `b5a01d7`.
 - Escape dashboard-controlled values in their HTML/JavaScript contexts; use
   encoded URLs and data attributes rather than interpolated executable values.
 - Restrict fleet aggregates to authorized visible devices and retain effective
-  client organization scope in report navigation and PDF links.
+  client organization scope in report navigation and the then-supported PDF links
+  (PDF export has since been retired).
 - Validate reseller support against the current actor and customer relationship;
   issue durable session IDs, revoke on end, reject replay, and prune expired
   session records without deleting audit history.

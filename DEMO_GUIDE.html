@@ -241,7 +241,7 @@
     <div style="display:flex;gap:20px;margin-top:12px">
       <div style="flex:1">
         <div class="badge badge-info" style="margin-bottom:8px">Standard Plan</div>
-        <p>Core 32-check scanning, PDF reports, basic dashboard</p>
+        <p>Core 32-check scanning, CSV reports, basic dashboard</p>
       </div>
       <div style="flex:1">
         <div class="badge badge-critical" style="margin-bottom:8px">Pro Plan</div>
@@ -1011,7 +1011,7 @@
 <!-- OUTPUT FORMATS -->
 <div class="page" id="page-outputs">
   <h1>Report Formats</h1>
-  <p class="lead">Six output formats for different audiences and use cases. Mix and match with <code>--output plain,pdf,json</code>.</p>
+  <p class="lead">Reports for different audiences and use cases. Mix CLI formats with <code>--output plain,json</code>; fleet findings are also available as CSV.</p>
 
   <div class="card">
     <h3>📝 Plain English (Terminal)</h3>
@@ -1020,9 +1020,9 @@
   </div>
 
   <div class="card">
-    <h3>📄 PDF Report</h3>
-    <p>Professional branded PDF with executive summary, risk summary by severity, critical &amp; high findings with remediation, and a full findings table. The deliverable customers share with leadership, auditors, and insurers.</p>
-    <div class="badge badge-info">M.A.R.K. Sentinel branding + copyright</div>
+    <h3>📄 Browser Reports</h3>
+    <p>Review executive, CISO, and technical reports in the dashboard. Download fleet findings as CSV for spreadsheet review.</p>
+    <div class="badge badge-info">Dashboard + CSV</div>
   </div>
 
   <div class="card">
@@ -1050,8 +1050,8 @@
   </div>
 
   <div class="card">
-    <h3>🚢 Fleet Report (Multi-Customer PDF)</h3>
-    <p>A single PDF covering all customers/devices. Admin-level view for MSPs or organizations managing AI security across multiple deployments. Shows cross-portfolio risk at a glance.</p>
+    <h3>🚢 Fleet Report</h3>
+    <p>A fleet-wide browser report with CSV and JSON exports for authorized users managing multiple deployments.</p>
     <div class="badge badge-critical">Admin console — M.A.R.K. internal</div>
   </div>
 </div>
@@ -1144,7 +1144,7 @@
       <div class="step-num">4</div>
       <div class="step-body">
         <h3>Customer views results</h3>
-        <p>Logs into their M.A.R.K. Sentinel dashboard. Sees findings, downloads PDF report, tracks remediation over time.</p>
+        <p>Logs into their M.A.R.K. Sentinel dashboard. Sees findings, downloads CSV findings, tracks remediation over time.</p>
       </div>
     </div>
   </div>
@@ -1153,7 +1153,7 @@
 <!-- DEMO SCRIPT -->
 <div class="page" id="page-demo">
   <h1>Demo Script</h1>
-  <p class="lead">A complete walkthrough for a live demo. Adjust based on the prospect — SMB gets the plain English flow, enterprise gets the compliance profile and PDF.</p>
+  <p class="lead">A complete walkthrough for a live demo. Adjust based on the prospect — SMB gets the plain English flow, enterprise gets the compliance profile and exports.</p>
 
   <div class="warn-box">Before the demo: select an authorized customer target and set <code>ARCKON_TARGET</code> to its path. Arckon does not include synthetic findings or demo deployments in the release build.</div>
 
@@ -1189,25 +1189,25 @@
     <div class="script-say">"These governance checks are where most companies are surprised. No AI usage policy, no data retention policy, no incident response plan. From a compliance perspective, these failures are just as important as the technical ones — auditors look for documentation first."</div>
   </div>
 
-  <h2>Step 3 — Show the PDF (2 min)</h2>
+  <h2>Step 3 — Show the Report (2 min)</h2>
   <div class="script-block">
     <div class="script-label">Say</div>
     <div class="script-say">"Now let me show you what the output looks like for leadership or an auditor."</div>
-    <div class="script-do">python audit.py --target "$ARCKON_TARGET" --profile default --output pdf</div>
-    <div class="script-say">This is the deliverable. Executive summary, risk table by severity, full findings with remediation steps. Your CISO or auditor can take this PDF and know exactly where you stand.</div>
+    <div class="script-do">python audit.py --target "$ARCKON_TARGET" --profile default --output plain,json</div>
+    <div class="script-say">Review the findings and remediation steps in the plain-English output; JSON is available for integrations. Fleet findings can also be downloaded as CSV from the dashboard.</div>
   </div>
 
   <h2>Step 4 — Show the Compliance Profile (2 min)</h2>
   <div class="script-block">
     <div class="script-label">For a healthcare prospect — say</div>
     <div class="script-say">"Since you're in healthcare, let me run the HIPAA-aligned profile. Same scan, but now every finding maps to specific HIPAA Security Rule requirements — 45 CFR sections. So when your compliance officer asks 'what's the finding tied to?' you have the exact control reference."</div>
-    <div class="script-do">python audit.py --target "$ARCKON_TARGET" --profile healthcare --output plain,pdf</div>
+    <div class="script-do">python audit.py --target "$ARCKON_TARGET" --profile healthcare --output plain,json</div>
   </div>
 
   <h2>Step 5 — Show the Dashboard (2 min)</h2>
   <div class="script-block">
     <div class="script-label">Say</div>
-    <div class="script-say">"In the SaaS version, all of this feeds into a live dashboard. You install our agent on your server, it runs scans on a schedule, and results land here. You can filter by severity, drill into any finding, see history over time, and download the PDF whenever you need it."</div>
+    <div class="script-say">"In the SaaS version, all of this feeds into a live dashboard. You install our agent on your server, it runs scans on a schedule, and results land here. You can filter by severity, drill into any finding, see history over time, and download findings as CSV."</div>
   </div>
 
   <h2>Closing (2 min)</h2>
@@ -1239,7 +1239,7 @@
     <h3>Your angle</h3>
     <p>"In 10 minutes you'll know exactly what's exposed and get plain-English instructions to fix it. No security degree required. Most of our SMB customers go from zero to clean report in a week."</p>
     <h3>Features to emphasize</h3>
-    <p>Plain English output, SMB language mode, PDF report they can hand to anyone, Base Scan profile, one-command install.</p>
+    <p>Plain English output, SMB language mode, CSV findings, Base Scan profile, one-command install.</p>
     <h3>Watch out for</h3>
     <p>Don't overwhelm with framework names or 32 checks at once. Lead with the demo. Let the output speak.</p>
   </div>
@@ -1261,9 +1261,9 @@
     <h3>What they care about</h3>
     <p>Framework coverage, audit evidence, documentation, "can I show this to a regulator?"</p>
     <h3>Your angle</h3>
-    <p>"Every finding in Sentinel maps to the specific control you'll be asked about in an assessment. For HIPAA, that's the 45 CFR section. For FedRAMP, that's the NIST 800-53 control. The PDF is audit-ready — we've built it to be a deliverable, not just a tool output."</p>
+    <p>"The report includes framework mappings to support your assessment. Review the findings and supporting evidence with your compliance team; the output is not a compliance determination."</p>
     <h3>Features to emphasize</h3>
-    <p>Compliance profiles, framework mappings in every finding, PDF report, governance checks (GOV-001 through 005), the fact that Sentinel runs the checks AND helps write the documentation (remediation steps include policy templates).</p>
+    <p>Compliance profiles, framework mappings, CSV findings, governance checks (GOV-001 through 005), and remediation guidance.</p>
   </div>
 
   <div class="card">
@@ -1281,7 +1281,7 @@
     <h3>What they care about</h3>
     <p>"Can you show me the specific HIPAA/CMMC/FedRAMP controls this maps to?" Evidence. Defensibility. "Will a regulator accept this?"</p>
     <h3>Your angle</h3>
-    <p>"The M.A.R.K. Sentinel AI Security Benchmark v1.0 is a published, citable document. Every control has explicit PASS/FAIL criteria. Run it quarterly, keep the PDFs, and you have a documented evidence trail for any AI-related assessment."</p>
+    <p>"The M.A.R.K. Sentinel AI Security Benchmark v1.0 is a published, citable document. Run scans periodically and retain the findings to support your assessment evidence trail."</p>
     <h3>Key fact</h3>
     <p>There is no existing standard specifically for AI deployment security that covers both technical and governance controls in one tool. Sentinel fills a gap auditors will increasingly ask about.</p>
   </div>
@@ -1351,7 +1351,7 @@
 
   <div class="qa-item" onclick="toggleQA(this)">
     <div class="qa-q">Is this a one-time audit or ongoing? <span>▶</span></div>
-    <div class="qa-a">Both, depending on what you need. You can run it once for a point-in-time assessment and get the PDF. Or the SaaS platform runs it on a schedule — every time your team deploys, or on a weekly cadence — so you catch regressions. The dashboard shows history, so you can see whether your posture improved after remediation. Regulated environments typically need quarterly evidence, which the SaaS handles automatically.</div>
+    <div class="qa-a">Both, depending on what you need. You can run it once for a point-in-time assessment and retain the findings. Or the SaaS platform runs it on a schedule — every time your team deploys, or on a weekly cadence — so you catch regressions. The dashboard shows history and supports CSV exports for review.</div>
   </div>
 
   <div class="qa-item" onclick="toggleQA(this)">
@@ -1386,8 +1386,8 @@
   <div class="cmd"><span class="comment"># Basic config scan — fastest, no API needed</span>
 python audit.py --target ./my-app --profile default --output plain</div>
 
-  <div class="cmd"><span class="comment"># Config scan with PDF output</span>
-python audit.py --target ./my-app --profile default --output plain,pdf</div>
+  <div class="cmd"><span class="comment"># Config scan with JSON output</span>
+python audit.py --target ./my-app --profile default --output plain,json</div>
 
   <div class="cmd"><span class="comment"># Demo target — intentional failures</span>
  python audit.py --target "$ARCKON_TARGET" --profile default --output plain</div>
@@ -1396,13 +1396,13 @@ python audit.py --target ./my-app --profile default --output plain,pdf</div>
 python audit.py --mode openai --api-key $OPENAI_API_KEY --model gpt-4o --output plain</div>
 
   <div class="cmd"><span class="comment"># FedRAMP compliance profile</span>
-python audit.py --target ./my-app --profile fedramp --output plain,pdf,sarif</div>
+python audit.py --target ./my-app --profile fedramp --output plain,json,sarif</div>
 
   <div class="cmd"><span class="comment"># Local Ollama model</span>
 python audit.py --mode local --ollama-host http://localhost:11434 --model llama3</div>
 
   <div class="cmd"><span class="comment"># All output formats</span>
-python audit.py --target ./my-app --profile default --output plain,json,pdf,sarif,rego</div>
+python audit.py --target ./my-app --profile default --output plain,json,sarif,rego</div>
 
   <h2>Severity Reference</h2>
   <table>

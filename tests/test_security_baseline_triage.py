@@ -186,36 +186,46 @@ def test_tls_context_enforces_tls12_floor(monkeypatch):
 # ── HTTP-level response-splitting regression via real listener ───────────────
 
 def test_content_disposition_rejects_crlf_in_org_query(dashboard):
-    # eu-ai-act-report pdf: org name with CR/LF must not split the header.
+    # EU AI Act CSV: org name with CR/LF must not split the header.
     payload = 'acme%0D%0ASet-Cookie:%20evil=1'
-    response = dashboard.request('GET', f'/api/fleet/eu-ai-act-report?org={payload}&fmt=pdf')
+    response = dashboard.request('GET', f'/api/fleet/eu-ai-act-report?org={payload}&fmt=csv')
+    assert response.status == 200
     cd = response.headers.get('Content-Disposition', '')
     # The safety property: no raw CR/LF means the value cannot split the header.
     assert '\r' not in cd and '\n' not in cd
     # The whole tainted value is confined inside the quoted filename token.
-    assert cd.startswith('attachment; filename="') and cd.endswith('.pdf"')
+    assert cd.startswith('attachment; filename="') and cd.endswith('.csv"')
+    assert 'Set-Cookie' not in response.headers
 
 
 def test_aibom_json_content_disposition_rejects_crlf(dashboard):
     payload = 'fleet%0D%0AX-Injected:%20yes'
     response = dashboard.request('GET', f'/api/fleet/aibom.json?org={payload}')
+    assert response.status == 200
     cd = response.headers.get('Content-Disposition', '')
     assert '\r' not in cd and '\n' not in cd
     assert cd.startswith('attachment; filename="') and cd.endswith('.json"')
+    assert 'X-Injected' not in response.headers
 
 
 def test_aibom_csv_content_disposition_rejects_crlf(dashboard):
     payload = 'fleet%0D%0AX-Injected:%20yes'
     response = dashboard.request('GET', f'/api/fleet/aibom.csv?org={payload}')
+    assert response.status == 200
     cd = response.headers.get('Content-Disposition', '')
     assert '\r' not in cd and '\n' not in cd
+    assert cd.startswith('attachment; filename="') and cd.endswith('.csv"')
+    assert 'X-Injected' not in response.headers
 
 
-def test_aibom_pdf_content_disposition_rejects_crlf(dashboard):
-    payload = 'fleet%0D%0AX-Injected:%20yes'
-    response = dashboard.request('GET', f'/api/fleet/aibom.pdf?org={payload}')
+def test_aibom_csv_content_disposition_rejects_cookie_injection(dashboard):
+    payload = 'fleet%0D%0ASet-Cookie:%20evil=1'
+    response = dashboard.request('GET', f'/api/fleet/aibom.csv?org={payload}')
+    assert response.status == 200
     cd = response.headers.get('Content-Disposition', '')
     assert '\r' not in cd and '\n' not in cd
+    assert cd.startswith('attachment; filename="') and cd.endswith('.csv"')
+    assert 'Set-Cookie' not in response.headers
 
 
 def test_login_next_redirect_rejects_crlf(dashboard):
@@ -230,23 +240,26 @@ def test_login_next_redirect_rejects_crlf(dashboard):
     assert 'Set-Cookie' not in loc
 
 
-def test_device_pdf_content_disposition_rejects_crlf(dashboard):
-    # The device PDF filename is regex-sanitized; a CRLF in the report target
+def test_device_csv_content_disposition_rejects_crlf(dashboard):
+    # The device CSV filename is sanitized; a CRLF in the report target
     # must never reach Content-Disposition.
     dashboard.store.upsert_report('dev1', 'evil\r\nX-Inject: yes', {'summary': {'fail': 0, 'warn': 0, 'pass': 1}})
-    response = dashboard.request('GET', '/fleet/device/dev1/report.pdf')
+    response = dashboard.request('GET', '/fleet/device/dev1/report.csv')
     assert response.status == 200
     cd = response.headers.get('Content-Disposition', '')
     assert '\r' not in cd and '\n' not in cd
-    assert 'X-Inject' not in cd
+    assert cd.startswith('attachment; filename="') and cd.endswith('.csv"')
+    assert 'X-Inject' not in response.headers
 
 
-def test_fleet_report_pdf_content_disposition_rejects_crlf(dashboard):
+def test_fleet_report_csv_content_disposition_rejects_crlf(dashboard):
     # tier/profile are allowlisted so CRLF cannot reach the filename.
-    response = dashboard.request('GET', '/api/fleet/report?tier=ciso%0D%0AX:y&fmt=pdf')
+    response = dashboard.request('GET', '/api/fleet/report?tier=ciso%0D%0AX:y&fmt=csv')
     assert response.status == 200
     cd = response.headers.get('Content-Disposition', '')
     assert '\r' not in cd and '\n' not in cd
+    assert cd.startswith('attachment; filename="') and cd.endswith('.csv"')
+    assert 'X' not in response.headers
 
 
 # ── cookie-injection: reseller impersonate relay Set-Cookie sink ──────────────

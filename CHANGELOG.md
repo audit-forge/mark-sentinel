@@ -2,13 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
-## 1.1.2 - 2027-01-01
+## 1.2.0 - 2027-01-01
 
-### Security: Pillow ImageMath overflow (CVE-2026-137940)
-- Build the signed agent releases and the tenant image with a hash-verified custom Pillow 13.1.0.dev0 that contains the upstream fix (python-pillow/Pillow@f1d7ae1). No official fixed release is on PyPI yet, so the wheels are fetched from a private wheelhouse and verified by exact filename and SHA-256 before installation, with no fallback to PyPI Pillow.
-- The dependency audit ignores exactly CVE-2026-137940 (an approved, temporary exception). Remove it, and the custom wheels, once Pillow 13.1.0 is published.
-- The custom wheels are unsigned proof builds. Bundled native-library notices, provenance and independent reproducibility have not been reviewed.
-- 1.1.1 was tagged but never published; its Linux job failed before release.
+### PDF Retirement and Pillow Removal (CVE-2026-137940)
+- Remove all server-side and CLI PDF generation, eliminating the `fpdf2` dependency and its transitive `Pillow` dependency. The dependency audit now passes without any vulnerability ignores.
+- CSV exports remain for fleet findings, EU AI Act, AI-BOM, network inventory, risk register, shadow AI, and AI inventory. Added device and MCP CSV exports. Evidence ZIP manifest is now independent of PDF generation.
+- Spreadsheet formula injection protection applied to all CSV exports. Tiered CSV downloads match their report previews. Scheduled email reports attach organization-scoped CSV with coverage disclosure.
+- Evidence verification uses a bounded POST endpoint. Signed exports fail closed if the signing key is unavailable; CSV remains available independently.
+- Registry audit events now record endpoint-tool retirement and reactivation transitions transactionally.
+- 1.1.2 was tagged but superseded by this release, which takes the simpler and safer route of removing PDF rather than shipping a custom Pillow build.
 
 ## 1.1.0 - 2026-12-31
 

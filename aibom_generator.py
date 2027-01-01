@@ -9,6 +9,7 @@ import io
 import re
 import time
 import uuid
+from output.csv_safety import csv_safe_cell
 
 # ── Evidence parsers ──────────────────────────────────────────────────────────
 
@@ -505,10 +506,13 @@ def generate_aibom_csv(
         'devices', 'country', 'origin', 'source', 'risk', 'check_id', 'severity',
         'description', 'affected_device',
     ])
+    def write_safe_row(row):
+        writer.writerow({key: csv_safe_cell(value) for key, value in row.items()})
+
     writer.writeheader()
     for component in bom['components']:
         props = _component_properties(component)
-        writer.writerow({
+        write_safe_row({
             'record_type': 'component',
             'component_type': component.get('type', ''),
             'name': component.get('name', ''),
@@ -525,7 +529,7 @@ def generate_aibom_csv(
             ),
         })
     for vulnerability in bom['vulnerabilities']:
-        writer.writerow({
+        write_safe_row({
             'record_type': 'risk',
             'check_id': vulnerability.get('id', ''),
             'severity': vulnerability.get('severity', ''),
@@ -537,118 +541,10 @@ def generate_aibom_csv(
     return output.getvalue().encode('utf-8-sig')
 
 
-def generate_aibom_pdf(
-    devices: list[dict],
-    org_name: str = '',
-    shadow_devices: list[dict] | None = None,
-) -> bytes:
-    """Return a concise, printable AI-BOM report for non-technical readers."""
-    from fpdf import FPDF
+def generate_aibom_pdf(devices: list[dict], org_name: str = "",
+                       shadow_devices: list[dict] | None = None) -> bytes:
+    raise NotImplementedError("PDF export is unsupported; use CSV or JSON")
 
-    bom = generate_aibom_json(devices, org_name, shadow_devices)
-    pdf = FPDF()
-    pdf.set_compression(False)
-    pdf.set_auto_page_break(auto=True, margin=14)
-    pdf.add_page()
-
-    def text(value: object) -> str:
-        return str(value).encode('latin-1', 'replace').decode('latin-1')
-
-    pdf.set_font('Helvetica', 'B', 18)
-    pdf.cell(0, 10, text('AI Bill of Materials'), new_x='LMARGIN', new_y='NEXT')
-    pdf.set_font('Helvetica', '', 10)
-    pdf.cell(0, 6, text(f"Organization: {org_name or 'Fleet'}"), new_x='LMARGIN', new_y='NEXT')
-    pdf.cell(0, 6, text(f"Generated: {bom['metadata']['timestamp']}"), new_x='LMARGIN', new_y='NEXT')
-    component_count = len(bom['components'])
-    risk_count = len(bom['vulnerabilities'])
-    pdf.set_fill_color(239, 246, 255)
-    pdf.set_font('Helvetica', 'B', 10)
-    pdf.cell(pdf.epw, 8, text(f'Summary: {component_count} AI components | {risk_count} supply-chain risks'),
-             fill=True, new_x='LMARGIN', new_y='NEXT')
-    pdf.ln(4)
-
-    def field(label: str, value: str) -> None:
-        if value:
-            pdf.set_font('Helvetica', 'B', 8)
-            pdf.write(4, text(f'{label}: '))
-            pdf.set_font('Helvetica', '', 8)
-            pdf.multi_cell(pdf.epw - pdf.get_string_width(f'{label}: '), 4, text(value))
-
-    def component_card(component: dict) -> None:
-        props = _component_properties(component)
-        devices = props.get('arckon:devices', '')
-        device_count = len([device for device in devices.split(',') if device.strip()])
-        pdf.set_draw_color(209, 213, 219)
-        pdf.set_fill_color(249, 250, 251)
-        pdf.set_font('Helvetica', 'B', 10)
-        pdf.multi_cell(pdf.epw, 6, text(component.get('name', 'Unknown component')), border=1,
-                       fill=True, new_x='LMARGIN', new_y='NEXT')
-        pdf.set_font('Helvetica', '', 8)
-        details = []
-        if component.get('version'):
-            details.append(f"Version: {component['version']}")
-        supplier = component.get('supplier', {}).get('name', '')
-        if supplier:
-            details.append(f'Provider: {supplier}')
-        if props.get('arckon:pinned'):
-            details.append(f"Pinned: {props['arckon:pinned']}")
-        if props.get('arckon:country'):
-            details.append(f"Country: {props['arckon:country']}")
-        if details:
-            pdf.multi_cell(pdf.epw, 4, text(' | '.join(details)), border='LR', new_x='LMARGIN', new_y='NEXT')
-        field(f'Devices ({device_count})', devices)
-        field('Source', props.get('arckon:source', ''))
-        field('Risk', props.get('arckon:risk', ''))
-        pdf.cell(pdf.epw, 2, '', border='LBR', new_x='LMARGIN', new_y='NEXT')
-        pdf.ln(2)
-
-    for title, description, component_type in (
-        ('AI Models', 'Detected models and their version-pinning status. A floating model can change behavior without a configuration change.', 'machine-learning-model'),
-        ('AI Packages', 'AI-related software dependencies detected in scanned projects. Pinned versions support repeatable, auditable builds.', 'library'),
-        ('AI Developer Tools', 'AI-enabled developer tools detected on managed devices. Review their data handling and approved-use status.', 'platform'),
-        ('AI Services', 'Cloud AI services detected from device telemetry or network activity. These indicate possible AI data flows.', 'service'),
-    ):
-        components = [item for item in bom['components'] if item.get('type') == component_type]
-        if not components:
-            continue
-        pdf.set_font('Helvetica', 'B', 13)
-        pdf.cell(0, 8, title, new_x='LMARGIN', new_y='NEXT')
-        pdf.set_font('Helvetica', '', 8)
-        pdf.multi_cell(pdf.epw, 4, text(description), new_x='LMARGIN', new_y='NEXT')
-        pdf.ln(1)
-        for component in components:
-            component_card(component)
-        pdf.ln(2)
-
-    if bom['vulnerabilities']:
-        pdf.set_font('Helvetica', 'B', 13)
-        pdf.cell(0, 8, 'Supply Chain Risks', new_x='LMARGIN', new_y='NEXT')
-        pdf.set_font('Helvetica', '', 8)
-        pdf.multi_cell(
-            pdf.epw, 4,
-            text('These are device-level findings. A device can contain pinned components and still have a risk if another component, dependency, or configuration on that same device needs review.'),
-            new_x='LMARGIN', new_y='NEXT',
-        )
-        pdf.ln(1)
-        for risk in bom['vulnerabilities']:
-            affected = ', '.join(item.get('ref', '') for item in risk.get('affects', []))
-            affected_count = len([item for item in risk.get('affects', []) if item.get('ref')])
-            pdf.set_fill_color(254, 242, 242)
-            pdf.set_font('Helvetica', 'B', 9)
-            pdf.multi_cell(pdf.epw, 5, text(
-                f"[{risk.get('severity', '').upper()}] {risk.get('id', '')} - {risk.get('description', '')}"
-            ), border=1, fill=True, new_x='LMARGIN', new_y='NEXT')
-            pdf.set_font('Helvetica', '', 8)
-            field('What it is', risk.get('description', ''))
-            field('Why it needs review', risk.get('detail', ''))
-            field(f'Affected devices ({affected_count})', affected)
-            pdf.cell(pdf.epw, 2, '', border='LBR', new_x='LMARGIN', new_y='NEXT')
-            pdf.ln(2)
-
-    return bytes(pdf.output())
-
-
-# ── HTML output ───────────────────────────────────────────────────────────────
 
 _RISK_COLORS = {
     'CRITICAL': ('#7C3AED', '#F5F3FF'),

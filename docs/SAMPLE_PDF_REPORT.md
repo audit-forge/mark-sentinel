@@ -1,12 +1,5 @@
-Sample PDF Report generator
+# Report exports
 
-This project includes a simple script to generate a PDF from the compliance markdown output.
-
-Usage (quick):
-1) Produce compliance markdown: python3 audit.py --mode config --profile smb --target test/fixtures/deploy-hardened --output compliance --out-file output/artifacts/hardened_run
-2) Convert to PDF (requires pandoc + wkhtmltopdf or similar):
-   pandoc output/artifacts/hardened_run.md -o output/artifacts/hardened_run.pdf
-
-Notes:
-- We provide a simple template in docs/report_template.html for branding and layout.
-- For automated report generation, consider adding a small script that runs audit and converts to PDF; this can be invoked by the one-command installer as an optional step.
+PDF report generation is no longer supported. Download fleet or device findings
+as CSV from the dashboard, or use JSON output for automated integrations.
+For a local scan, see [SMB Quickstart](SMB_QUICKSTART.md).

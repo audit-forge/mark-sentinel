@@ -265,26 +265,14 @@ def test_parent_traversal_and_missing_directories_fail_closed(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-def test_pdf_contains_no_sensitive_inputs_or_assurance_claims(tmp_path, monkeypatch, caplog):
-    fpdf = pytest.importorskip('fpdf')
-    original = fpdf.FPDF
-    def uncompressed_pdf(*args, **kwargs):
-        pdf = original(*args, **kwargs)
-        pdf.set_compression(False)
-        return pdf
-    monkeypatch.setattr(fpdf, 'FPDF', uncompressed_pdf)
+def test_pdf_export_rejected_without_writing(tmp_path):
     bundle = generate_bundle([observation()], target=CANARY, profile_name=CANARY)
-    pdf = render_bundle_pdf(bundle)
-    assert CANARY.encode() not in pdf
-    assert b'OCR-Audit-Ready' not in pdf
-    assert b'DRAFT / UNVERIFIED' in pdf
-    assert b'UNSIGNED' in pdf
-    assert CANARY not in caplog.text
     destination = tmp_path / 'draft.pdf'
-    write_bundle_pdf(destination, bundle)
-    assert stat.S_IMODE(destination.stat().st_mode) == 0o600
-    with pytest.raises(FileExistsError):
+    with pytest.raises(NotImplementedError, match='PDF export is unsupported'):
+        render_bundle_pdf(bundle)
+    with pytest.raises(NotImplementedError, match='PDF export is unsupported'):
         write_bundle_pdf(destination, bundle)
+    assert not destination.exists()
 
 
 @pytest.mark.parametrize('status', [SKIP, NA])
