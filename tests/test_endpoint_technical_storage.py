@@ -433,15 +433,157 @@ def test_registry_audit_same_second_order_and_pagination_across_sources(store):
     assert store.set_agent_registry_audit_hold('org-a', True, 'admin')
     assert store.set_agent_registry_audit_hold('org-a', False, 'admin')
     events = store.list_agent_registry_audit('org-a')
+    # The persisted global event_seq orders same-second events chronologically:
+    # hold events (allocated last) sort before the live reactivation, which
+    # sorts before the archived events whose event_seq was preserved on copy.
     assert [(e['device_id'], e['field_name'], e['new_value'], e['archived']) for e in events] == [
+        ('', 'legal_hold', 'released', 0), ('', 'legal_hold', 'enabled', 0),
         ('live', 'is_current', '1', 0), ('live', 'is_current', '0', 0),
-        ('archived', 'is_current', '1', 1), ('archived', 'is_current', '0', 1),
-        ('', 'legal_hold', 'released', 0), ('', 'legal_hold', 'enabled', 0)]
+        ('archived', 'is_current', '1', 1), ('archived', 'is_current', '0', 1)]
+    assert [e['event_seq'] for e in events] == [6, 5, 4, 3, 2, 1]
     assert all(set(e) == {'client_org_id', 'device_id', 'identity_key', 'field_name', 'old_value',
-                          'new_value', 'changed_by', 'changed_at', 'archived'} for e in events)
+                          'new_value', 'changed_by', 'changed_at', 'archived', 'event_seq'}
+               for e in events)
     assert [store.list_agent_registry_audit('org-a', limit=1, offset=i)[0]
             for i in range(len(events))] == events
     assert store.list_agent_registry_audit('org-b') == []
+
+
+def test_audit_event_seq_is_global_monotonic_across_all_three_sources(store):
+    ingest(store, device='d1')
+    assert store.set_agent_registry_audit_hold('org-a', True, 'admin')
+    identity = store.list_agent_identity_registry('org-a')[0]
+    assert store.update_agent_identity_registry(identity['id'], owner='o', purpose='p',
+        approval_status='approved', changed_by='admin', client_org_id='org-a')
+    ingest(store, [], device='d1')
+    store.delete_device('d1')
+    assert store.set_agent_registry_audit_hold('org-a', False, 'admin')
+    events = store.list_agent_registry_audit('org-a')
+    seqs = [e['event_seq'] for e in events]
+    assert seqs == sorted(seqs, reverse=True)
+    assert len(seqs) == len(set(seqs)) == 6
+    assert all(s > 0 for s in seqs)
+    with store._conn() as conn:
+        assert conn.execute('SELECT next_value FROM audit_event_seq').fetchone()[0] == max(seqs) + 1
+
+
+def test_audit_cursor_pagination_is_stable_across_archive_moves(store):
+    ingest(store, device='archived')
+    ingest(store, [], device='archived')
+    ingest(store, device='archived')
+    ingest(store, [], device='archived')
+    before = store.list_agent_registry_audit('org-a')
+    assert [e['event_seq'] for e in before] == [3, 2, 1]
+    store.delete_device('archived')
+    after = store.list_agent_registry_audit('org-a')
+    # Archive moves preserve event_seq, so the global order and cursor windows
+    # are identical to the pre-archive view.
+    assert [(e['event_seq'], e['archived']) for e in after] == [(3, 1), (2, 1), (1, 1)]
+    assert [e['event_seq'] for e in before] == [e['event_seq'] for e in after]
+    page = store.list_agent_registry_audit('org-a', limit=2, cursor=3)
+    assert [e['event_seq'] for e in page] == [2, 1]
+    assert all(e['archived'] == 1 for e in page)
+    assert store.list_agent_registry_audit('org-a', cursor=1) == []
+
+
+def test_audit_event_seq_backfill_is_deterministic_and_idempotent(store):
+    ingest(store, device='d1')
+    ingest(store, [], device='d1')
+    ingest(store, device='d1')
+    assert store.set_agent_registry_audit_hold('org-a', True, 'admin')
+    # Simulate an old-version database: drop the triggers that reference the
+    # column, drop the event_seq columns and counter, then re-open to migrate.
+    with store._conn() as conn:
+        conn.execute('DROP TRIGGER archive_agent_registry_audit_before_delete')
+        conn.execute('DROP TRIGGER reset_agent_registry_on_org_change')
+        sqlite3_drop_column(conn, 'agent_identity_registry_audit', 'event_seq')
+        sqlite3_drop_column(conn, 'agent_registry_audit_hold_events', 'event_seq')
+        conn.execute('DROP TABLE audit_event_seq')
+    upgraded = AgentStore(store._path)
+    with upgraded._conn() as conn:
+        live = [tuple(r) for r in conn.execute(
+            'SELECT id, event_seq FROM agent_identity_registry_audit ORDER BY id')]
+        hold = [tuple(r) for r in conn.execute(
+            'SELECT id, event_seq FROM agent_registry_audit_hold_events ORDER BY id')]
+    # Order is (changed_at ASC, source_table ASC, id ASC): the two live events
+    # share changed_at=2000 and the live table name sorts before the hold table.
+    assert [r[1] for r in live] == [1, 2]
+    assert [r[1] for r in hold] == [3]
+    with upgraded._conn() as conn:
+        assert conn.execute('SELECT next_value FROM audit_event_seq').fetchone()[0] == 4
+    # Re-opening must not re-backfill or disturb the allocated sequences.
+    reopened = AgentStore(store._path)
+    with reopened._conn() as conn:
+        assert conn.execute('SELECT next_value FROM audit_event_seq').fetchone()[0] == 4
+        assert [r['event_seq'] for r in conn.execute(
+            'SELECT event_seq FROM agent_identity_registry_audit ORDER BY id')] == [1, 2]
+
+
+def test_audit_zero_sequence_rows_from_old_version_sort_last(store):
+    ingest(store, device='d1')
+    ingest(store, [], device='d1')
+    # Inject a synthetic old-version row with event_seq=0 and a later changed_at.
+    with store._conn() as conn:
+        conn.execute('''INSERT INTO agent_registry_audit_hold_events
+            (client_org_id, enabled, changed_by, changed_at, event_seq)
+            VALUES ('org-a', 1, 'legacy', 5000, 0)''')
+    events = store.list_agent_registry_audit('org-a')
+    seqs = [e['event_seq'] for e in events]
+    # Non-zero sequences sort first (DESC); the 0-sequence legacy row sorts last
+    # even though its changed_at is the largest.
+    assert seqs == [1, 0]
+    assert events[-1]['changed_at'] == 5000
+
+
+def test_audit_cursor_and_offset_interleave_correctly(store):
+    for i in range(5):
+        assert store.set_agent_registry_audit_hold('org-a', bool(i % 2 == 0), 'admin')
+    events = store.list_agent_registry_audit('org-a')
+    assert [e['event_seq'] for e in events] == [5, 4, 3, 2, 1]
+    assert [e['event_seq'] for e in store.list_agent_registry_audit('org-a', limit=2)] == [5, 4]
+    assert [e['event_seq'] for e in
+            store.list_agent_registry_audit('org-a', limit=2, offset=2)] == [3, 2]
+    assert [e['event_seq'] for e in
+            store.list_agent_registry_audit('org-a', limit=2, cursor=4)] == [3, 2]
+    assert [e['event_seq'] for e in
+            store.list_agent_registry_audit('org-a', limit=2, cursor=4, offset=1)] == [2, 1]
+
+
+def test_audit_tenant_isolation_uses_independent_sequences(store):
+    ingest(store, device='da', org='org-a')
+    ingest(store, [], device='da', org='org-a')
+    ingest(store, device='da', org='org-a')
+    ingest(store, device='db', org='org-b')
+    ingest(store, [], device='db', org='org-b')
+    ingest(store, device='db', org='org-b')
+    a = store.list_agent_registry_audit('org-a')
+    b = store.list_agent_registry_audit('org-b')
+    assert [e['event_seq'] for e in a] == [2, 1]
+    assert [e['event_seq'] for e in b] == [4, 3]
+    # Cursor pagination is scoped: org-b's cursor never exposes org-a's events.
+    assert [e['event_seq'] for e in
+            store.list_agent_registry_audit('org-b', cursor=4)] == [3]
+    assert store.list_agent_registry_audit('org-b', cursor=3) == []
+    assert store.list_agent_registry_audit('org-c') == []
+
+
+def test_audit_large_sequences_survive_sqlite_integer_range(store):
+    with store._conn() as conn:
+        conn.execute('UPDATE audit_event_seq SET next_value=?', (2**62,))
+    assert store.set_agent_registry_audit_hold('org-a', True, 'admin')
+    events = store.list_agent_registry_audit('org-a')
+    assert events[0]['event_seq'] == 2**62
+    with store._conn() as conn:
+        assert conn.execute('SELECT next_value FROM audit_event_seq').fetchone()[0] == 2**62 + 1
+
+
+def sqlite3_drop_column(conn, table, column):
+    """Drop a column using reconstructive copy (SQLite < 3.35 has no DROP COLUMN)."""
+    cols = [r[1] for r in conn.execute(f'PRAGMA table_info({table})') if r[1] != column]
+    collist = ', '.join(cols)
+    conn.execute(f'CREATE TABLE _{table}_tmp AS SELECT {collist} FROM {table}')
+    conn.execute(f'DROP TABLE {table}')
+    conn.execute(f'ALTER TABLE _{table}_tmp RENAME TO {table}')
 
 
 def test_reported_category_cannot_spoof_mcp_record_kind(store):

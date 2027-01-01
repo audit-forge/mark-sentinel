@@ -4,26 +4,57 @@ RiskRaven Arckon — Report signing utilities.
 Signs report content with HMAC-SHA256 using a server-local key.
 The signature proves the report came from this Sentinel instance
 and has not been altered since it was generated.
+
+The key path is configurable via the SENTINEL_SIGNING_KEY_PATH environment
+variable. The default persistent location is the Sentinel data directory
+(/app/data in production), which survives container recreation.
+For backward compatibility, a legacy key at the module directory is
+loaded and migrated to the persistent path if found. A new key is generated
+only on first run; an existing key is never overwritten.
 """
 import hashlib
 import hmac
+import os
 import secrets
 import uuid
 from pathlib import Path
 
-_KEY_PATH = Path(__file__).parent / 'sentinel_signing_key.txt'
+_LEGACY_KEY_PATH = Path(__file__).parent / 'sentinel_signing_key.txt'
+
+
+def _key_path() -> Path:
+    configured = os.environ.get('SENTINEL_SIGNING_KEY_PATH')
+    if configured:
+        return Path(configured)
+    data_root = os.environ.get('SENTINEL_DATA_ROOT', '/app/data')
+    return Path(data_root) / 'sentinel_signing_key.txt'
 
 
 def get_signing_key() -> bytes:
-    """Load or generate the HMAC signing key. Stored in output/sentinel_signing_key.txt."""
-    if _KEY_PATH.exists():
+    """Load the HMAC signing key from the persistent or legacy path.
+
+    On first run with no existing key, either location, generate one at
+    the persistent path. An existing key is never overwritten.
+    """
+    path = _key_path()
+    if path.exists():
         try:
-            return bytes.fromhex(_KEY_PATH.read_text().strip())
+            return bytes.fromhex(path.read_text().strip())
         except (ValueError, OSError):
-            pass
+            raise RuntimeError(f'Signing key at {path} is unreadable or corrupt')
+    if _LEGACY_KEY_PATH.exists():
+        try:
+            key = bytes.fromhex(_LEGACY_KEY_PATH.read_text().strip())
+        except (ValueError, OSError):
+            raise RuntimeError(f'Legacy signing key at {_LEGACY_KEY_PATH} is unreadable or corrupt')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(key.hex())
+        path.chmod(0o600)
+        return key
     key = secrets.token_bytes(32)
-    _KEY_PATH.write_text(key.hex())
-    _KEY_PATH.chmod(0o600)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(key.hex())
+    path.chmod(0o600)
     return key
 
 

@@ -82,7 +82,7 @@ def test_mcp_csv_and_technical_license(handler, monkeypatch):
 
 def test_evidence_manifest_does_not_depend_on_pdf(handler, monkeypatch, tmp_path):
     monkeypatch.setattr(server, '_has_evidence_package', lambda: True)
-    monkeypatch.setattr(output.signing, '_KEY_PATH', tmp_path / 'key')
+    monkeypatch.setattr(output.signing, '_key_path', lambda: tmp_path / 'key')
     report = {'results': [{'check_id': 'A', 'status': 'FAIL'}]}
     store = SimpleNamespace(list_devices=lambda: [{'device_id': 'd', 'hostname': 'host'}],
                             get_latest_report=lambda _: report,
@@ -317,7 +317,7 @@ def _post_verify(handler, payload, *, length=None):
 
 
 def test_verify_post_large_content_and_legacy_get(handler, monkeypatch, tmp_path):
-    monkeypatch.setattr(output.signing, '_KEY_PATH', tmp_path / 'key')
+    monkeypatch.setattr(output.signing, '_key_path', lambda: tmp_path / 'key')
     handler._require_dashboard_auth = lambda: True
     handler._browser_origin_allowed = lambda: True
     handler._session_user = lambda: {'role': 'viewer', 'client_org_id': None}
@@ -372,7 +372,7 @@ def test_verify_post_auth_scope_origin_and_size(handler, monkeypatch):
 @pytest.mark.parametrize('value', ['=1+1', ' +cmd', '\t@cmd', '\rhello', '\x00-1', '\u200b=1'])
 def test_evidence_inventory_and_approval_csv_formula_safety(handler, monkeypatch, tmp_path, value):
     monkeypatch.setattr(server, '_has_evidence_package', lambda: True)
-    monkeypatch.setattr(output.signing, '_KEY_PATH', tmp_path / 'key')
+    monkeypatch.setattr(output.signing, '_key_path', lambda: tmp_path / 'key')
     item = {'id': value, 'host': value, 'port': value, 'service': value, 'models': [value],
             'source': value, 'approval_status': value, 'approved_by': value}
     event = {'id': value, 'shadow_id': value, 'host': value, 'port': value, 'service': value,
@@ -440,7 +440,7 @@ def test_dashboard_downloads_carry_scope_and_server_limits_results(handler, monk
 
 def test_evidence_size_boundary_and_worst_case_post(handler, monkeypatch, tmp_path):
     monkeypatch.setattr(server, '_has_evidence_package', lambda: True)
-    monkeypatch.setattr(output.signing, '_KEY_PATH', tmp_path / 'key')
+    monkeypatch.setattr(output.signing, '_key_path', lambda: tmp_path / 'key')
     findings = [{'details': ''}]
     payload = [{'device': 'host', 'findings': findings}]
     def body_for(content):
