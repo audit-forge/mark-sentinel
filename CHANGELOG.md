@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.1.2 - 2027-01-01
+
+### Security: Pillow ImageMath overflow (CVE-2026-137940)
+- Build the signed agent releases and the tenant image with a hash-verified custom Pillow 13.1.0.dev0 that contains the upstream fix (python-pillow/Pillow@f1d7ae1). No official fixed release is on PyPI yet, so the wheels are fetched from a private wheelhouse and verified by exact filename and SHA-256 before installation, with no fallback to PyPI Pillow.
+- The dependency audit ignores exactly CVE-2026-137940 (an approved, temporary exception). Remove it, and the custom wheels, once Pillow 13.1.0 is published.
+- The custom wheels are unsigned proof builds. Bundled native-library notices, provenance and independent reproducibility have not been reviewed.
+- 1.1.1 was tagged but never published; its Linux job failed before release.
+
 ## 1.1.0 - 2026-12-31
 
 ### Agent Identity Registry
